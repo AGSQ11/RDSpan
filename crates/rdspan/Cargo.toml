@@ -1,0 +1,25 @@
+[package]
+name = "rdspan"
+description = "GTK4 Remote Desktop Connection client (mstsc clone) for Linux"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["keyring"]
+keyring = ["rdspan-core/keyring"]
+h264 = ["rdspan-core/h264"]
+h264-bundled = ["rdspan-core/h264-bundled"]
+gateway-smartcard = ["rdspan-core/gateway-smartcard"]
+usb = ["rdspan-core/usb"]
+smartcard = ["rdspan-core/smartcard"]
+
+[dependencies]
+rdspan-core = { path = "../rdspan-core", default-features = false }
+gtk4.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+anyhow.workspace = true
+clap.workspace = true

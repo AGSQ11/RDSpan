@@ -1,0 +1,62 @@
+[package]
+name = "rdspan-core"
+description = "Protocol engine, settings model and .rdp handling for RDSpan (no GUI dependency)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["keyring"]
+# H.264 (AVC420/444) through EGFX, loading Cisco's openh264 binary at runtime.
+h264 = ["ironrdp-egfx/openh264-libloading"]
+# H.264 with openh264 compiled from source (needs C compiler and NASM).
+h264-bundled = ["ironrdp-egfx/openh264-bundled"]
+# Smart card authentication to RD Gateway.
+gateway-smartcard = ["ironrdp-mstsgu/smartcard"]
+# USB redirection (RDPEUSB).
+usb = ["dep:ironrdp-rdpeusb", "dep:ironrdp-rdpeusb-native"]
+# Saved credentials in the Secret Service through libsecret.
+keyring = ["dep:libsecret"]
+# PC/SC smart card backend (dependency only for now).
+smartcard = ["dep:pcsc"]
+
+[dependencies]
+ironrdp-core.workspace = true
+ironrdp-pdu.workspace = true
+ironrdp-connector.workspace = true
+ironrdp-session.workspace = true
+ironrdp-tokio.workspace = true
+ironrdp-tls.workspace = true
+ironrdp-graphics.workspace = true
+ironrdp-input.workspace = true
+ironrdp-svc.workspace = true
+ironrdp-dvc.workspace = true
+ironrdp-cliprdr.workspace = true
+ironrdp-cliprdr-format.workspace = true
+ironrdp-rdpdr.workspace = true
+ironrdp-rdpdr-native.workspace = true
+ironrdp-rdpsnd.workspace = true
+ironrdp-rdpsnd-native.workspace = true
+ironrdp-rdpeai.workspace = true
+ironrdp-displaycontrol.workspace = true
+ironrdp-egfx.workspace = true
+ironrdp-mstsgu.workspace = true
+ironrdp-rdpfile.workspace = true
+ironrdp-propertyset.workspace = true
+ironrdp-cfg.workspace = true
+ironrdp-rdpadrv.workspace = true
+ironrdp-rdpemsc.workspace = true
+ironrdp-rdpeusb = { workspace = true, optional = true }
+ironrdp-rdpeusb-native = { workspace = true, optional = true }
+sspi.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+smallvec.workspace = true
+bytes.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+libsecret = { workspace = true, optional = true }
+pcsc = { workspace = true, optional = true }

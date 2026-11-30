@@ -1,0 +1,191 @@
+//! UI <-> engine contract. The GUI sends [`EngineCommand`]s and receives
+//! [`EngineEvent`]s over tokio channels; it never touches protocol state.
+//! The engine worker replaces the placeholder [`spawn`] in this module.
+
+use std::fmt;
+
+use tokio::sync::mpsc;
+
+use crate::settings::{ConnectionSettings, Credentials, MonitorSpec};
+
+/// Pointer buttons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    /// Left button.
+    Left,
+    /// Middle button (wheel click).
+    Middle,
+    /// Right button.
+    Right,
+    /// Extra button 1 (back).
+    X1,
+    /// Extra button 2 (forward).
+    X2,
+}
+
+/// Commands from the UI to the engine.
+#[derive(Debug, Clone)]
+pub enum EngineCommand {
+    /// Keyboard scancode (RDP set 1).
+    Key { scancode: u16, extended: bool, pressed: bool },
+    /// Unicode character input (for keys with no scancode).
+    Unicode { ch: char, pressed: bool },
+    /// Pointer position in remote desktop pixels.
+    MouseMove { x: u16, y: u16 },
+    /// Pointer button press/release.
+    MouseButton { button: MouseButton, pressed: bool },
+    /// Wheel rotation; `units` in 1/120 notches (WHEEL_DELTA), signed.
+    Wheel { vertical: bool, units: i16 },
+    /// Release every key and button currently considered pressed (focus loss).
+    ReleaseAllKeys,
+    /// Synchronise lock key state.
+    SyncLocks { scroll: bool, num: bool, caps: bool, kana: bool },
+    /// Request a new desktop size (dynamic resolution).
+    Resize { width: u16, height: u16, scale_percent: u32, physical_mm: Option<(u32, u32)> },
+    /// Request a multi-monitor layout.
+    MonitorLayout(Vec<MonitorSpec>),
+    /// Ask the server to resend the full screen.
+    RefreshScreen,
+    /// Answer to [`EngineEvent::TrustRequest`].
+    TrustDecision { request_id: u64, accept: bool, remember: bool },
+    /// Answer to [`EngineEvent::CredentialsRequest`]; `None` means cancelled.
+    CredentialsReply { request_id: u64, credentials: Option<Credentials> },
+    /// Close the session.
+    Disconnect,
+}
+
+/// A rectangle of changed pixels.
+#[derive(Clone)]
+pub struct FrameUpdate {
+    /// Left edge in desktop pixels.
+    pub x: u16,
+    /// Top edge in desktop pixels.
+    pub y: u16,
+    /// Width in pixels.
+    pub width: u16,
+    /// Height in pixels.
+    pub height: u16,
+    /// Bytes per row of `pixels`.
+    pub stride: usize,
+    /// BGRX little endian, i.e. cairo `Format::Rgb24`.
+    pub pixels: Vec<u8>,
+}
+
+impl fmt::Debug for FrameUpdate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FrameUpdate")
+            .field("x", &self.x)
+            .field("y", &self.y)
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("stride", &self.stride)
+            .field("pixels_len", &self.pixels.len())
+            .finish()
+    }
+}
+
+/// Remote pointer changes.
+#[derive(Clone)]
+pub enum PointerEvent {
+    /// Use the default (arrow) cursor.
+    Default,
+    /// Hide the cursor.
+    Hidden,
+    /// Server-side pointer position (for relative/hidden cursor cases).
+    Position { x: u16, y: u16 },
+    /// Cursor image, non-premultiplied RGBA.
+    Bitmap { width: u16, height: u16, hotspot_x: u16, hotspot_y: u16, rgba: Vec<u8> },
+}
+
+impl fmt::Debug for PointerEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Default => f.write_str("Default"),
+            Self::Hidden => f.write_str("Hidden"),
+            Self::Position { x, y } => write!(f, "Position({x}, {y})"),
+            Self::Bitmap { width, height, hotspot_x, hotspot_y, rgba } => write!(
+                f,
+                "Bitmap({width}x{height}, hotspot {hotspot_x},{hotspot_y}, {} bytes)",
+                rgba.len()
+            ),
+        }
+    }
+}
+
+/// Why a session ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DisconnectReason {
+    /// The user closed the session.
+    UserInitiated,
+    /// The server logged off or disconnected the session.
+    ServerInitiated,
+    /// Network failure or timeout.
+    ConnectionLost(String),
+    /// Logon failed.
+    AuthenticationFailed(String),
+    /// The user rejected the server certificate.
+    CertificateRejected,
+    /// Any other error.
+    Error(String),
+}
+
+impl fmt::Display for DisconnectReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UserInitiated => f.write_str("Disconnected by user"),
+            Self::ServerInitiated => f.write_str("Disconnected by the remote computer"),
+            Self::ConnectionLost(m) => write!(f, "Connection lost: {m}"),
+            Self::AuthenticationFailed(m) => write!(f, "Authentication failed: {m}"),
+            Self::CertificateRejected => f.write_str("The server certificate was rejected"),
+            Self::Error(m) => write!(f, "Error: {m}"),
+        }
+    }
+}
+
+/// Events from the engine to the UI.
+#[derive(Debug, Clone)]
+pub enum EngineEvent {
+    /// Human readable progress ("Connecting...", "Securing remote connection...").
+    Status(String),
+    /// Session established.
+    Connected { width: u16, height: u16, session_id: Option<u32>, server_name: String },
+    /// Pixels to paint.
+    Frame(FrameUpdate),
+    /// Desktop size changed; the UI must reallocate its surface.
+    DesktopResized { width: u16, height: u16 },
+    /// Pointer shape/position change.
+    Pointer(PointerEvent),
+    /// Ask the user whether to trust a server certificate.
+    TrustRequest { request_id: u64, host: String, der: Vec<u8>, fingerprint_sha256: String, reason: String },
+    /// Ask the user for credentials.
+    CredentialsRequest { request_id: u64, reason: String },
+    /// Message shown by the server during logon.
+    LogonMessage(String),
+    /// Automatic reconnection in progress.
+    Reconnecting { attempt: u32, max: u32 },
+    /// Session ended; no further events follow.
+    Disconnected(DisconnectReason),
+    /// Non-fatal or startup error text.
+    Error(String),
+}
+
+/// Channel pair for one session.
+#[derive(Debug)]
+pub struct EngineHandle {
+    /// UI -> engine commands.
+    pub commands: mpsc::UnboundedSender<EngineCommand>,
+    /// Engine -> UI events.
+    pub events: mpsc::UnboundedReceiver<EngineEvent>,
+}
+
+/// Start a session on its own tokio runtime thread and return its channels.
+///
+/// Placeholder: the engine worker replaces this body. For now it reports
+/// `EngineEvent::Error("engine not implemented yet")` and returns.
+pub fn spawn(settings: ConnectionSettings, credentials: Option<Credentials>) -> EngineHandle {
+    let _ = (settings, credentials);
+    let (commands, _command_rx) = mpsc::unbounded_channel();
+    let (event_tx, events) = mpsc::unbounded_channel();
+    let _ = event_tx.send(EngineEvent::Error("engine not implemented yet".into()));
+    EngineHandle { commands, events }
+}
