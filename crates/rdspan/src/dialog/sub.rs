@@ -13,7 +13,7 @@ use rdspan_core::settings::{
 };
 
 use super::mapping::{
-    GatewayChoice, MountInfo, drives_from_selection, gateway_choice, gateway_method, keep_or,
+    GatewayChoice, MountInfo, drives_from_selection, gateway_choice, gateway_settings, keep_or,
     parse_mounts, selection_from_drives,
 };
 use crate::ui_util::{check, dropdown, hint_label, mnemonic_label, modal_dialog, section};
@@ -83,6 +83,7 @@ pub fn audio_dialog(parent: &gtk::Window, state: State) {
         } else {
             AudioCaptureMode::Disabled
         };
+        true
     });
 }
 
@@ -235,6 +236,7 @@ pub fn more_dialog(parent: &gtk::Window, state: State) {
                 String::new()
             };
         }
+        true
     });
 }
 
@@ -257,7 +259,7 @@ fn cred_from_index(i: u32) -> GatewayCredentialsSource {
 /// "RD Gateway Server Settings" dialog.
 pub fn gateway_dialog(parent: &gtk::Window, state: State) {
     let base = state.borrow().clone();
-    let choice = gateway_choice(base.gateway_usage_method);
+    let choice = gateway_choice(base.gateway_profile_usage_method, base.gateway_usage_method);
 
     let (conn_frame, conn) = section("Connection settings");
     let auto = radio("_Automatically detect RD Gateway server settings", None);
@@ -281,6 +283,11 @@ pub fn gateway_dialog(parent: &gtk::Window, state: State) {
     method.set_selected(cred_index(base.gateway_credentials_source));
     grid.attach(&mnemonic_label("_Server name:", &server), 0, 0, 1, 1);
     grid.attach(&server, 1, 0, 1, 1);
+    let server_err = gtk::Label::new(Some("Enter the RD Gateway server name."));
+    server_err.set_xalign(0.0);
+    server_err.add_css_class("error");
+    server_err.set_visible(false);
+    grid.attach(&server_err, 1, 3, 1, 1);
     grid.attach(&mnemonic_label("_Logon method:", &method), 0, 1, 1, 1);
     grid.attach(&method, 1, 1, 1, 1);
     let bypass = check("_Bypass RD Gateway server for local addresses");
@@ -316,19 +323,25 @@ pub fn gateway_dialog(parent: &gtk::Window, state: State) {
     conn.append(&never);
 
     let (logon_frame, logon) = section("Logon settings");
-    let user = gtk::Label::new(Some("User name: None specified"));
+    let shown_user = if base.username.is_empty() {
+        "None specified".to_string()
+    } else {
+        super::mapping::join_user(&base.domain, &base.username)
+    };
+    let user = gtk::Label::new(Some(&format!("User name: {shown_user}")));
     user.set_xalign(0.0);
     logon.append(&user);
     let once = check("Use my RD _Gateway credentials for the remote computer");
     once.set_active(base.prompt_credential_once);
     logon.append(&once);
 
+    let err = server_err.clone();
+    server.connect_changed(move |_| err.set_visible(false));
     let content = column(12);
     content.append(&conn_frame);
     content.append(&logon_frame);
 
     modal_dialog(parent, "RD Gateway Server Settings", &content, move || {
-        let mut s = state.borrow_mut();
         let c = if never.is_active() {
             GatewayChoice::DoNotUse
         } else if these.is_active() {
@@ -338,9 +351,16 @@ pub fn gateway_dialog(parent: &gtk::Window, state: State) {
         } else {
             GatewayChoice::Auto
         };
-        s.gateway_usage_method = gateway_method(c, s.gateway_usage_method);
-        s.gateway_profile_usage_method = u8::from(matches!(c, GatewayChoice::UseThese { .. }));
-        s.gateway_hostname = server.text().trim().to_string();
+        let host = server.text().trim().to_string();
+        if matches!(c, GatewayChoice::UseThese { .. }) && host.is_empty() {
+            server_err.set_visible(true);
+            server.grab_focus();
+            return false;
+        }
+        let mut s = state.borrow_mut();
+        (s.gateway_usage_method, s.gateway_profile_usage_method) =
+            gateway_settings(c, s.gateway_usage_method);
+        s.gateway_hostname = host;
         s.gateway_credentials_source = keep_or(
             method.selected(),
             s.gateway_credentials_source,
@@ -348,5 +368,6 @@ pub fn gateway_dialog(parent: &gtk::Window, state: State) {
             cred_from_index,
         );
         s.prompt_credential_once = once.is_active();
+        true
     });
 }

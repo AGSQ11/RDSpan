@@ -3656,7 +3656,6 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "dirs",
  "gtk4",
  "rdspan-core",
  "tokio",

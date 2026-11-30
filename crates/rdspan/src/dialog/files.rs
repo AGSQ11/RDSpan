@@ -1,15 +1,9 @@
 //! `.rdp` file loading and saving for the dialog.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rdspan_core::rdpfile::{load_rdp, save_rdp};
 use rdspan_core::settings::ConnectionSettings;
-
-/// Where "Save" writes when no file was opened: `<config dir>/rdspan/Default.rdp`.
-/// (`rdspan_core::app_state::default_rdp_path` does not exist yet.)
-pub fn default_rdp_path() -> Option<PathBuf> {
-    dirs::config_dir().map(|d| d.join("rdspan").join("Default.rdp"))
-}
 
 /// Load an `.rdp` file, returning a user presentable error.
 pub fn load(path: &Path) -> Result<ConnectionSettings, String> {

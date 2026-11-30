@@ -1,6 +1,9 @@
 //! GTK-free mapping helpers between dialog widgets and [`ConnectionSettings`].
 
-use rdspan_core::settings::{ConnectionType, GatewayUsageMethod, RedirectDrives, ScreenMode};
+use rdspan_core::settings::{
+    ConnectionSettings, ConnectionType, GatewayUsageMethod, RedirectDrives, ScreenMode,
+    split_host_port,
+};
 
 /// Slider sizes offered by mstsc, in ascending order.
 pub const STANDARD_SIZES: [(u32, u32); 13] = [
@@ -97,7 +100,7 @@ pub fn split_user(input: &str) -> (String, String) {
 
 /// Inverse of [`split_user`] for display.
 pub fn join_user(domain: &str, user: &str) -> String {
-    if domain.is_empty() || user.contains('@') {
+    if domain.is_empty() || user.contains('@') || user.contains('\\') {
         user.to_string()
     } else {
         format!("{domain}\\{user}")
@@ -121,8 +124,10 @@ pub struct PerfFlags {
     pub themes: bool,
 }
 
-/// Check box state selected by a connection speed preset (ASSUMED matrix,
-/// the exact mstsc table could not be verified from a reliable source).
+/// Check box state selected by a connection speed preset. The matrix is
+/// FreeRDP's `freerdp_apply_connection_type` table (columns: background,
+/// font smoothing, composition, window drag, menu animation, visual styles).
+/// Auto detect has no preset: its boxes keep the stored values, greyed.
 pub fn preset_flags(t: ConnectionType) -> PerfFlags {
     let f = |background, font_smoothing, composition, window_drag, menu_anims, themes| PerfFlags {
         background,
@@ -135,10 +140,12 @@ pub fn preset_flags(t: ConnectionType) -> PerfFlags {
     match t {
         ConnectionType::Modem => f(false, false, false, false, false, false),
         ConnectionType::LowSpeedBroadband => f(false, false, false, false, false, true),
-        ConnectionType::Satellite => f(false, true, true, false, false, true),
-        ConnectionType::HighSpeedBroadband => f(false, true, true, true, true, true),
-        ConnectionType::Wan => f(false, true, true, true, true, true),
-        ConnectionType::Lan | ConnectionType::AutoDetect => f(true, true, true, true, true, true),
+        ConnectionType::Satellite | ConnectionType::HighSpeedBroadband => {
+            f(false, false, true, false, false, true)
+        }
+        ConnectionType::Wan | ConnectionType::Lan | ConnectionType::AutoDetect => {
+            f(true, true, true, true, true, true)
+        }
     }
 }
 
@@ -189,34 +196,100 @@ pub enum GatewayChoice {
     DoNotUse,
 }
 
-/// Radio shown for a stored usage method.
-pub fn gateway_choice(m: GatewayUsageMethod) -> GatewayChoice {
-    match m {
-        GatewayUsageMethod::DefaultSettings => GatewayChoice::Auto,
-        GatewayUsageMethod::AutoDetect => GatewayChoice::UseThese { bypass_local: true },
+/// Radio shown for stored values (Microsoft: `gatewayprofileusagemethod` 0 is
+/// the automatic profile; with 1 the explicit `gatewayusagemethod` applies).
+pub fn gateway_choice(profile: u8, usage: GatewayUsageMethod) -> GatewayChoice {
+    if profile == 0 {
+        return GatewayChoice::Auto;
+    }
+    match usage {
         GatewayUsageMethod::Always => GatewayChoice::UseThese {
             bypass_local: false,
         },
-        GatewayUsageMethod::BypassLocal | GatewayUsageMethod::Never => GatewayChoice::DoNotUse,
+        GatewayUsageMethod::AutoDetect => GatewayChoice::UseThese { bypass_local: true },
+        _ => GatewayChoice::DoNotUse,
     }
 }
 
-/// Usage method stored for a radio choice. "Do not use" keeps mstsc's
-/// default value 4 when that was already stored, else 0.
-pub fn gateway_method(c: GatewayChoice, base: GatewayUsageMethod) -> GatewayUsageMethod {
+/// `(usage method, profile usage method)` stored for a radio choice. Auto
+/// keeps the stored usage method (never writes 3).
+pub fn gateway_settings(c: GatewayChoice, base: GatewayUsageMethod) -> (GatewayUsageMethod, u8) {
     match c {
-        GatewayChoice::Auto => GatewayUsageMethod::DefaultSettings,
-        GatewayChoice::UseThese { bypass_local: true } => GatewayUsageMethod::AutoDetect,
+        GatewayChoice::Auto => (base, 0),
+        GatewayChoice::UseThese { bypass_local: true } => (GatewayUsageMethod::AutoDetect, 1),
         GatewayChoice::UseThese {
             bypass_local: false,
-        } => GatewayUsageMethod::Always,
-        GatewayChoice::DoNotUse => {
-            if base == GatewayUsageMethod::BypassLocal {
-                base
-            } else {
-                GatewayUsageMethod::Never
-            }
+        } => (GatewayUsageMethod::Always, 1),
+        GatewayChoice::DoNotUse => (GatewayUsageMethod::Never, 1),
+    }
+}
+
+/// Validate what was typed in the Computer box. Accepts `host`, `host:port`,
+/// `[v6]`, `[v6]:port` and a bare IPv6 literal; rejects an empty field, empty
+/// brackets and a `:` without a valid port (1..=65535).
+pub fn validate_address(input: &str) -> Result<(), &'static str> {
+    const BAD_PORT: &str = "The port number is not valid (use 1 to 65535).";
+    let a = input.trim();
+    if a.is_empty() {
+        return Err("Enter the name of the remote computer.");
+    }
+    let port_ok = |p: Option<u16>| match p {
+        Some(p) if p != 0 => Ok(()),
+        _ => Err(BAD_PORT),
+    };
+    if let Some(rest) = a.strip_prefix('[') {
+        let Some(end) = rest.find(']') else {
+            return Err("The address has an unclosed bracket.");
+        };
+        if end == 0 {
+            return Err("The address in brackets is empty.");
         }
+        let tail = &rest[end + 1..];
+        return if tail.is_empty() {
+            Ok(())
+        } else if tail.starts_with(':') {
+            port_ok(split_host_port(a).1)
+        } else {
+            Err("The address is not valid.")
+        };
+    }
+    match a.matches(':').count() {
+        0 => Ok(()),
+        1 => {
+            let (host, port) = split_host_port(a);
+            if host.is_empty() || host == a {
+                return Err(BAD_PORT);
+            }
+            port_ok(port)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Store a user name as typed into `s`. When the text embeds the domain
+/// (`DOMAIN\user` or a UPN) the separate `domain` is cleared; a plain name
+/// leaves the loaded `domain` alone.
+pub fn apply_typed_user(s: &mut ConnectionSettings, typed: &str) {
+    let typed = typed.trim();
+    if typed == join_user(&s.domain, &s.username) {
+        return;
+    }
+    if typed.contains('\\') || typed.contains('@') {
+        s.domain.clear();
+    }
+    s.username = typed.to_string();
+}
+
+/// Credentials identity for the engine/prompt: `DOMAIN\user` is split, a UPN
+/// stays whole, a plain name takes the stored `domain`.
+pub fn identity(s: &ConnectionSettings) -> (String, String) {
+    if s.username.contains('\\') {
+        let (d, u) = split_user(&s.username);
+        (d, u)
+    } else if s.username.contains('@') {
+        (String::new(), s.username.clone())
+    } else {
+        (s.domain.clone(), s.username.clone())
     }
 }
 
@@ -374,7 +447,10 @@ mod tests {
         assert!(!m.themes && !m.background);
         assert!(preset_flags(ConnectionType::LowSpeedBroadband).themes);
         let w = preset_flags(ConnectionType::Wan);
-        assert!(!w.background && w.window_drag);
+        assert!(w.background && w.window_drag);
+        let sat = preset_flags(ConnectionType::Satellite);
+        assert!(sat.composition && !sat.font_smoothing && sat.themes);
+        assert_eq!(sat, preset_flags(ConnectionType::HighSpeedBroadband));
         assert!(preset_flags(ConnectionType::Lan).background);
         for i in 0..7 {
             assert_eq!(connection_type_index(connection_type_from_index(i)), i);
@@ -401,27 +477,82 @@ mod tests {
     #[test]
     fn gateway() {
         use GatewayUsageMethod as G;
-        assert_eq!(gateway_choice(G::DefaultSettings), GatewayChoice::Auto);
+        // A default file (profile 0) opens on Auto.
+        assert_eq!(gateway_choice(0, G::BypassLocal), GatewayChoice::Auto);
         assert_eq!(
-            gateway_choice(G::Always),
+            gateway_choice(1, G::Always),
             GatewayChoice::UseThese {
                 bypass_local: false
             }
         );
         assert_eq!(
-            gateway_choice(G::AutoDetect),
+            gateway_choice(1, G::AutoDetect),
             GatewayChoice::UseThese { bypass_local: true }
         );
-        assert_eq!(gateway_choice(G::Never), GatewayChoice::DoNotUse);
+        assert_eq!(gateway_choice(1, G::Never), GatewayChoice::DoNotUse);
+        assert_eq!(gateway_choice(1, G::BypassLocal), GatewayChoice::DoNotUse);
         assert_eq!(
-            gateway_method(GatewayChoice::DoNotUse, G::BypassLocal),
-            G::BypassLocal
+            gateway_settings(GatewayChoice::Auto, G::BypassLocal),
+            (G::BypassLocal, 0)
         );
-        assert_eq!(gateway_method(GatewayChoice::DoNotUse, G::Always), G::Never);
         assert_eq!(
-            gateway_method(GatewayChoice::Auto, G::Never),
-            G::DefaultSettings
+            gateway_settings(GatewayChoice::DoNotUse, G::Always),
+            (G::Never, 1)
         );
+        assert_eq!(
+            gateway_settings(GatewayChoice::UseThese { bypass_local: true }, G::Never),
+            (G::AutoDetect, 1)
+        );
+    }
+
+    #[test]
+    fn address_validation() {
+        for ok in [
+            "host",
+            "host:3390",
+            "[::1]",
+            "[::1]:3390",
+            "fe80::1",
+            "10.0.0.1:1",
+        ] {
+            assert!(validate_address(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "  ",
+            "host:",
+            "host:abc",
+            "host:0",
+            "host:70000",
+            "[]",
+            "[::1",
+            ":3389",
+            "[::1]x",
+            "[::1]:",
+        ] {
+            assert!(validate_address(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn typed_user_and_identity() {
+        let mut s = ConnectionSettings {
+            domain: "X".into(),
+            username: "bob".into(),
+            ..Default::default()
+        };
+        apply_typed_user(&mut s, "X\\bob");
+        assert_eq!((s.domain.as_str(), s.username.as_str()), ("X", "bob"));
+        apply_typed_user(&mut s, "alice");
+        assert_eq!((s.domain.as_str(), s.username.as_str()), ("X", "alice"));
+        apply_typed_user(&mut s, "CORP\\carol");
+        assert_eq!(
+            (s.domain.as_str(), s.username.as_str()),
+            ("", "CORP\\carol")
+        );
+        assert_eq!(identity(&s), ("CORP".into(), "carol".into()));
+        apply_typed_user(&mut s, "d@corp.com");
+        assert_eq!(identity(&s), (String::new(), "d@corp.com".into()));
     }
 
     #[test]

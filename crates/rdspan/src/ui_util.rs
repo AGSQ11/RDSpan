@@ -151,12 +151,13 @@ pub fn close_on_escape(win: &gtk::Window) {
 }
 
 /// Show a modal dialog with `content`, Cancel and OK buttons. `on_ok` runs when
-/// OK is pressed, before the window closes. Escape closes (cancels).
+/// OK is pressed and returns whether to close the window (false keeps it
+/// open, e.g. after showing a validation error). Escape closes (cancels).
 pub fn modal_dialog(
     parent: &gtk::Window,
     title: &str,
     content: &impl IsA<gtk::Widget>,
-    on_ok: impl Fn() + 'static,
+    on_ok: impl Fn() -> bool + 'static,
 ) -> gtk::Window {
     let win = gtk::Window::builder()
         .title(title)
@@ -186,8 +187,9 @@ pub fn modal_dialog(
     cancel.connect_clicked(move |_| w.close());
     let w = win.clone();
     ok.connect_clicked(move |_| {
-        on_ok();
-        w.close();
+        if on_ok() {
+            w.close();
+        }
     });
     close_on_escape(&win);
     win.present();

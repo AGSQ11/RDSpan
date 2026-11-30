@@ -117,7 +117,9 @@ impl ExperienceTab {
         speed.connect_selected_notify(move |d| {
             let t = connection_type_from_index(d.selected());
             c.set_sensitive(t != ConnectionType::AutoDetect);
-            if !u.get() {
+            // Presets apply on user-driven changes only; auto detect keeps
+            // the current boxes (greyed).
+            if !u.get() && t != ConnectionType::AutoDetect {
                 c.set(preset_flags(t));
             }
         });
@@ -138,20 +140,17 @@ impl ExperienceTab {
         self.speed
             .set_selected(connection_type_index(s.connection_type));
         self.updating.set(false);
-        let auto = s.connection_type == ConnectionType::AutoDetect;
-        self.checks.set_sensitive(!auto);
-        if auto {
-            self.checks.set(preset_flags(ConnectionType::AutoDetect));
-        } else {
-            self.checks.set(PerfFlags {
-                background: !s.disable_wallpaper,
-                font_smoothing: s.allow_font_smoothing,
-                composition: s.allow_desktop_composition,
-                window_drag: !s.disable_full_window_drag,
-                menu_anims: !s.disable_menu_anims,
-                themes: !s.disable_themes,
-            });
-        }
+        self.checks
+            .set_sensitive(s.connection_type != ConnectionType::AutoDetect);
+        // Always the stored flags, also for auto detect (shown greyed).
+        self.checks.set(PerfFlags {
+            background: !s.disable_wallpaper,
+            font_smoothing: s.allow_font_smoothing,
+            composition: s.allow_desktop_composition,
+            window_drag: !s.disable_full_window_drag,
+            menu_anims: !s.disable_menu_anims,
+            themes: !s.disable_themes,
+        });
         self.bitmap_cache.set_active(s.bitmap_cache_persist_enable);
         self.reconnect.set_active(s.autoreconnection_enabled);
     }

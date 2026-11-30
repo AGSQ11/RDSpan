@@ -15,17 +15,18 @@ use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk, cairo, gio, glib};
+use rdspan_core::app_state::{self, AppState};
+use rdspan_core::credentials::{credential_key, default_store};
 use rdspan_core::settings::{ConnectionSettings, Credentials};
 
 use crate::credentials_dialog;
 use crate::ui_util::message;
-use mapping::join_user;
+use mapping::{apply_typed_user, identity, join_user, validate_address};
 
 /// Callback invoked when the user chooses Connect.
-pub type ConnectFn = Rc<dyn Fn(ConnectionSettings, Option<Credentials>)>;
-
-/// Maximum number of remembered computers.
-const MRU_MAX: usize = 10;
+/// The last argument is the "Remember me" flag of the credentials prompt
+/// (the password has already been stored off-thread when it is true).
+pub type ConnectFn = Rc<dyn Fn(ConnectionSettings, Option<Credentials>, bool)>;
 
 const HELP_TEXT: &str = "Enter the name of the remote computer (host or host:port) and, optionally, \
 your user name, then choose Connect. Use the tabs to change display, local resource, performance \
@@ -101,6 +102,45 @@ fn banner() -> gtk::Box {
     b
 }
 
+/// Look up a saved password on a worker thread (the store blocks on D-Bus).
+async fn lookup_password(settings: &ConnectionSettings) -> Option<String> {
+    let (host, user) = credential_key(settings);
+    if user.is_empty() {
+        return None;
+    }
+    let found =
+        gio::spawn_blocking(move || default_store().get(&host, &user).map_err(|e| e.to_string()))
+            .await;
+    match found {
+        Ok(Ok(pw)) => pw,
+        Ok(Err(e)) => {
+            tracing::warn!("saved credential lookup failed: {e}");
+            None
+        }
+        Err(_) => None,
+    }
+}
+
+/// Save a password on a worker thread, logging only the backend used.
+fn store_password(settings: &ConnectionSettings, password: String) {
+    let (host, user) = credential_key(settings);
+    glib::spawn_future_local(async move {
+        let res = gio::spawn_blocking(move || {
+            let store = default_store();
+            store
+                .set(&host, &user, &password)
+                .map(|()| store.kind())
+                .map_err(|e| e.to_string())
+        })
+        .await;
+        match res {
+            Ok(Ok(kind)) => tracing::debug!(?kind, "saved credentials stored"),
+            Ok(Err(e)) => tracing::warn!("cannot store credentials: {e}"),
+            Err(_) => tracing::warn!("credential store thread panicked"),
+        }
+    });
+}
+
 /// The connection dialog window and all of its widgets.
 pub struct ConnectionDialog {
     window: gtk::ApplicationWindow,
@@ -116,7 +156,7 @@ pub struct ConnectionDialog {
     toggle: gtk::Button,
     options_visible: Cell<bool>,
     current_path: RefCell<Option<PathBuf>>,
-    mru: Rc<RefCell<Vec<String>>>,
+    app_state: Rc<RefCell<AppState>>,
     on_connect: ConnectFn,
 }
 
@@ -125,7 +165,7 @@ impl ConnectionDialog {
     pub fn new(
         app: &gtk::Application,
         initial: &ConnectionSettings,
-        mru: Rc<RefCell<Vec<String>>>,
+        app_state: Rc<RefCell<AppState>>,
         on_connect: ConnectFn,
     ) -> Rc<Self> {
         let state = Rc::new(RefCell::new(initial.clone()));
@@ -198,12 +238,22 @@ impl ConnectionDialog {
             toggle,
             options_visible: Cell::new(true),
             current_path: RefCell::new(None),
-            mru,
+            app_state,
             on_connect,
         });
-        this.general.set_mru(&this.mru.borrow());
+        this.general.set_mru(&this.app_state.borrow().mru);
         this.apply_settings(initial);
         this.wire(&connect, &help);
+        // Offer the pixel sizes of the monitor the window really opens on.
+        let weak = Rc::downgrade(&this);
+        this.window.connect_map(move |win| {
+            let monitor = win
+                .surface()
+                .and_then(|surface| WidgetExt::display(win).monitor_at_surface(&surface));
+            if let (Some(t), Some(m)) = (weak.upgrade(), monitor) {
+                t.display.set_monitor(display::monitor_pixels(&m));
+            }
+        });
         this
     }
 
@@ -317,35 +367,78 @@ impl ConnectionDialog {
     }
 
     fn connect(self: &Rc<Self>) {
+        if let Err(e) = validate_address(&self.general.computer.text()) {
+            self.general.show_computer_error(e);
+            return;
+        }
         let settings = self.current_settings();
-        if settings.full_address.trim().is_empty() {
-            self.general
-                .show_computer_error("Enter the name of the remote computer.");
+        self.connect_settings(settings, false);
+    }
+
+    /// Run the connect flow for `settings`: update the MRU, find saved
+    /// credentials (off the main thread) or prompt, then call `on_connect`.
+    /// With `auto` (a loaded .rdp file) the dialog stays hidden unless the
+    /// user has to be asked something.
+    pub fn connect_settings(self: &Rc<Self>, settings: ConnectionSettings, auto: bool) {
+        let typed = self.general.computer.text().trim().to_string();
+        if let Err(e) = validate_address(&typed) {
+            self.present();
+            self.general.show_computer_error(e);
             return;
         }
         {
-            let mut mru = self.mru.borrow_mut();
-            let addr = self.general.computer.text().trim().to_string();
-            mru.retain(|m| *m != addr);
-            mru.insert(0, addr);
-            mru.truncate(MRU_MAX);
-            self.general.set_mru(&mru);
-        }
-        if !settings.prompt_for_credentials {
-            (self.on_connect)(settings, None);
-            return;
+            let mut st = self.app_state.borrow_mut();
+            st.push_mru(&typed);
+            if let Err(e) = st.save() {
+                tracing::warn!("cannot save application state: {e}");
+            }
+            self.general.set_mru(&st.mru);
         }
         let this = self.clone();
         glib::spawn_future_local(async move {
-            let user = join_user(&settings.domain, &settings.username);
-            let host = settings.host().to_string();
-            if let Some((creds, remember)) =
-                credentials_dialog::prompt(&this.window, &host, &user).await
-            {
-                tracing::debug!(remember, "credentials entered");
-                (this.on_connect)(settings, Some(creds));
-            }
+            this.resolve_and_connect(settings, auto).await;
         });
+    }
+
+    async fn resolve_and_connect(self: &Rc<Self>, mut settings: ConnectionSettings, auto: bool) {
+        let mut creds = None;
+        if !settings.prompt_for_credentials
+            && let Some(pw) = lookup_password(&settings).await
+        {
+            let (domain, username) = identity(&settings);
+            creds = Some(Credentials {
+                username,
+                domain,
+                password: Some(pw),
+                smartcard_pin: None,
+            });
+        }
+        let mut remember = false;
+        if creds.is_none() {
+            if auto {
+                self.present();
+            }
+            let (domain, username) = identity(&settings);
+            let shown = join_user(&domain, &username);
+            let host = settings.host().to_string();
+            let Some((mut c, rem)) = credentials_dialog::prompt(&self.window, &host, &shown).await
+            else {
+                return;
+            };
+            apply_typed_user(&mut settings, &join_user(&c.domain, &c.username));
+            if c.domain.is_empty() && !c.username.contains('@') {
+                c.domain = settings.domain.clone();
+            }
+            if rem && let Some(pw) = c.password.clone() {
+                store_password(&settings, pw);
+            }
+            remember = rem;
+            creds = Some(c);
+        }
+        (self.on_connect)(settings, creds, remember);
+        if auto && !self.window.is_visible() {
+            self.window.destroy();
+        }
     }
 
     fn report(&self, what: &str, err: &str) {
@@ -357,14 +450,7 @@ impl ConnectionDialog {
             .current_path
             .borrow()
             .clone()
-            .or_else(files::default_rdp_path);
-        let Some(path) = path else {
-            self.report(
-                "Cannot save the connection settings",
-                "No configuration folder is available.",
-            );
-            return;
-        };
+            .unwrap_or_else(app_state::default_rdp_path);
         if let Err(e) = files::save(&self.current_settings(), &path) {
             self.report("Cannot save the connection settings", &e);
         }
@@ -396,7 +482,7 @@ impl ConnectionDialog {
                 path.set_extension("rdp");
             }
             match files::save(&this.current_settings(), &path) {
-                Ok(()) => *this.current_path.borrow_mut() = Some(path),
+                Ok(()) => this.set_current_path(path),
                 Err(e) => this.report("Cannot save the connection settings", &e),
             }
         });
@@ -418,14 +504,21 @@ impl ConnectionDialog {
         match files::load(&path) {
             Ok(s) => {
                 self.apply_settings(&s);
-                *self.current_path.borrow_mut() = Some(path);
+                self.set_current_path(path);
             }
             Err(e) => self.report("Cannot open the connection settings", &e),
         }
     }
 
-    /// Remember the file that Save writes to.
+    /// Remember the file that Save writes to (also recorded in the app state).
     pub fn set_current_path(&self, path: PathBuf) {
+        {
+            let mut st = self.app_state.borrow_mut();
+            st.last_settings_path = Some(path.clone());
+            if let Err(e) = st.save() {
+                tracing::warn!("cannot save application state: {e}");
+            }
+        }
         *self.current_path.borrow_mut() = Some(path);
     }
 }

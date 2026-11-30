@@ -4,7 +4,7 @@ use gtk4::prelude::*;
 use gtk4::{self as gtk};
 use rdspan_core::settings::{ConnectionSettings, DEFAULT_PORT};
 
-use super::mapping::{join_user, split_user};
+use super::mapping::{apply_typed_user, join_user};
 use crate::ui_util::{check, hint_label, mnemonic_label, page, section};
 
 /// Widgets of the General tab.
@@ -72,7 +72,7 @@ impl GeneralTab {
         logon.append(&hint_label(
             "You will be asked for credentials when you connect. To use saved credentials, clear the following check box.",
         ));
-        let ask_creds = check("_Always ask for credentials");
+        let ask_creds = check("Al_ways ask for credentials");
         logon.append(&ask_creds);
 
         let (conn_frame, conn) = section("Connection settings");
@@ -82,7 +82,7 @@ impl GeneralTab {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
         let save = gtk::Button::with_mnemonic("_Save");
         let save_as = gtk::Button::with_mnemonic("Save _As...");
-        let open = gtk::Button::with_mnemonic("_Open...");
+        let open = gtk::Button::with_mnemonic("Op_en...");
         row.append(&save);
         row.append(&save_as);
         row.append(&open);
@@ -160,9 +160,7 @@ impl GeneralTab {
     /// Write widget state into settings.
     pub fn write(&self, s: &mut ConnectionSettings) {
         s.set_full_address(self.computer.text().trim(), DEFAULT_PORT);
-        let (domain, user) = split_user(&self.username.text());
-        s.domain = domain;
-        s.username = user;
+        apply_typed_user(s, &self.username.text());
         s.prompt_for_credentials = self.ask_creds.is_active();
     }
 }

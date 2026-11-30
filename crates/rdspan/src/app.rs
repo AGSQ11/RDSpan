@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk, gdk, gio};
+use rdspan_core::app_state::AppState;
 use rdspan_core::settings::{ConnectionSettings, DEFAULT_PORT, ScreenMode};
 
 use crate::CliArgs;
@@ -95,14 +96,15 @@ fn load_css() {
 /// Run the application until the last window closes.
 pub fn run(cli: CliArgs) -> gtk::glib::ExitCode {
     let app = gtk::Application::builder().application_id(APP_ID).build();
-    let mru: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
     app.connect_activate(move |app| {
         load_css();
         let startup = startup_from_cli(&cli);
+        let app_state = Rc::new(RefCell::new(AppState::load()));
 
         let hook_app = app.clone();
-        let on_connect: ConnectFn = Rc::new(move |settings, creds| {
-            tracing::info!(settings = ?settings, credentials = ?creds, "connect requested");
+        let on_connect: ConnectFn = Rc::new(move |settings, creds, remember| {
+            // Debug only; `Credentials` redacts secrets in its Debug output.
+            tracing::debug!(settings = ?settings, credentials = ?creds, remember, "connect requested");
             let guard = hook_app.hold();
             let alert = gtk::AlertDialog::builder()
                 .message("Session window is being wired")
@@ -112,21 +114,28 @@ pub fn run(cli: CliArgs) -> gtk::glib::ExitCode {
             alert.choose(
                 hook_app.active_window().as_ref(),
                 gio::Cancellable::NONE,
-                move |_| {
-                    drop(guard);
-                },
+                move |_| drop(guard),
             );
         });
 
-        if startup.auto_connect {
-            on_connect(startup.settings, None);
-            return;
-        }
-        let dialog = ConnectionDialog::new(app, &startup.settings, mru.clone(), on_connect);
-        if let Some(path) = startup.file
+        let dialog = ConnectionDialog::new(app, &startup.settings, app_state, on_connect);
+        if let Some(path) = startup.file.clone()
             && startup.file_error.is_none()
         {
             dialog.set_current_path(path);
+        }
+        // The window keeps its dialog alive through this closure. That is an
+        // intentional reference cycle (dialog -> window -> closure -> dialog)
+        // for the lifetime of the process; it is released at exit.
+        let keep = dialog.clone();
+        dialog.window().connect_destroy(move |_| {
+            let _ = &keep;
+        });
+
+        if startup.auto_connect {
+            // Same path as the Connect button (saved credentials, prompt).
+            dialog.connect_settings(startup.settings, true);
+            return;
         }
         dialog.present();
         if let Some(err) = &startup.file_error {
@@ -137,11 +146,6 @@ pub fn run(cli: CliArgs) -> gtk::glib::ExitCode {
                 .build()
                 .show(Some(dialog.window()));
         }
-        // Keep the dialog alive as long as its window.
-        let keep = dialog.clone();
-        dialog.window().connect_destroy(move |_| {
-            let _ = &keep;
-        });
     });
     // CLI was already consumed by clap; do not let GTK re-parse it.
     app.run_with_args::<&str>(&[])

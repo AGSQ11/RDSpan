@@ -71,7 +71,7 @@ impl LocalTab {
         row.append(&printers);
         row.append(&clipboard);
         dev.append(&row);
-        let more = gtk::Button::with_mnemonic("M_ore...");
+        let more = gtk::Button::with_mnemonic("Mo_re...");
         more.set_halign(gtk::Align::Start);
         dev.append(&more);
 

@@ -1,17 +1,17 @@
 //! Display tab: size slider, multi-monitor, colors, connection bar.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk, gdk};
 use rdspan_core::settings::{ColorDepth, ConnectionSettings, ScreenMode};
 
-use super::mapping::{SizeStep, step_index_for, step_text, steps_for_monitor};
+use super::mapping::{SizeStep, keep_or, step_index_for, step_text, steps_for_monitor};
 use crate::ui_util::{check, dropdown, hint_label, page, section};
 
 struct State {
-    steps: Vec<SizeStep>,
+    steps: RefCell<Vec<SizeStep>>,
     custom: Cell<Option<(u32, u32)>>,
     dirty: Cell<bool>,
     updating: Cell<bool>,
@@ -29,15 +29,22 @@ pub struct DisplayTab {
     state: Rc<State>,
 }
 
-/// Size of the first (primary) monitor in logical pixels.
+/// Size in physical pixels (geometry times scale factor) of `monitor`.
+pub fn monitor_pixels(m: &gdk::Monitor) -> (u32, u32) {
+    let g = m.geometry();
+    let k = m.scale_factor().max(1);
+    (
+        (g.width() * k).max(0) as u32,
+        (g.height() * k).max(0) as u32,
+    )
+}
+
+/// Pixel size of the first monitor (used before a window exists).
 pub fn primary_monitor_size() -> (u32, u32) {
     gdk::Display::default()
         .and_then(|d| d.monitors().item(0))
         .and_then(|m| m.downcast::<gdk::Monitor>().ok())
-        .map(|m| {
-            let g = m.geometry();
-            (g.width().max(0) as u32, g.height().max(0) as u32)
-        })
+        .map(|m| monitor_pixels(&m))
         .unwrap_or((1920, 1080))
 }
 
@@ -48,13 +55,22 @@ const DEPTHS: [ColorDepth; 4] = [
     ColorDepth::Bpp32,
 ];
 
+fn depth_index(d: ColorDepth) -> u32 {
+    DEPTHS.iter().position(|x| *x == d).unwrap_or(3) as u32
+}
+
+fn depth_from_index(i: u32) -> ColorDepth {
+    DEPTHS.get(i as usize).copied().unwrap_or_default()
+}
+
 impl DisplayTab {
     /// Build the tab for a primary monitor of the given size.
     pub fn new(monitor: (u32, u32)) -> Self {
         let steps = steps_for_monitor(monitor);
         let last = (steps.len() - 1) as f64;
+        let count = steps.len();
         let state = Rc::new(State {
-            steps,
+            steps: RefCell::new(steps),
             custom: Cell::new(None),
             dirty: Cell::new(false),
             updating: Cell::new(false),
@@ -68,7 +84,7 @@ impl DisplayTab {
         scale.set_draw_value(false);
         scale.set_round_digits(0);
         scale.set_hexpand(true);
-        for i in 0..state.steps.len() {
+        for i in 0..count {
             scale.add_mark(i as f64, gtk::PositionType::Bottom, None);
         }
         scale.update_property(&[gtk::accessible::Property::Label("Remote desktop size")]);
@@ -115,7 +131,7 @@ impl DisplayTab {
         let label = size_value.clone();
         scale.connect_value_changed(move |s| {
             let i = s.value().round() as usize;
-            if let Some(step) = st.steps.get(i) {
+            if let Some(step) = st.steps.borrow().get(i) {
                 label.set_text(&step_text(*step));
             }
             if !st.updating.get() {
@@ -123,6 +139,10 @@ impl DisplayTab {
             }
         });
         size_value.set_text(&step_text(SizeStep::FullScreen));
+
+        // A multi-monitor session always uses the full screen: grey the slider.
+        let sc = scale.clone();
+        multimon.connect_toggled(move |m| sc.set_sensitive(!m.is_active()));
 
         Self {
             page,
@@ -135,24 +155,59 @@ impl DisplayTab {
         }
     }
 
+    /// Re-filter the slider for a (new) monitor size, keeping the selection.
+    pub fn set_monitor(&self, monitor: (u32, u32)) {
+        let st = &self.state;
+        let new = steps_for_monitor(monitor);
+        if *st.steps.borrow() == new {
+            return;
+        }
+        let old = st
+            .steps
+            .borrow()
+            .get(self.scale.value().round() as usize)
+            .copied();
+        st.updating.set(true);
+        self.scale.clear_marks();
+        self.scale.set_range(0.0, (new.len() - 1) as f64);
+        for i in 0..new.len() {
+            self.scale
+                .add_mark(i as f64, gtk::PositionType::Bottom, None);
+        }
+        let idx = match old {
+            Some(SizeStep::Size(w, h)) => {
+                step_index_for(&new, ScreenMode::Windowed, Some(w), Some(h)).0
+            }
+            _ => new.len() - 1,
+        };
+        *st.steps.borrow_mut() = new;
+        self.scale.set_value(idx as f64);
+        st.updating.set(false);
+        if st.custom.get().is_none() {
+            let step = st.steps.borrow()[idx];
+            self.size_value.set_text(&step_text(step));
+        }
+    }
+
     /// Load widget state from settings.
     pub fn apply(&self, s: &ConnectionSettings) {
         let st = &self.state;
         st.updating.set(true);
-        let (i, custom) =
-            step_index_for(&st.steps, s.screen_mode, s.desktop_width, s.desktop_height);
+        let steps = st.steps.borrow();
+        let (i, custom) = step_index_for(&steps, s.screen_mode, s.desktop_width, s.desktop_height);
         self.scale.set_value(i as f64);
         st.custom.set(custom);
         st.dirty.set(false);
         st.updating.set(false);
         let text = match custom {
             Some((w, h)) => step_text(SizeStep::Size(w, h)),
-            None => step_text(st.steps[i]),
+            None => step_text(steps[i]),
         };
         self.size_value.set_text(&text);
+        drop(steps);
         self.multimon.set_active(s.use_multimon);
-        let di = DEPTHS.iter().position(|d| *d == s.session_bpp).unwrap_or(3);
-        self.colors.set_selected(di as u32);
+        self.scale.set_sensitive(!s.use_multimon);
+        self.colors.set_selected(depth_index(s.session_bpp));
         self.conn_bar.set_active(s.display_connection_bar);
     }
 
@@ -165,7 +220,7 @@ impl DisplayTab {
                 s.desktop_width = Some(w);
                 s.desktop_height = Some(h);
             }
-            _ => match st.steps.get(self.scale.value().round() as usize) {
+            _ => match st.steps.borrow().get(self.scale.value().round() as usize) {
                 Some(SizeStep::Size(w, h)) => {
                     s.screen_mode = ScreenMode::Windowed;
                     s.desktop_width = Some(*w);
@@ -176,10 +231,12 @@ impl DisplayTab {
             },
         }
         s.use_multimon = self.multimon.is_active();
-        s.session_bpp = DEPTHS
-            .get(self.colors.selected() as usize)
-            .copied()
-            .unwrap_or_default();
+        s.session_bpp = keep_or(
+            self.colors.selected(),
+            s.session_bpp,
+            depth_index,
+            depth_from_index,
+        );
         s.display_connection_bar = self.conn_bar.is_active();
     }
 }
