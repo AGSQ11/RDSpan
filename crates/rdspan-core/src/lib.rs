@@ -2,6 +2,7 @@
 //! RDP engine, `.rdp` file handling, key mapping, certificate trust and
 //! credential storage. This crate never depends on GTK.
 
+pub mod app_state;
 pub mod credentials;
 pub mod engine;
 pub mod keymap;

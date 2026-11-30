@@ -1,0 +1,238 @@
+//! Persisted application state (`$XDG_CONFIG_HOME/rdspan/state.json`): the
+//! recent-computers list (like mstsc's Computer combo box), the last window
+//! geometry and the last used `.rdp` path.
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+/// Maximum number of computers kept in the MRU list (mstsc keeps 10).
+pub const MAX_MRU: usize = 10;
+
+/// Errors from saving state.
+#[derive(Debug, thiserror::Error)]
+pub enum StateError {
+    /// File system error.
+    #[error("i/o error: {0}")]
+    Io(#[from] std::io::Error),
+    /// Serialisation error.
+    #[error("state format error: {0}")]
+    Format(#[from] serde_json::Error),
+    /// No config directory is available.
+    #[error("no state location available")]
+    Unavailable,
+}
+
+/// Window position and size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WindowGeometry {
+    /// Left edge in pixels (may be negative on multi-monitor setups).
+    pub x: i32,
+    /// Top edge in pixels.
+    pub y: i32,
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Whether the window was maximized.
+    #[serde(default)]
+    pub maximized: bool,
+}
+
+/// Persisted state. Unknown JSON fields are ignored and missing ones default,
+/// so older and newer versions can share the file.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppState {
+    /// Recently used computers, most recent first (at most [`MAX_MRU`]).
+    pub mru: Vec<String>,
+    /// Geometry of the main window when last closed.
+    pub window: Option<WindowGeometry>,
+    /// Last `.rdp` file opened or saved.
+    pub last_settings_path: Option<PathBuf>,
+    /// Where this state is stored; not serialised. `None` means the default path.
+    #[serde(skip)]
+    path: Option<PathBuf>,
+}
+
+/// `$XDG_CONFIG_HOME/rdspan/state.json`, if a config directory exists.
+pub fn state_path() -> Option<PathBuf> {
+    dirs::config_dir().map(|d| d.join("rdspan").join("state.json"))
+}
+
+/// `$XDG_CONFIG_HOME/rdspan/Default.rdp` (mstsc keeps `Default.rdp` in
+/// Documents; RDSpan keeps it under the config directory). Falls back to a
+/// relative `Default.rdp` when no config directory exists.
+pub fn default_rdp_path() -> PathBuf {
+    dirs::config_dir()
+        .map(|d| d.join("rdspan").join("Default.rdp"))
+        .unwrap_or_else(|| PathBuf::from("Default.rdp"))
+}
+
+/// The user's Documents directory (default location of saved `.rdp` files),
+/// falling back to the home directory.
+pub fn documents_dir() -> Option<PathBuf> {
+    dirs::document_dir().or_else(dirs::home_dir)
+}
+
+impl AppState {
+    /// Loads the state from the default path; never fails (defaults on any error).
+    pub fn load() -> Self {
+        match state_path() {
+            Some(p) => Self::load_from(&p),
+            None => Self::default(),
+        }
+    }
+
+    /// Loads from an explicit path; never fails. The path is remembered for [`save`](Self::save).
+    pub fn load_from(path: &Path) -> Self {
+        let mut s = match fs::read(path) {
+            Ok(bytes) => serde_json::from_slice::<AppState>(&bytes).unwrap_or_else(|e| {
+                tracing::warn!("ignoring unreadable state file {}: {e}", path.display());
+                AppState::default()
+            }),
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    tracing::warn!("cannot read state file {}: {e}", path.display());
+                }
+                AppState::default()
+            }
+        };
+        s.mru.truncate(MAX_MRU);
+        s.path = Some(path.to_owned());
+        s
+    }
+
+    /// Saves to the path it was loaded from (or the default path).
+    pub fn save(&self) -> Result<(), StateError> {
+        let path = match &self.path {
+            Some(p) => p.clone(),
+            None => state_path().ok_or(StateError::Unavailable)?,
+        };
+        self.save_to(&path)
+    }
+
+    /// Saves to an explicit path (atomic replace; directory created).
+    pub fn save_to(&self, path: &Path) -> Result<(), StateError> {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir)?;
+        }
+        let json = serde_json::to_vec_pretty(self)?;
+        let tmp = path.with_extension("json.tmp");
+        {
+            let mut f = fs::File::create(&tmp)?;
+            f.write_all(&json)?;
+            f.sync_all()?;
+        }
+        fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    /// Moves `computer` to the front of the MRU list (case-insensitive
+    /// de-duplication, empty strings ignored) and trims to [`MAX_MRU`].
+    pub fn push_mru(&mut self, computer: &str) {
+        let c = computer.trim();
+        if c.is_empty() {
+            return;
+        }
+        self.mru.retain(|m| !m.eq_ignore_ascii_case(c));
+        self.mru.insert(0, c.to_owned());
+        self.mru.truncate(MAX_MRU);
+    }
+
+    /// Removes `computer` from the MRU list (case-insensitive).
+    pub fn remove_mru(&mut self, computer: &str) {
+        self.mru
+            .retain(|m| !m.eq_ignore_ascii_case(computer.trim()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("rdspan-state-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        root.join("cfg").join("state.json")
+    }
+
+    #[test]
+    fn mru_behaviour() {
+        let mut s = AppState::default();
+        for i in 0..15 {
+            s.push_mru(&format!("host{i}"));
+        }
+        assert_eq!(s.mru.len(), MAX_MRU);
+        assert_eq!(s.mru[0], "host14");
+        s.push_mru("HOST10");
+        s.push_mru("host12");
+        assert_eq!(s.mru[0], "host12");
+        assert_eq!(s.mru[1], "HOST10");
+        assert_eq!(
+            s.mru
+                .iter()
+                .filter(|m| m.eq_ignore_ascii_case("host10"))
+                .count(),
+            1
+        );
+        s.push_mru("  ");
+        assert_eq!(s.mru.len(), MAX_MRU);
+        s.remove_mru("host12");
+        assert_eq!(s.mru[0], "HOST10");
+    }
+
+    #[test]
+    fn save_and_load_round_trip() {
+        let p = tmp("rt");
+        let mut s = AppState::load_from(&p);
+        assert_eq!(
+            s,
+            AppState {
+                path: Some(p.clone()),
+                ..AppState::default()
+            }
+        );
+        s.push_mru("a.example.com");
+        s.window = Some(WindowGeometry {
+            x: -10,
+            y: 20,
+            width: 800,
+            height: 600,
+            maximized: true,
+        });
+        s.last_settings_path = Some(PathBuf::from("/tmp/x.rdp"));
+        s.save().unwrap();
+        let back = AppState::load_from(&p);
+        assert_eq!(back.mru, vec!["a.example.com"]);
+        assert_eq!(back.window, s.window);
+        assert_eq!(back.last_settings_path, s.last_settings_path);
+        fs::remove_dir_all(p.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn corrupt_and_partial_files_do_not_fail() {
+        let p = tmp("bad");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "{ nope").unwrap();
+        assert!(AppState::load_from(&p).mru.is_empty());
+        fs::write(&p, r#"{"mru":["a","b"],"future_field":1}"#).unwrap();
+        assert_eq!(AppState::load_from(&p).mru, vec!["a", "b"]);
+        let many: Vec<String> = (0..30).map(|i| format!("h{i}")).collect();
+        fs::write(
+            &p,
+            serde_json::to_vec(&serde_json::json!({ "mru": many })).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(AppState::load_from(&p).mru.len(), MAX_MRU);
+        fs::remove_dir_all(p.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn default_paths_are_under_rdspan() {
+        let p = default_rdp_path();
+        assert!(p.ends_with("Default.rdp"));
+    }
+}
