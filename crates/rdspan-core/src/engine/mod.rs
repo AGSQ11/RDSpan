@@ -1,10 +1,37 @@
 //! UI <-> engine contract. The GUI sends [`EngineCommand`]s and receives
 //! [`EngineEvent`]s over tokio channels; it never touches protocol state.
-//! The engine worker replaces the placeholder [`spawn`] in this module.
+//!
+//! # Engine layout
+//!
+//! | module | role |
+//! |---|---|
+//! | `config` | [`ConnectionSettings`] to `ironrdp_connector::Config` |
+//! | `connect` | TCP, X.224, TLS + trust callback, CredSSP, redirection, NLA fallback |
+//! | `session` | active stage loop, frames, pointer, reactivation, resize debounce |
+//! | `input` | [`EngineCommand`] to fast-path/slow-path input events |
+//! | `channels` | [`channels::EngineContext`] and the channel hook points |
+//! | `router` | trust/credential prompt routing and cancellation |
+//! | `reconnect` | auto-reconnect backoff schedule |
+//! | `runner` | orchestration (credentials, connect, reconnect) |
+//!
+//! # Settings to connector config
+//!
+//! See [`config::build_config`]; each mapped field is documented in `config.rs` and
+//! covered by tests.
 
 use std::fmt;
+use std::thread;
 
 use tokio::sync::mpsc;
+
+pub mod channels;
+pub mod config;
+pub mod connect;
+pub mod input;
+pub mod reconnect;
+pub mod router;
+pub mod runner;
+pub mod session;
 
 use crate::settings::{ConnectionSettings, Credentials, MonitorSpec};
 
@@ -27,7 +54,11 @@ pub enum MouseButton {
 #[derive(Debug, Clone)]
 pub enum EngineCommand {
     /// Keyboard scancode (RDP set 1).
-    Key { scancode: u16, extended: bool, pressed: bool },
+    Key {
+        scancode: u16,
+        extended: bool,
+        pressed: bool,
+    },
     /// Unicode character input (for keys with no scancode).
     Unicode { ch: char, pressed: bool },
     /// Pointer position in remote desktop pixels.
@@ -39,17 +70,34 @@ pub enum EngineCommand {
     /// Release every key and button currently considered pressed (focus loss).
     ReleaseAllKeys,
     /// Synchronise lock key state.
-    SyncLocks { scroll: bool, num: bool, caps: bool, kana: bool },
+    SyncLocks {
+        scroll: bool,
+        num: bool,
+        caps: bool,
+        kana: bool,
+    },
     /// Request a new desktop size (dynamic resolution).
-    Resize { width: u16, height: u16, scale_percent: u32, physical_mm: Option<(u32, u32)> },
+    Resize {
+        width: u16,
+        height: u16,
+        scale_percent: u32,
+        physical_mm: Option<(u32, u32)>,
+    },
     /// Request a multi-monitor layout.
     MonitorLayout(Vec<MonitorSpec>),
     /// Ask the server to resend the full screen.
     RefreshScreen,
     /// Answer to [`EngineEvent::TrustRequest`].
-    TrustDecision { request_id: u64, accept: bool, remember: bool },
+    TrustDecision {
+        request_id: u64,
+        accept: bool,
+        remember: bool,
+    },
     /// Answer to [`EngineEvent::CredentialsRequest`]; `None` means cancelled.
-    CredentialsReply { request_id: u64, credentials: Option<Credentials> },
+    CredentialsReply {
+        request_id: u64,
+        credentials: Option<Credentials>,
+    },
     /// Close the session.
     Disconnect,
 }
@@ -94,7 +142,13 @@ pub enum PointerEvent {
     /// Server-side pointer position (for relative/hidden cursor cases).
     Position { x: u16, y: u16 },
     /// Cursor image, non-premultiplied RGBA.
-    Bitmap { width: u16, height: u16, hotspot_x: u16, hotspot_y: u16, rgba: Vec<u8> },
+    Bitmap {
+        width: u16,
+        height: u16,
+        hotspot_x: u16,
+        hotspot_y: u16,
+        rgba: Vec<u8>,
+    },
 }
 
 impl fmt::Debug for PointerEvent {
@@ -103,7 +157,13 @@ impl fmt::Debug for PointerEvent {
             Self::Default => f.write_str("Default"),
             Self::Hidden => f.write_str("Hidden"),
             Self::Position { x, y } => write!(f, "Position({x}, {y})"),
-            Self::Bitmap { width, height, hotspot_x, hotspot_y, rgba } => write!(
+            Self::Bitmap {
+                width,
+                height,
+                hotspot_x,
+                hotspot_y,
+                rgba,
+            } => write!(
                 f,
                 "Bitmap({width}x{height}, hotspot {hotspot_x},{hotspot_y}, {} bytes)",
                 rgba.len()
@@ -148,7 +208,12 @@ pub enum EngineEvent {
     /// Human readable progress ("Connecting...", "Securing remote connection...").
     Status(String),
     /// Session established.
-    Connected { width: u16, height: u16, session_id: Option<u32>, server_name: String },
+    Connected {
+        width: u16,
+        height: u16,
+        session_id: Option<u32>,
+        server_name: String,
+    },
     /// Pixels to paint.
     Frame(FrameUpdate),
     /// Desktop size changed; the UI must reallocate its surface.
@@ -156,7 +221,13 @@ pub enum EngineEvent {
     /// Pointer shape/position change.
     Pointer(PointerEvent),
     /// Ask the user whether to trust a server certificate.
-    TrustRequest { request_id: u64, host: String, der: Vec<u8>, fingerprint_sha256: String, reason: String },
+    TrustRequest {
+        request_id: u64,
+        host: String,
+        der: Vec<u8>,
+        fingerprint_sha256: String,
+        reason: String,
+    },
     /// Ask the user for credentials.
     CredentialsRequest { request_id: u64, reason: String },
     /// Message shown by the server during logon.
@@ -178,14 +249,50 @@ pub struct EngineHandle {
     pub events: mpsc::UnboundedReceiver<EngineEvent>,
 }
 
-/// Start a session on its own tokio runtime thread and return its channels.
+/// Start a session on its own thread (tokio multi-thread runtime, 2 workers) and
+/// return its channels immediately.
 ///
-/// Placeholder: the engine worker replaces this body. For now it reports
-/// `EngineEvent::Error("engine not implemented yet")` and returns.
+/// Two workers are required: the synchronous TLS trust callback blocks one worker
+/// (`block_in_place`) while the router task, which delivers the UI's answer, runs on the other.
+/// The engine emits exactly one final [`EngineEvent::Disconnected`].
 pub fn spawn(settings: ConnectionSettings, credentials: Option<Credentials>) -> EngineHandle {
-    let _ = (settings, credentials);
-    let (commands, _command_rx) = mpsc::unbounded_channel();
+    // rustls cannot pick a provider when both ring and aws-lc-rs are linked (sspi pulls
+    // aws-lc-rs); select ring once for the whole process. Fails harmlessly if already set.
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (commands, cmd_rx) = mpsc::unbounded_channel();
     let (event_tx, events) = mpsc::unbounded_channel();
-    let _ = event_tx.send(EngineEvent::Error("engine not implemented yet".into()));
+    let tx = event_tx.clone();
+    let started = thread::Builder::new()
+        .name("rdspan-engine".into())
+        .spawn(move || {
+            let rt = match tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_name("rdspan-engine-rt")
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = tx.send(EngineEvent::Disconnected(DisconnectReason::Error(format!(
+                        "runtime: {e}"
+                    ))));
+                    return;
+                }
+            };
+            let panic_tx = tx.clone();
+            rt.block_on(async move {
+                let task = tokio::spawn(runner::run(settings, credentials, tx, cmd_rx));
+                if let Err(e) = task.await {
+                    let _ = panic_tx.send(EngineEvent::Disconnected(DisconnectReason::Error(
+                        format!("engine task failed: {e}"),
+                    )));
+                }
+            });
+        });
+    if let Err(e) = started {
+        let _ = event_tx.send(EngineEvent::Disconnected(DisconnectReason::Error(format!(
+            "cannot start engine thread: {e}"
+        ))));
+    }
     EngineHandle { commands, events }
 }

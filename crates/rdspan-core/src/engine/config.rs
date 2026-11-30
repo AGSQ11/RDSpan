@@ -1,0 +1,580 @@
+//! Mapping of [`ConnectionSettings`] to the connector [`Config`].
+//!
+//! Every pure helper here is unit tested; system lookups (hostname, time zone,
+//! keyboard layout) live in [`ConfigOptions::detect`] so tests can inject values.
+
+use ironrdp_connector::{BitmapConfig, Config, Credentials as RdpCredentials, DesktopSize};
+use ironrdp_pdu::gcc::{ConnectionType as RdpConnectionType, KeyboardType};
+use ironrdp_pdu::nego::NegoRequestData;
+use ironrdp_pdu::rdp::capability_sets::{
+    BitmapCodecs, MajorPlatformType, RailSupportLevel, client_codecs_capabilities,
+};
+use ironrdp_pdu::rdp::client_info::{
+    CompressionType, OptionalSystemTime, PerformanceFlags, TimezoneInfo,
+};
+
+use crate::keymap;
+use crate::settings::{
+    AudioCaptureMode, AudioMode, ColorDepth, ConnectionSettings, ConnectionType, Credentials,
+};
+
+/// Placeholder desktop size when the settings carry none (the UI normally passes one).
+pub const DEFAULT_DESKTOP: (u16, u16) = (1024, 768);
+
+/// Why a [`Config`] could not be built.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    /// Smart card logon is not implemented yet.
+    #[error("smart card authentication is not supported yet")]
+    SmartCardUnsupported,
+    /// `full_address` is empty.
+    #[error("no server address given")]
+    NoAddress,
+    /// Codec table could not be built.
+    #[error("codec setup failed: {0}")]
+    Codecs(String),
+}
+
+/// Inputs that depend on the machine rather than the settings.
+#[derive(Debug, Clone)]
+pub struct ConfigOptions {
+    /// Requested desktop size.
+    pub desktop: (u16, u16),
+    /// Offer NLA (CredSSP). Normally `settings.enable_credssp_support`; the connect
+    /// fallback path turns it off for one retry.
+    pub enable_credssp: bool,
+    /// EGFX client attached: sets `support_dyn_vc_gfx_protocol`.
+    pub egfx: bool,
+    /// Local time zone.
+    pub timezone: TimezoneInfo,
+    /// Client computer name (at most 15 characters are sent).
+    pub client_name: String,
+    /// Windows keyboard layout id.
+    pub keyboard_layout: u32,
+}
+
+impl ConfigOptions {
+    /// Gather hostname, time zone and keyboard layout from the running system.
+    pub fn detect(settings: &ConnectionSettings, desktop: (u16, u16), egfx: bool) -> Self {
+        Self {
+            desktop,
+            enable_credssp: settings.enable_credssp_support,
+            egfx,
+            timezone: local_timezone_info(),
+            client_name: client_name(),
+            keyboard_layout: keyboard_layout_or_default(),
+        }
+    }
+}
+
+fn keyboard_layout_or_default() -> u32 {
+    keymap::keyboard_layout_from_env()
+}
+
+/// Local host name truncated to 15 characters (NetBIOS limit), `RDSPAN` if unavailable.
+pub fn client_name() -> String {
+    let name = gethostname::gethostname().to_string_lossy().into_owned();
+    truncate_client_name(&name)
+}
+
+/// Truncate to 15 characters, falling back to `RDSPAN` for an empty name.
+pub fn truncate_client_name(name: &str) -> String {
+    let n: String = name.chars().take(15).collect();
+    if n.is_empty() { "RDSPAN".to_owned() } else { n }
+}
+
+/// Split `full_address` into host and port. Understands `host`, `host:port`,
+/// `[v6]`, `[v6]:port` and bare IPv6 literals; `default_port` applies when no port is given.
+pub fn parse_address(full_address: &str, default_port: u16) -> (String, u16) {
+    let s = full_address.trim();
+    if let Some(rest) = s.strip_prefix('[')
+        && let Some((host, tail)) = rest.split_once(']')
+    {
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(default_port);
+        return (host.to_owned(), port);
+    }
+    if s.matches(':').count() == 1
+        && let Some((host, port)) = s.split_once(':')
+    {
+        return (host.to_owned(), port.parse().unwrap_or(default_port));
+    }
+    (s.to_owned(), default_port)
+}
+
+/// `performance_flags` from the experience checkboxes.
+pub fn performance_flags(s: &ConnectionSettings) -> PerformanceFlags {
+    let mut f = PerformanceFlags::empty();
+    f.set(PerformanceFlags::DISABLE_WALLPAPER, s.disable_wallpaper);
+    f.set(
+        PerformanceFlags::ENABLE_FONT_SMOOTHING,
+        s.allow_font_smoothing,
+    );
+    f.set(
+        PerformanceFlags::ENABLE_DESKTOP_COMPOSITION,
+        s.allow_desktop_composition,
+    );
+    f.set(
+        PerformanceFlags::DISABLE_FULLWINDOWDRAG,
+        s.disable_full_window_drag,
+    );
+    f.set(
+        PerformanceFlags::DISABLE_MENUANIMATIONS,
+        s.disable_menu_anims,
+    );
+    f.set(PerformanceFlags::DISABLE_THEMING, s.disable_themes);
+    f.set(
+        PerformanceFlags::DISABLE_CURSORSETTINGS,
+        s.disable_cursor_setting,
+    );
+    f
+}
+
+/// mstsc connection type to the GCC connection type (7 -> Autodetect).
+pub fn connection_type(c: ConnectionType) -> RdpConnectionType {
+    match c {
+        ConnectionType::Modem => RdpConnectionType::Modem,
+        ConnectionType::LowSpeedBroadband => RdpConnectionType::BroadbandLow,
+        ConnectionType::Satellite => RdpConnectionType::Satellite,
+        ConnectionType::HighSpeedBroadband => RdpConnectionType::BroadbandHigh,
+        ConnectionType::Wan => RdpConnectionType::Wan,
+        ConnectionType::Lan => RdpConnectionType::Lan,
+        ConnectionType::AutoDetect => RdpConnectionType::Autodetect,
+    }
+}
+
+/// Lossy bitmap compression is requested on the slower profiles (modem, low/high
+/// broadband, satellite); LAN, WAN and auto-detect keep it off.
+pub fn lossy_compression(c: ConnectionType) -> bool {
+    matches!(
+        c,
+        ConnectionType::Modem
+            | ConnectionType::LowSpeedBroadband
+            | ConnectionType::Satellite
+            | ConnectionType::HighSpeedBroadband
+    )
+}
+
+/// How the X.224 request carries routing information.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RequestData {
+    /// No routing data.
+    None,
+    /// `Cookie: mstshash=<user>`.
+    Cookie(String),
+    /// Opaque load balance info, sent with `ClientConnector::with_load_balance_info`.
+    LoadBalance(String),
+}
+
+/// `Cookie(username)` when `load_balance_info` is empty (and a user is known), else the load balance token.
+pub fn request_data(load_balance_info: &str, username: &str) -> RequestData {
+    if !load_balance_info.is_empty() {
+        RequestData::LoadBalance(load_balance_info.to_owned())
+    } else if !username.is_empty() {
+        RequestData::Cookie(username.to_owned())
+    } else {
+        RequestData::None
+    }
+}
+
+/// Build a TimezoneInfo from the local UTC offset (seconds east of UTC) and a zone name.
+/// Daylight saving transition dates are not described (both `None`); the server only
+/// needs the current bias.
+pub fn timezone_from_offset(utc_offset_secs: i32, name: &str) -> TimezoneInfo {
+    TimezoneInfo {
+        bias: -(utc_offset_secs / 60),
+        standard_name: name.to_owned(),
+        standard_date: OptionalSystemTime(None),
+        standard_bias: 0,
+        daylight_name: name.to_owned(),
+        daylight_date: OptionalSystemTime(None),
+        daylight_bias: 0,
+    }
+}
+
+/// Local time zone: bias from `localtime_r`, name from `TZ` (leading `:` stripped) or `UTC`.
+pub fn local_timezone_info() -> TimezoneInfo {
+    let name = std::env::var("TZ")
+        .ok()
+        .map(|t| t.trim_start_matches(':').to_owned())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| "UTC".to_owned());
+    timezone_from_offset(local_utc_offset_secs(), &name)
+}
+
+fn local_utc_offset_secs() -> i32 {
+    // SAFETY: `time` accepts a null pointer; `localtime_r` writes into our zeroed tm.
+    unsafe {
+        let now = libc::time(std::ptr::null_mut());
+        let mut tm: libc::tm = std::mem::zeroed();
+        if libc::localtime_r(&now, &mut tm).is_null() {
+            return 0;
+        }
+        i32::try_from(tm.tm_gmtoff).unwrap_or(0)
+    }
+}
+
+/// Credentials for the connector: the explicit ones, falling back to the settings'
+/// username/domain. Returns the connector credentials and domain.
+pub fn connector_credentials(
+    settings: &ConnectionSettings,
+    creds: &Credentials,
+) -> Result<(RdpCredentials, Option<String>), ConfigError> {
+    if creds.password.is_none() && creds.smartcard_pin.is_some() {
+        return Err(ConfigError::SmartCardUnsupported);
+    }
+    let username = if creds.username.is_empty() {
+        settings.username.clone()
+    } else {
+        creds.username.clone()
+    };
+    let domain = if creds.domain.is_empty() {
+        settings.domain.clone()
+    } else {
+        creds.domain.clone()
+    };
+    let domain = (!domain.is_empty()).then_some(domain);
+    Ok((
+        RdpCredentials::UsernamePassword {
+            username,
+            password: creds.password.clone().unwrap_or_default(),
+        },
+        domain,
+    ))
+}
+
+/// Build the connector configuration. See the table in the module docs of `engine` for
+/// the field-by-field mapping.
+pub fn build_config(
+    settings: &ConnectionSettings,
+    creds: &Credentials,
+    opts: &ConfigOptions,
+) -> Result<Config, ConfigError> {
+    let (credentials, domain) = connector_credentials(settings, creds)?;
+    let username = match &credentials {
+        RdpCredentials::UsernamePassword { username, .. } => username.clone(),
+        RdpCredentials::SmartCard { .. } => String::new(),
+    };
+
+    let bpp = settings.session_bpp;
+    // RemoteFX is only advertised for 32 bpp sessions; NSCodec is never advertised
+    // because the session decoder does not implement it for surface commands.
+    let codecs = if bpp == ColorDepth::Bpp32 {
+        client_codecs_capabilities(&["remotefx"]).map_err(ConfigError::Codecs)?
+    } else {
+        BitmapCodecs(Vec::new())
+    };
+
+    let alternate_shell = if !settings.alternate_shell.is_empty() {
+        settings.alternate_shell.clone()
+    } else if settings.remote_application_mode && !settings.remote_application_program.is_empty() {
+        format!("||{}", settings.remote_application_program)
+    } else {
+        String::new()
+    };
+
+    let autologon =
+        !settings.prompt_for_credentials && (!username.is_empty() || creds.password.is_some());
+
+    let request = match request_data(&settings.load_balance_info, &username) {
+        RequestData::Cookie(u) => Some(NegoRequestData::cookie(u)),
+        // Load balance info is applied through ClientConnector::with_load_balance_info.
+        RequestData::LoadBalance(_) | RequestData::None => None,
+    };
+
+    Ok(Config {
+        desktop_size: DesktopSize {
+            width: opts.desktop.0,
+            height: opts.desktop.1,
+        },
+        monitor_layout: None,
+        desktop_scale_factor: settings.desktop_scale_factor.unwrap_or(100),
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        enable_tls: true,
+        enable_credssp: opts.enable_credssp,
+        enable_standard_rdp_security: false,
+        credentials,
+        domain,
+        client_build: 0,
+        client_name: truncate_client_name(&opts.client_name),
+        keyboard_type: KeyboardType::IBM_ENHANCED,
+        keyboard_subtype: 0,
+        keyboard_functional_keys_count: 12,
+        keyboard_layout: opts.keyboard_layout,
+        connection_type: connection_type(settings.connection_type),
+        ime_file_name: String::new(),
+        bitmap: Some(BitmapConfig {
+            lossy_compression: lossy_compression(settings.connection_type),
+            color_depth: u32::from(bpp as u8),
+            codecs,
+        }),
+        dig_product_id: String::new(),
+        client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
+        alternate_shell,
+        work_dir: settings.shell_working_directory.clone(),
+        // RAIL is a later task: fields are set, the mode stays off.
+        remote_application_mode: false,
+        rail_support_level: RailSupportLevel::empty(),
+        platform: MajorPlatformType::UNIX,
+        hardware_id: None,
+        request_data: request,
+        autologon,
+        enable_audio_playback: settings.audio_mode == AudioMode::PlayLocal,
+        enable_audio_capture: settings.audio_capture_mode == AudioCaptureMode::Enabled,
+        performance_flags: performance_flags(settings),
+        license_cache: None,
+        timezone_info: opts.timezone.clone(),
+        compression_type: settings.compression.then_some(CompressionType::Rdp61),
+        enable_server_pointer: true,
+        pointer_software_rendering: false,
+        multitransport_flags: None,
+        support_dyn_vc_gfx_protocol: opts.egfx,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opts() -> ConfigOptions {
+        ConfigOptions {
+            desktop: (1280, 720),
+            enable_credssp: true,
+            egfx: false,
+            timezone: TimezoneInfo::default(),
+            client_name: "a-very-long-hostname-indeed".into(),
+            keyboard_layout: 0x0409,
+        }
+    }
+
+    fn creds() -> Credentials {
+        Credentials {
+            username: "bob".into(),
+            domain: "CORP".into(),
+            password: Some("pw".into()),
+            smartcard_pin: None,
+        }
+    }
+
+    #[test]
+    fn address_parsing() {
+        assert_eq!(parse_address("host", 3389), ("host".into(), 3389));
+        assert_eq!(parse_address("host:3390", 3389), ("host".into(), 3390));
+        assert_eq!(parse_address("[::1]:3391", 3389), ("::1".into(), 3391));
+        assert_eq!(parse_address("[fe80::1]", 3389), ("fe80::1".into(), 3389));
+        assert_eq!(parse_address("fe80::1", 3389), ("fe80::1".into(), 3389));
+        assert_eq!(parse_address(" 10.0.0.1 ", 4000), ("10.0.0.1".into(), 4000));
+        assert_eq!(parse_address("host:bad", 3389), ("host".into(), 3389));
+    }
+
+    #[test]
+    fn client_name_truncated() {
+        assert_eq!(
+            truncate_client_name("abcdefghijklmnopqrstuvwxyz"),
+            "abcdefghijklmno"
+        );
+        assert_eq!(truncate_client_name(""), "RDSPAN");
+        assert_eq!(
+            build_config(&ConnectionSettings::default(), &creds(), &opts())
+                .unwrap()
+                .client_name
+                .len(),
+            15
+        );
+    }
+
+    #[test]
+    fn performance_flag_mapping() {
+        let mut s = ConnectionSettings {
+            disable_wallpaper: false,
+            allow_font_smoothing: false,
+            allow_desktop_composition: false,
+            disable_full_window_drag: false,
+            disable_menu_anims: false,
+            disable_themes: false,
+            disable_cursor_setting: false,
+            ..ConnectionSettings::default()
+        };
+        assert_eq!(performance_flags(&s), PerformanceFlags::empty());
+        s.disable_wallpaper = true;
+        s.allow_font_smoothing = true;
+        s.disable_themes = true;
+        let f = performance_flags(&s);
+        assert!(f.contains(PerformanceFlags::DISABLE_WALLPAPER));
+        assert!(f.contains(PerformanceFlags::ENABLE_FONT_SMOOTHING));
+        assert!(f.contains(PerformanceFlags::DISABLE_THEMING));
+        assert!(!f.contains(PerformanceFlags::DISABLE_MENUANIMATIONS));
+        s.allow_desktop_composition = true;
+        s.disable_full_window_drag = true;
+        s.disable_menu_anims = true;
+        s.disable_cursor_setting = true;
+        let f = performance_flags(&s);
+        assert!(f.contains(PerformanceFlags::ENABLE_DESKTOP_COMPOSITION));
+        assert!(f.contains(PerformanceFlags::DISABLE_FULLWINDOWDRAG));
+        assert!(f.contains(PerformanceFlags::DISABLE_MENUANIMATIONS));
+        assert!(f.contains(PerformanceFlags::DISABLE_CURSORSETTINGS));
+    }
+
+    #[test]
+    fn connection_type_mapping() {
+        assert_eq!(
+            connection_type(ConnectionType::AutoDetect),
+            RdpConnectionType::Autodetect
+        );
+        assert_eq!(
+            connection_type(ConnectionType::Modem),
+            RdpConnectionType::Modem
+        );
+        assert_eq!(connection_type(ConnectionType::Lan), RdpConnectionType::Lan);
+        assert!(lossy_compression(ConnectionType::Modem));
+        assert!(!lossy_compression(ConnectionType::Lan));
+        assert!(!lossy_compression(ConnectionType::AutoDetect));
+    }
+
+    #[test]
+    fn request_data_choice() {
+        assert_eq!(request_data("", "bob"), RequestData::Cookie("bob".into()));
+        assert_eq!(request_data("", ""), RequestData::None);
+        assert_eq!(
+            request_data("tsv://MS Terminal Services Plugin.1.Farm", "bob"),
+            RequestData::LoadBalance("tsv://MS Terminal Services Plugin.1.Farm".into())
+        );
+    }
+
+    #[test]
+    fn timezone_bias_sign() {
+        // UTC+2 -> bias -120 (minutes UTC minus local)
+        assert_eq!(timezone_from_offset(7200, "X").bias, -120);
+        assert_eq!(timezone_from_offset(-18000, "X").bias, 300);
+        assert_eq!(timezone_from_offset(0, "UTC").bias, 0);
+    }
+
+    #[test]
+    fn defaults_map_as_documented() {
+        let s = ConnectionSettings::default();
+        let c = build_config(&s, &creds(), &opts()).unwrap();
+        assert_eq!((c.desktop_size.width, c.desktop_size.height), (1280, 720));
+        assert!(c.enable_tls && c.enable_credssp && !c.enable_standard_rdp_security);
+        assert_eq!(c.domain.as_deref(), Some("CORP"));
+        assert_eq!(c.keyboard_type, KeyboardType::IBM_ENHANCED);
+        assert_eq!(c.keyboard_functional_keys_count, 12);
+        assert_eq!(c.client_dir, "C:\\Windows\\System32\\mstscax.dll");
+        assert!(c.autologon);
+        assert!(c.enable_audio_playback && !c.enable_audio_capture);
+        assert_eq!(c.compression_type, Some(CompressionType::Rdp61));
+        assert!(c.enable_server_pointer && !c.pointer_software_rendering);
+        assert!(!c.support_dyn_vc_gfx_protocol);
+        assert!(!c.remote_application_mode);
+        let b = c.bitmap.unwrap();
+        assert_eq!(b.color_depth, 32);
+        assert_eq!(b.codecs.0.len(), 1, "remotefx only");
+        assert!(c.request_data.is_some());
+    }
+
+    #[test]
+    fn low_depth_has_no_codecs_and_no_compression() {
+        let s = ConnectionSettings {
+            session_bpp: ColorDepth::Bpp16,
+            compression: false,
+            ..ConnectionSettings::default()
+        };
+        let c = build_config(&s, &creds(), &opts()).unwrap();
+        let b = c.bitmap.unwrap();
+        assert_eq!(b.color_depth, 16);
+        assert!(b.codecs.0.is_empty());
+        assert_eq!(c.compression_type, None);
+    }
+
+    #[test]
+    fn credentials_fallbacks_and_errors() {
+        let s = ConnectionSettings {
+            username: "alice".into(),
+            domain: "D".into(),
+            ..ConnectionSettings::default()
+        };
+        let c = Credentials {
+            password: Some("x".into()),
+            ..Credentials::default()
+        };
+        let cfg = build_config(&s, &c, &opts()).unwrap();
+        assert!(
+            matches!(cfg.credentials, RdpCredentials::UsernamePassword { ref username, .. } if username == "alice")
+        );
+        assert_eq!(cfg.domain.as_deref(), Some("D"));
+
+        let sc = Credentials {
+            smartcard_pin: Some("1234".into()),
+            ..Credentials::default()
+        };
+        assert_eq!(
+            build_config(&s, &sc, &opts()).unwrap_err(),
+            ConfigError::SmartCardUnsupported
+        );
+    }
+
+    #[test]
+    fn autologon_and_prompt() {
+        let s = ConnectionSettings {
+            prompt_for_credentials: true,
+            ..ConnectionSettings::default()
+        };
+        assert!(!build_config(&s, &creds(), &opts()).unwrap().autologon);
+    }
+
+    #[test]
+    fn remote_app_fields_without_rail() {
+        let s = ConnectionSettings {
+            remote_application_mode: true,
+            remote_application_program: "notepad".into(),
+            shell_working_directory: "C:\\w".into(),
+            ..ConnectionSettings::default()
+        };
+        let c = build_config(&s, &creds(), &opts()).unwrap();
+        assert_eq!(c.alternate_shell, "||notepad");
+        assert_eq!(c.work_dir, "C:\\w");
+        assert!(!c.remote_application_mode);
+    }
+
+    #[test]
+    fn load_balance_info_drops_cookie() {
+        let s = ConnectionSettings {
+            load_balance_info: "tsv://x".into(),
+            ..ConnectionSettings::default()
+        };
+        assert!(
+            build_config(&s, &creds(), &opts())
+                .unwrap()
+                .request_data
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn audio_and_egfx() {
+        let s = ConnectionSettings {
+            audio_mode: AudioMode::DoNotPlay,
+            audio_capture_mode: AudioCaptureMode::Enabled,
+            ..ConnectionSettings::default()
+        };
+        let mut o = opts();
+        o.egfx = true;
+        let c = build_config(&s, &creds(), &o).unwrap();
+        assert!(
+            !c.enable_audio_playback && c.enable_audio_capture && c.support_dyn_vc_gfx_protocol
+        );
+    }
+
+    #[test]
+    fn detect_runs() {
+        let s = ConnectionSettings::default();
+        let o = ConfigOptions::detect(&s, DEFAULT_DESKTOP, true);
+        assert!(!o.client_name.is_empty() && o.client_name.chars().count() <= 15);
+        assert_eq!(o.enable_credssp, s.enable_credssp_support);
+    }
+}
