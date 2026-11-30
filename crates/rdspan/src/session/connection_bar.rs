@@ -166,6 +166,11 @@ impl ConnectionBar {
         bar
     }
 
+    /// Current pin state.
+    pub fn is_pinned(&self) -> bool {
+        self.pinned.get()
+    }
+
     /// Add the bar to `overlay` and watch the pointer touching the top edge of the
     /// window. The controller sits on `window` (not the overlay) so that a window
     /// border or shadow above the overlay still counts as the top edge.

@@ -6,8 +6,12 @@ use clap::Parser;
 use gtk4::glib;
 
 mod app;
+mod connect;
 mod credentials_dialog;
 mod dialog;
+// The demo binary and tests use the parts of the session API the app does not.
+#[allow(dead_code)]
+mod session;
 mod ui_util;
 
 /// Command line, accepting mstsc style `/v:host` switches and GNU long options.

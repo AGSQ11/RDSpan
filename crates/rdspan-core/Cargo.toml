@@ -65,7 +65,15 @@ pcsc = { workspace = true, optional = true }
 sha2.workspace = true
 gethostname.workspace = true
 libc.workspace = true
+socket2.workspace = true
 rustls.workspace = true
 
 [dev-dependencies]
 tracing-subscriber.workspace = true
+png = "0.18"
+# In-process fake RD Gateway for tests/gateway_mock.rs.
+ironrdp-mstsgu = { workspace = true, features = ["test-support"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+futures-util = "0.3"

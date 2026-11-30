@@ -9,6 +9,7 @@ pub mod dialogs;
 pub mod input;
 
 use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -36,6 +37,8 @@ const CSS: &str = "
 .rdspan-bar { background: rgba(20,40,80,0.92); color: white; border-radius: 0 0 10px 10px; padding: 4px 10px; }
 .rdspan-bar button { color: white; }
 .rdspan-bar-title { font-weight: bold; }
+window.fullscreen, window.fullscreen.solid-csd, window.fullscreen.csd { margin: 0; border: none; border-radius: 0; box-shadow: none; padding: 0; }
+.rdspan-warn { color: #c01c28; font-weight: bold; }
 ";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -51,11 +54,15 @@ struct Inner {
     canvas: Canvas,
     commands: UnboundedSender<EngineCommand>,
     initial_credentials: Credentials,
+    settings: ConnectionSettings,
     dynamic: bool,
     physical_mm: Option<(u32, u32)>,
     state: Cell<CloseState>,
     on_close: Box<dyn Fn()>,
-    reconnect: RefCell<Option<Box<dyn Fn()>>>,
+    reconnect: RefCell<Option<Rc<dyn Fn()>>>,
+    pending_trust: RefCell<HashSet<u64>>,
+    pending_creds: RefCell<HashSet<u64>>,
+    trust_windows: RefCell<Vec<glib::WeakRef<gtk::Window>>>,
     status: gtk::Label,
     banner: gtk::Label,
     banner_gen: Cell<u32>,
@@ -211,7 +218,7 @@ pub fn open_session(
 
     let weak_slot: Rc<RefCell<Option<std::rc::Weak<Inner>>>> = Rc::default();
     let bar = {
-        let (w1, w2, slot) = (window.clone(), window.clone(), weak_slot.clone());
+        let (w1, slot, slot2) = (window.clone(), weak_slot.clone(), weak_slot.clone());
         ConnectionBar::new(
             BarConfig {
                 title: title.clone(),
@@ -220,7 +227,11 @@ pub fn open_session(
             },
             BarActions {
                 minimize: Box::new(move || w1.minimize()),
-                restore: Box::new(move || w2.unfullscreen()),
+                restore: Box::new(move || {
+                    if let Some(i) = slot2.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                        i.restore_window();
+                    }
+                }),
                 close: Box::new(move || {
                     if let Some(i) = slot.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
                         i.begin_close();
@@ -240,11 +251,15 @@ pub fn open_session(
             domain: settings.domain.clone(),
             ..Default::default()
         },
+        settings: settings.clone(),
         dynamic,
         physical_mm: None,
         state: Cell::new(CloseState::Open),
         on_close,
         reconnect: RefCell::new(None),
+        pending_trust: RefCell::default(),
+        pending_creds: RefCell::default(),
+        trust_windows: RefCell::default(),
         status,
         banner,
         banner_gen: Cell::new(0),
@@ -288,6 +303,9 @@ pub fn open_session(
             if let Some(i) = weak.upgrade() {
                 let fs = w.is_fullscreen();
                 i.header.set_visible(!fs);
+                // No client side frame in full screen: its 5 px border would shrink the
+                // client area below the screen size (dynamic resolution asks for exact size).
+                w.set_decorated(!fs);
                 i.bar.set_fullscreen(fs);
             }
         });
@@ -324,6 +342,16 @@ pub fn open_session(
             }
             inner.begin_close();
             glib::Propagation::Stop
+        });
+    }
+
+    // Safety net: a destroy that bypasses close-request still disconnects and calls on_close.
+    {
+        let weak = Rc::downgrade(&inner);
+        window.connect_destroy(move |_| {
+            if let Some(i) = weak.upgrade() {
+                i.finish_close();
+            }
         });
     }
 
@@ -367,7 +395,12 @@ impl SessionWindow {
 
     /// Install the handler run when the user picks Reconnect in the disconnect dialog.
     pub fn set_reconnect_handler(&self, handler: Box<dyn Fn()>) {
-        *self.inner.reconnect.borrow_mut() = Some(handler);
+        *self.inner.reconnect.borrow_mut() = Some(Rc::from(handler));
+    }
+
+    /// Whether the connection bar is pinned right now.
+    pub fn bar_pinned(&self) -> bool {
+        self.inner.bar.is_pinned()
     }
 
     /// Number of frame updates applied to the framebuffer so far.
@@ -409,6 +442,7 @@ impl Inner {
     }
 
     fn handle_event(self: &Rc<Self>, ev: EngineEvent) {
+        tracing::debug!(event = ?ev, "TMPDBG");
         match ev {
             EngineEvent::Status(s) => {
                 if !self.got_frame.get() {
@@ -450,8 +484,9 @@ impl Inner {
                 fingerprint_sha256,
                 reason,
             } => {
-                let commands = self.commands.clone();
-                dialogs::show_trust_dialog(
+                self.pending_trust.borrow_mut().insert(request_id);
+                let me = Rc::downgrade(self);
+                let win = dialogs::show_trust_dialog(
                     self.window.upcast_ref(),
                     dialogs::TrustPrompt {
                         host,
@@ -460,28 +495,63 @@ impl Inner {
                         reason,
                     },
                     move |accept, remember| {
-                        let _ = commands.send(EngineCommand::TrustDecision {
-                            request_id,
-                            accept,
-                            remember,
-                        });
+                        // The engine persists the pin when `remember` is set.
+                        if let Some(i) = me.upgrade()
+                            && i.pending_trust.borrow_mut().remove(&request_id)
+                        {
+                            i.send(EngineCommand::TrustDecision {
+                                request_id,
+                                accept,
+                                remember,
+                            });
+                        }
                     },
                 );
+                self.trust_windows.borrow_mut().push(win.downgrade());
             }
-            EngineEvent::CredentialsRequest { request_id, reason } => {
-                let commands = self.commands.clone();
+            EngineEvent::CredentialsRequest { request_id, .. } => {
+                self.pending_creds.borrow_mut().insert(request_id);
+                let me = Rc::downgrade(self);
                 dialogs::show_credentials_dialog(
                     self.window.upcast_ref(),
-                    &reason,
+                    &self.settings,
                     &self.initial_credentials,
                     move |credentials| {
-                        let _ = commands.send(EngineCommand::CredentialsReply {
-                            request_id,
-                            credentials,
-                        });
+                        if let Some(i) = me.upgrade()
+                            && i.pending_creds.borrow_mut().remove(&request_id)
+                        {
+                            i.send(EngineCommand::CredentialsReply {
+                                request_id,
+                                credentials,
+                            });
+                        }
                     },
                 );
             }
+            // RD Gateway logon: same dialog as the remote logon (prefilled from the
+            // initial credentials); the id lives in `pending_creds` so cancelling the
+            // session answers it with `None`.
+            EngineEvent::GatewayCredentialsRequest { request_id, .. } => {
+                self.pending_creds.borrow_mut().insert(request_id);
+                let me = Rc::downgrade(self);
+                dialogs::show_credentials_dialog(
+                    self.window.upcast_ref(),
+                    &self.settings,
+                    &self.initial_credentials,
+                    move |credentials| {
+                        if let Some(i) = me.upgrade()
+                            && i.pending_creds.borrow_mut().remove(&request_id)
+                        {
+                            i.send(EngineCommand::GatewayCredentialsReply {
+                                request_id,
+                                credentials,
+                            });
+                        }
+                    },
+                );
+            }
+            // Clipboard events are handled by the integration layer, not the window.
+            EngineEvent::Clipboard(_) => {}
             EngineEvent::LogonMessage(m) => self.show_banner(&m),
             EngineEvent::Reconnecting { attempt, max } => {
                 self.got_frame.set(false);
@@ -509,10 +579,14 @@ impl Inner {
                     self.window.upcast_ref(),
                     &reason.to_string(),
                     move |reconnect| {
-                        if reconnect && let Some(h) = me.reconnect.borrow().as_ref() {
+                        // Order: the window closes first (on_close runs), then the
+                        // reconnect handler. The handler is cloned out of the cell so it
+                        // may call `set_reconnect_handler` itself.
+                        let handler = me.reconnect.borrow().clone();
+                        me.finish_close();
+                        if reconnect && let Some(h) = handler {
                             h();
                         }
-                        me.finish_close();
                     },
                 );
             }
@@ -534,15 +608,59 @@ impl Inner {
         glib::timeout_add_local_once(CLOSE_TIMEOUT, move || me.finish_close());
     }
 
+    /// Answer prompts still open so the engine is never left waiting.
+    fn answer_pending(&self) {
+        let wins: Vec<_> = self.trust_windows.borrow_mut().drain(..).collect();
+        for w in wins.iter().filter_map(|w| w.upgrade()) {
+            w.close(); // close-request answers "No" through the pending set
+        }
+        let trust: Vec<u64> = self.pending_trust.borrow_mut().drain().collect();
+        for request_id in trust {
+            self.send(EngineCommand::TrustDecision {
+                request_id,
+                accept: false,
+                remember: false,
+            });
+        }
+        let creds: Vec<u64> = self.pending_creds.borrow_mut().drain().collect();
+        for request_id in creds {
+            self.send(EngineCommand::CredentialsReply {
+                request_id,
+                credentials: None,
+            });
+        }
+    }
+
     fn finish_close(&self) {
-        if self.state.replace(CloseState::Closed) == CloseState::Closed {
+        let previous = self.state.replace(CloseState::Closed);
+        if previous == CloseState::Closed {
             return;
+        }
+        self.answer_pending();
+        if previous == CloseState::Open {
+            self.send(EngineCommand::Disconnect);
         }
         self.window.destroy();
         (self.on_close)();
         // Break the self reference; everything is freed once GTK drops the window.
         let keep = self.keepalive.borrow_mut().take();
         drop(keep);
+    }
+
+    /// Restore button: leave full screen and size the window to the desktop plus header.
+    fn restore_window(&self) {
+        self.window.unfullscreen();
+        self.header.set_visible(true);
+        let (_, header_h, _, _) = self.header.measure(gtk::Orientation::Vertical, -1);
+        let header_h = if header_h > 0 { header_h } else { 47 };
+        let sf = self.window.scale_factor().max(1);
+        let (dw, dh) = self.canvas.desktop_size();
+        let (mut w, mut h) = (dw as i32 / sf, dh as i32 / sf + header_h);
+        if let Some((mw, mh)) = first_monitor_size(&WidgetExt::display(&self.window)) {
+            w = w.min(mw - 40);
+            h = h.min(mh - 100);
+        }
+        self.window.set_default_size(w, h);
     }
 
     fn schedule_resize(self: &Rc<Self>) {

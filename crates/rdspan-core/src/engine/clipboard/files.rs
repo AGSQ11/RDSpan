@@ -1,0 +1,288 @@
+//! File clipboard helpers: `text/uri-list` handling, local file enumeration for offering
+//! files to the server, and path construction for files downloaded from the server.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+use ironrdp_cliprdr::pdu::{ClipboardFileAttributes, FileDescriptor};
+
+/// Maximum number of entries (files and directories) offered or accepted per transfer.
+pub const MAX_ENTRIES: usize = 10_000;
+/// Maximum total size accepted from the server per paste: 2 GiB (files stream to disk,
+/// so memory use does not depend on it).
+pub const MAX_TOTAL_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Maximum directory nesting walked when offering a local folder.
+const MAX_DEPTH: usize = 32;
+
+/// One local file or directory offered to the server.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalFile {
+    /// Absolute path on disk.
+    pub path: PathBuf,
+    /// Parent directories inside the copied collection (empty for top-level entries).
+    pub rel_dir: Vec<String>,
+    /// File or directory name.
+    pub name: String,
+    /// Size in bytes (0 for directories).
+    pub size: u64,
+    /// Whether this is a directory.
+    pub is_dir: bool,
+    /// Last write time as a Windows FILETIME.
+    pub filetime: u64,
+}
+
+fn filetime(t: SystemTime) -> u64 {
+    const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
+    t.duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| {
+            d.as_secs()
+                .saturating_add(EPOCH_DIFF_SECS)
+                .saturating_mul(10_000_000)
+                .saturating_add(u64::from(d.subsec_nanos() / 100))
+        })
+        .unwrap_or(0)
+}
+
+fn push_entry(out: &mut Vec<LocalFile>, path: &Path, rel_dir: &[String]) -> Option<bool> {
+    let md = fs::metadata(path).ok()?;
+    let name = path.file_name()?.to_string_lossy().into_owned();
+    out.push(LocalFile {
+        path: path.to_path_buf(),
+        rel_dir: rel_dir.to_vec(),
+        name,
+        size: if md.is_dir() { 0 } else { md.len() },
+        is_dir: md.is_dir(),
+        filetime: md.modified().map(filetime).unwrap_or(0),
+    });
+    Some(md.is_dir())
+}
+
+fn walk(dir: &Path, rel: &mut Vec<String>, out: &mut Vec<LocalFile>, depth: usize) {
+    if depth > MAX_DEPTH {
+        return;
+    }
+    let Ok(rd) = fs::read_dir(dir) else { return };
+    let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
+    children.sort();
+    for child in children {
+        if out.len() >= MAX_ENTRIES {
+            return;
+        }
+        let is_dir = push_entry(out, &child, rel);
+        if let (Some(true), Some(n)) = (is_dir, child.file_name()) {
+            rel.push(n.to_string_lossy().into_owned());
+            walk(&child, rel, out, depth + 1);
+            rel.pop();
+        }
+    }
+}
+
+/// Enumerate `paths` (files and, recursively, directories) in the order the server will
+/// index them. Missing paths are skipped; at most [`MAX_ENTRIES`] entries are returned.
+pub fn expand_local_paths(paths: &[PathBuf]) -> Vec<LocalFile> {
+    let mut out = Vec::new();
+    for p in paths {
+        if out.len() >= MAX_ENTRIES {
+            break;
+        }
+        if let (Some(true), Some(n)) = (push_entry(&mut out, p, &[]), p.file_name()) {
+            let mut rel = vec![n.to_string_lossy().into_owned()];
+            walk(p, &mut rel, &mut out, 0);
+        }
+    }
+    out
+}
+
+/// Build the wire descriptors (`\` separated relative paths, FILETIME, sizes).
+pub fn descriptors(files: &[LocalFile]) -> Vec<FileDescriptor> {
+    files
+        .iter()
+        .map(|f| {
+            let mut d = FileDescriptor::new(f.name.clone())
+                .with_last_write_time(f.filetime)
+                .with_attributes(if f.is_dir {
+                    ClipboardFileAttributes::DIRECTORY
+                } else {
+                    ClipboardFileAttributes::ARCHIVE
+                });
+            if !f.is_dir {
+                d = d.with_file_size(f.size);
+            }
+            if !f.rel_dir.is_empty() {
+                d = d.with_relative_path(f.rel_dir.join("\\"));
+            }
+            d
+        })
+        .collect()
+}
+
+fn hex(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// `file://` URI for an absolute path (percent-encoded).
+pub fn path_to_uri(path: &Path) -> String {
+    use std::os::unix::ffi::OsStrExt;
+    let mut s = String::from("file://");
+    for &b in path.as_os_str().as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            s.push(char::from(b));
+        } else {
+            s.push_str(&format!("%{b:02X}"));
+        }
+    }
+    s
+}
+
+/// Absolute path of a `file://` URI (`localhost` host allowed); `None` for other schemes.
+pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = uri.strip_prefix("file://")?;
+    let rest = rest.strip_prefix("localhost").unwrap_or(rest);
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let h = hex(*bytes.get(i + 1)?)?;
+            let l = hex(*bytes.get(i + 2)?)?;
+            out.push(h << 4 | l);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+}
+
+/// Parse a `text/uri-list` payload (comments and non-file URIs ignored).
+pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter_map(uri_to_path)
+        .collect()
+}
+
+/// Make a `text/uri-list` payload (CRLF terminated lines).
+pub fn make_uri_list(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| format!("{}\r\n", path_to_uri(p)))
+        .collect()
+}
+
+/// Safe single path component: no separators, not `.`/`..`, not empty.
+pub fn safe_component(c: &str) -> Option<String> {
+    let c: String = c
+        .chars()
+        .map(|ch| if ch == '/' || ch == '\0' { '_' } else { ch })
+        .collect();
+    let t = c.trim();
+    if t.is_empty() || t == "." || t == ".." {
+        None
+    } else {
+        Some(t.to_string())
+    }
+}
+
+/// Destination of a remote file below `root`: `relative_path` (split at `\`) plus name,
+/// every component sanitized so the result cannot escape `root`.
+pub fn dest_path(root: &Path, rel: Option<&str>, name: &str) -> Option<PathBuf> {
+    let mut p = root.to_path_buf();
+    if let Some(rel) = rel {
+        for part in rel.split(['\\', '/']) {
+            if part.is_empty() {
+                continue;
+            }
+            p.push(safe_component(part)?);
+        }
+    }
+    p.push(safe_component(name)?);
+    Some(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uri_round_trip() {
+        let p = PathBuf::from("/tmp/a b/ü#%.txt");
+        let u = path_to_uri(&p);
+        assert_eq!(u, "file:///tmp/a%20b/%C3%BC%23%25.txt");
+        assert_eq!(uri_to_path(&u), Some(p));
+        assert_eq!(uri_to_path("http://x/y"), None);
+        assert_eq!(uri_to_path("file://localhost/a%2"), None);
+        assert_eq!(uri_to_path("file://localhost/a"), Some(PathBuf::from("/a")));
+    }
+
+    #[test]
+    fn uri_list_parsing() {
+        let l = "# c\r\nfile:///a/b\r\n\r\nhttp://x\r\nfile:///c%20d\n";
+        let v = parse_uri_list(l);
+        assert_eq!(v, vec![PathBuf::from("/a/b"), PathBuf::from("/c d")]);
+        assert_eq!(make_uri_list(&v), "file:///a/b\r\nfile:///c%20d\r\n");
+    }
+
+    #[test]
+    fn dest_path_cannot_escape() {
+        let root = Path::new("/r");
+        assert_eq!(
+            dest_path(root, Some("d\\sub"), "f.txt"),
+            Some(PathBuf::from("/r/d/sub/f.txt"))
+        );
+        assert_eq!(dest_path(root, Some("..\\x"), "f"), None);
+        assert_eq!(dest_path(root, None, ".."), None);
+        assert_eq!(dest_path(root, None, "a/b"), Some(PathBuf::from("/r/a_b")));
+    }
+
+    #[test]
+    fn local_files_to_descriptors() {
+        let base = std::env::temp_dir().join(format!("rdspan-clip-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("dir/sub")).unwrap();
+        fs::write(base.join("dir/a.txt"), b"hello").unwrap();
+        fs::write(base.join("dir/sub/b.bin"), b"").unwrap();
+        fs::write(base.join("top.txt"), b"abc").unwrap();
+        let files =
+            expand_local_paths(&[base.join("dir"), base.join("top.txt"), base.join("missing")]);
+        let names: Vec<(String, String, bool, u64)> = files
+            .iter()
+            .map(|f| (f.rel_dir.join("\\"), f.name.clone(), f.is_dir, f.size))
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                ("".into(), "dir".into(), true, 0),
+                ("dir".into(), "a.txt".into(), false, 5),
+                ("dir".into(), "sub".into(), true, 0),
+                ("dir\\sub".into(), "b.bin".into(), false, 0),
+                ("".into(), "top.txt".into(), false, 3),
+            ]
+        );
+        let d = descriptors(&files);
+        assert_eq!(d.len(), 5);
+        assert_eq!(d[1].relative_path.as_deref(), Some("dir"));
+        assert_eq!(d[1].file_size, Some(5));
+        assert_eq!(d[3].relative_path.as_deref(), Some("dir\\sub"));
+        assert!(
+            d[0].attributes
+                .unwrap()
+                .contains(ClipboardFileAttributes::DIRECTORY)
+        );
+        assert!(d[4].relative_path.is_none());
+        assert!(d[4].last_write_time.unwrap() > 116_444_736_000_000_000);
+        let _ = fs::remove_dir_all(&base);
+    }
+}

@@ -4,13 +4,14 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
-use gtk4::{self as gtk, gdk, gio};
+use gtk4::{self as gtk, gdk};
 use rdspan_core::app_state::AppState;
 use rdspan_core::settings::{ConnectionSettings, DEFAULT_PORT, ScreenMode};
 
 use crate::CliArgs;
+use crate::connect;
+use crate::dialog::ConnectionDialog;
 use crate::dialog::files;
-use crate::dialog::{ConnectFn, ConnectionDialog};
 
 /// Application id.
 pub const APP_ID: &str = "io.github.agsq11.rdspan";
@@ -101,24 +102,10 @@ pub fn run(cli: CliArgs) -> gtk::glib::ExitCode {
         let startup = startup_from_cli(&cli);
         let app_state = Rc::new(RefCell::new(AppState::load()));
 
-        let hook_app = app.clone();
-        let on_connect: ConnectFn = Rc::new(move |settings, creds, remember| {
-            // Debug only; `Credentials` redacts secrets in its Debug output.
-            tracing::debug!(settings = ?settings, credentials = ?creds, remember, "connect requested");
-            let guard = hook_app.hold();
-            let alert = gtk::AlertDialog::builder()
-                .message("Session window is being wired")
-                .detail(format!("Would connect to {}.", settings.host_port()))
-                .modal(true)
-                .build();
-            alert.choose(
-                hook_app.active_window().as_ref(),
-                gio::Cancellable::NONE,
-                move |_| drop(guard),
-            );
-        });
-
-        let dialog = ConnectionDialog::new(app, &startup.settings, app_state, on_connect);
+        let controller = connect::Controller::new(app, startup.auto_connect);
+        let dialog =
+            ConnectionDialog::new(app, &startup.settings, app_state, controller.connect_fn());
+        controller.set_dialog(dialog.clone());
         if let Some(path) = startup.file.clone()
             && startup.file_error.is_none()
         {

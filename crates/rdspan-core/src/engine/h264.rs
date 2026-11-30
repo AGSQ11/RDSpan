@@ -1,0 +1,179 @@
+//! H.264 decoder acquisition for the EGFX graphics pipeline (AVC420/AVC444).
+//!
+//! [`load_decoder`] returns the decoder handed to
+//! `ironrdp_egfx::client::GraphicsPipelineClient::new`. The EGFX client advertises the
+//! AVC capability sets (V8.1 AVC420, V10.x AVC420 and AVC444/AVC444v2) only when a decoder
+//! is present and, for AVC444, only when it returns YUV planes (the OpenH264 decoder does).
+//! Without a decoder the session still works through ClearCodec, Planar, RemoteFX and
+//! RemoteFX Progressive.
+//!
+//! # Sources, in order
+//!
+//! 1. `RDSPAN_H264=0` in the environment: no decoder at all.
+//! 2. Feature `h264-bundled`: OpenH264 compiled from source into the binary.
+//! 3. Feature `h264`: Cisco's prebuilt OpenH264 loaded at runtime from the first path of
+//!    [`candidate_paths`] that loads (see below).
+//!
+//! # Accepted libraries (feature `h264`)
+//!
+//! The `openh264` crate refuses any file whose SHA-256 is not in its list of official
+//! Cisco release binaries: OpenH264 2.6.0 (soname `libopenh264.so.7`) and 2.7.0 (soname
+//! `libopenh264.so.8`). A distribution build with a different version or patched code is
+//! rejected. Download the official file from <https://github.com/cisco/openh264/releases>
+//! (for example `libopenh264-2.7.0-linux64.8.so.bz2`), decompress it and place it at
+//! `$XDG_DATA_HOME/rdspan/libopenh264.so` (default `~/.local/share/rdspan/`) or point
+//! `RDSPAN_OPENH264_PATH` at it. RDSpan never downloads it by itself.
+
+use ironrdp_egfx::decode::H264Decoder;
+#[cfg(feature = "h264")]
+use std::path::Path;
+use std::path::PathBuf;
+use tracing::info;
+#[cfg(feature = "h264")]
+use tracing::{debug, warn};
+
+/// Environment variable pointing at a `libopenh264` shared object.
+pub const ENV_LIBRARY_PATH: &str = "RDSPAN_OPENH264_PATH";
+/// Environment variable; `0` disables H.264 decoding entirely.
+pub const ENV_DISABLE: &str = "RDSPAN_H264";
+
+/// Whether `RDSPAN_H264=0` asks for no decoder.
+pub fn disabled_by_env() -> bool {
+    std::env::var(ENV_DISABLE).as_deref() == Ok("0")
+}
+
+/// Library file names tried in each directory, newest first.
+const LIB_NAMES: [&str; 3] = ["libopenh264.so.8", "libopenh264.so.7", "libopenh264.so"];
+
+/// System directories searched for `libopenh264` (distro packages, the Fedora/Cisco
+/// repository and the Flatpak `org.freedesktop.Platform.openh264` extension).
+const SYSTEM_DIRS: [&str; 7] = [
+    "/usr/lib64",
+    "/usr/lib/x86_64-linux-gnu",
+    "/usr/lib/aarch64-linux-gnu",
+    "/usr/lib",
+    "/usr/lib/x86_64-linux-gnu/GL/openh264/extra",
+    "/usr/lib/aarch64-linux-gnu/GL/openh264/extra",
+    "/usr/lib/extensions/openh264/extra",
+];
+
+/// Library search order: `RDSPAN_OPENH264_PATH`, the per-user data dir, then system dirs.
+/// Pure (no filesystem access) so it can be tested; entries may not exist.
+pub fn candidate_paths() -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(p) = std::env::var_os(ENV_LIBRARY_PATH).filter(|p| !p.is_empty()) {
+        out.push(PathBuf::from(p));
+    }
+    out.extend(candidate_paths_from(dirs::data_dir()));
+    out
+}
+
+fn candidate_paths_from(data_dir: Option<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(d) = data_dir {
+        out.push(d.join("rdspan").join("libopenh264.so"));
+    }
+    for dir in SYSTEM_DIRS {
+        for name in LIB_NAMES {
+            out.push(PathBuf::from(dir).join(name));
+        }
+    }
+    out
+}
+
+/// Return the H.264 decoder for the EGFX pipeline, or `None` (logged at info) when
+/// H.264 is disabled or no usable OpenH264 is available.
+pub fn load_decoder() -> Option<Box<dyn H264Decoder>> {
+    if disabled_by_env() {
+        info!("H.264 disabled by {ENV_DISABLE}=0; EGFX will use RemoteFX/ClearCodec/Planar only");
+        return None;
+    }
+    load_decoder_impl()
+}
+
+#[cfg(feature = "h264-bundled")]
+fn load_decoder_impl() -> Option<Box<dyn H264Decoder>> {
+    match ironrdp_egfx::decode::OpenH264Decoder::new() {
+        Ok(d) => {
+            info!("H.264 decoder active: bundled OpenH264 (AVC420/AVC444)");
+            Some(Box::new(d))
+        }
+        Err(e) => {
+            info!("H.264 unavailable: bundled OpenH264 failed to initialise: {e}");
+            None
+        }
+    }
+}
+
+#[cfg(all(feature = "h264", not(feature = "h264-bundled")))]
+fn load_decoder_impl() -> Option<Box<dyn H264Decoder>> {
+    for path in candidate_paths() {
+        if !path.is_file() {
+            continue;
+        }
+        match try_load(&path) {
+            Some(d) => {
+                info!("H.264 decoder active: OpenH264 from {}", path.display());
+                return Some(d);
+            }
+            None => warn!(
+                "Ignoring {}: not an official Cisco OpenH264 2.6.0/2.7.0 build or not loadable",
+                path.display()
+            ),
+        }
+    }
+    info!(
+        "H.264 unavailable: no usable libopenh264 found. To enable it, download Cisco's \
+         official build from https://github.com/cisco/openh264/releases (2.6.0 or 2.7.0, \
+         linux64) and put it at ~/.local/share/rdspan/libopenh264.so or set {ENV_LIBRARY_PATH}"
+    );
+    None
+}
+
+#[cfg(feature = "h264")]
+fn try_load(path: &Path) -> Option<Box<dyn H264Decoder>> {
+    match ironrdp_egfx::decode::OpenH264Decoder::from_library_path(path) {
+        Ok(d) => Some(Box::new(d)),
+        Err(e) => {
+            debug!("OpenH264 load of {} failed: {e}", path.display());
+            None
+        }
+    }
+}
+
+#[cfg(not(any(feature = "h264", feature = "h264-bundled")))]
+fn load_decoder_impl() -> Option<Box<dyn H264Decoder>> {
+    info!(
+        "H.264 unavailable: built without the `h264`/`h264-bundled` feature; EGFX will use \
+         RemoteFX/ClearCodec/Planar only"
+    );
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn candidates_order_user_dir_before_system() {
+        let v = candidate_paths_from(Some(PathBuf::from("/home/u/.local/share")));
+        assert_eq!(
+            v[0],
+            PathBuf::from("/home/u/.local/share/rdspan/libopenh264.so")
+        );
+        assert_eq!(v[1], PathBuf::from("/usr/lib64/libopenh264.so.8"));
+        assert!(v.contains(&PathBuf::from("/usr/lib64/libopenh264.so.7")));
+        assert!(v.contains(&PathBuf::from("/usr/lib/x86_64-linux-gnu/libopenh264.so.7")));
+        assert!(v.contains(&PathBuf::from("/usr/lib/libopenh264.so")));
+        assert!(
+            v.iter()
+                .any(|p| p.to_string_lossy().contains("GL/openh264/extra"))
+        );
+    }
+
+    #[test]
+    fn candidates_without_data_dir() {
+        let v = candidate_paths_from(None);
+        assert_eq!(v[0], PathBuf::from("/usr/lib64/libopenh264.so.8"));
+    }
+}

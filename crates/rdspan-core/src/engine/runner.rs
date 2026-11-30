@@ -6,7 +6,7 @@ use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 
 use super::channels::{EngineContext, SessionInput};
-use super::config::DEFAULT_DESKTOP;
+use super::config::{DEFAULT_DESKTOP, clamp_desktop};
 use super::connect::{self, ConnectArgs, ConnectError, Target};
 use super::reconnect;
 use super::router::{self, Pending};
@@ -16,27 +16,67 @@ use crate::settings::{ConnectionSettings, Credentials};
 
 /// Desktop size from the settings (clamped to u16), or the placeholder.
 pub fn initial_desktop(s: &ConnectionSettings) -> (u16, u16) {
-    let clamp = |v: Option<u32>, d: u16| {
-        v.and_then(|v| u16::try_from(v).ok())
-            .filter(|v| *v > 0)
-            .unwrap_or(d)
-    };
-    (
-        clamp(s.desktop_width, DEFAULT_DESKTOP.0),
-        clamp(s.desktop_height, DEFAULT_DESKTOP.1),
+    let pick = |v: Option<u32>, d: u16| v.filter(|v| *v > 0).unwrap_or(u32::from(d));
+    clamp_desktop(
+        pick(s.desktop_width, DEFAULT_DESKTOP.0),
+        pick(s.desktop_height, DEFAULT_DESKTOP.1),
     )
 }
 
-/// Whether the engine must ask the UI for credentials before connecting.
-pub fn needs_credentials(s: &ConnectionSettings, creds: Option<&Credentials>) -> bool {
-    creds.is_none() && (s.prompt_for_credentials || s.username.is_empty())
+/// Whether the engine must ask the UI for credentials before connecting: whenever no
+/// secret is known (no password and no smart card PIN), which also covers a saved
+/// `.rdp` with only a username. `ConnectionSettings` never carries a password, so
+/// `None` always prompts. Credentials passed in by the UI are used as they are.
+pub fn needs_credentials(_s: &ConnectionSettings, creds: Option<&Credentials>) -> bool {
+    match creds {
+        None => true,
+        Some(c) => c.password.is_none() && c.smartcard_pin.is_none(),
+    }
+}
+
+/// Input that must not survive a reconnect (the keys it refers to are gone). Display
+/// requests, redraw requests and `Disconnect` are kept.
+pub fn filter_stale(items: Vec<SessionInput>) -> Vec<SessionInput> {
+    items
+        .into_iter()
+        .filter(|i| {
+            matches!(
+                i,
+                SessionInput::Command(
+                    EngineCommand::Resize { .. }
+                        | EngineCommand::MonitorLayout(_)
+                        | EngineCommand::RefreshScreen
+                        | EngineCommand::Disconnect
+                )
+            )
+        })
+        .collect()
+}
+
+/// Drain the session queue, re-queue what [`filter_stale`] keeps. `true` if a
+/// `Disconnect` was queued.
+fn drain_stale(ctx: &EngineContext, rx: &mut mpsc::UnboundedReceiver<SessionInput>) -> bool {
+    let mut all = Vec::new();
+    while let Ok(i) = rx.try_recv() {
+        all.push(i);
+    }
+    let kept = filter_stale(all);
+    let disconnect = kept
+        .iter()
+        .any(|i| matches!(i, SessionInput::Command(EngineCommand::Disconnect)));
+    if !disconnect {
+        for i in kept {
+            let _ = ctx.session_tx.send(i);
+        }
+    }
+    disconnect
 }
 
 /// Entry point of the engine task. Emits exactly one final `Disconnected`.
 pub async fn run(
     settings: ConnectionSettings,
     credentials: Option<Credentials>,
-    events: mpsc::UnboundedSender<EngineEvent>,
+    events: mpsc::Sender<EngineEvent>,
     cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
 ) {
     let (session_tx, mut session_rx) = mpsc::unbounded_channel();
@@ -49,7 +89,7 @@ pub async fn run(
     };
     let reason = drive(&ctx, credentials, &pending, cancel, &mut session_rx).await;
     info!(%reason, "engine finished");
-    let _ = ctx.events.send(EngineEvent::Disconnected(reason));
+    let _ = ctx.events.send(EngineEvent::Disconnected(reason)).await;
 }
 
 async fn drive(
@@ -79,10 +119,12 @@ async fn drive(
         })
     };
 
+    let base_creds = creds.clone();
+    let original_target = Target::from_settings(&settings);
     let initial = initial_desktop(&settings);
     let max = reconnect::max_retries(settings.autoreconnect_max_retries);
     let mut state = SessionState::default();
-    let mut target = Target::from_settings(&settings);
+    let mut target = original_target.clone();
     let mut attempt: u32 = 0; // > 0 while reconnecting after a loss
     let mut redirects = 0u32;
     let mut ever_connected = false;
@@ -96,7 +138,10 @@ async fn drive(
             if attempt > max {
                 return DisconnectReason::ConnectionLost(last_lost);
             }
-            let _ = ctx.events.send(EngineEvent::Reconnecting { attempt, max });
+            let _ = ctx
+                .events
+                .send(EngineEvent::Reconnecting { attempt, max })
+                .await;
             let delay = reconnect::backoff_delay(attempt);
             info!(attempt, max, ?delay, "reconnecting");
             let mut c = cancel.clone();
@@ -107,7 +152,9 @@ async fn drive(
         }
 
         let desktop = match &state.wanted_display {
-            Some(DisplayRequest::Resize { width, height, .. }) => (*width, *height),
+            Some(DisplayRequest::Resize { width, height, .. }) => {
+                clamp_desktop(u32::from(*width), u32::from(*height))
+            }
             _ => initial,
         };
         let result = connect::connect(ConnectArgs {
@@ -140,12 +187,21 @@ async fn drive(
         attempt = 0;
         ever_connected = true;
         let size = est.result.desktop_size;
-        let _ = ctx.events.send(EngineEvent::Connected {
-            width: size.width,
-            height: size.height,
-            session_id: state.session_id,
-            server_name: est.host.clone(),
-        });
+        // A redirect (or consumed password cookie) applies to one connection only.
+        target = original_target.clone();
+        creds = base_creds.clone();
+        let _ = ctx
+            .events
+            .send(EngineEvent::Connected {
+                width: size.width,
+                height: size.height,
+                session_id: state.session_id,
+                server_name: est.host.clone(),
+            })
+            .await;
+        if drain_stale(ctx, rx) {
+            return DisconnectReason::UserInitiated;
+        }
 
         match run_session(est, ctx, rx, &mut state, was_reconnect).await {
             SessionEnd::User => return DisconnectReason::UserInitiated,
@@ -172,13 +228,7 @@ async fn drive(
                 }
                 last_lost = msg;
                 attempt = 1;
-                // Drop stale input; a queued Disconnect ends the engine.
-                while let Ok(item) = rx.try_recv() {
-                    if matches!(item, SessionInput::Command(EngineCommand::Disconnect)) {
-                        return DisconnectReason::UserInitiated;
-                    }
-                }
-                debug!("input queue drained before reconnect");
+                debug!("stale input is dropped before the next session");
             }
         }
     }
@@ -197,17 +247,81 @@ mod tests {
         assert_eq!(initial_desktop(&s), (1920, 1080));
         s.desktop_width = Some(100_000);
         s.desktop_height = Some(0);
-        assert_eq!(initial_desktop(&s), (1024, 768));
+        assert_eq!(initial_desktop(&s), (8192, 768));
     }
 
     #[test]
     fn credential_prompt_rules() {
         let mut s = ConnectionSettings::default();
-        assert!(needs_credentials(&s, None), "no username -> prompt");
+        assert!(needs_credentials(&s, None), "nothing known: prompt");
         s.username = "bob".into();
-        assert!(!needs_credentials(&s, None));
-        s.prompt_for_credentials = true;
-        assert!(needs_credentials(&s, None));
-        assert!(!needs_credentials(&s, Some(&Credentials::default())));
+        assert!(needs_credentials(&s, None), "username only: prompt");
+        let user_only = Credentials {
+            username: "bob".into(),
+            ..Credentials::default()
+        };
+        assert!(needs_credentials(&s, Some(&user_only)));
+        let with_pw = Credentials {
+            password: Some(String::new()),
+            ..user_only.clone()
+        };
+        assert!(!needs_credentials(&s, Some(&with_pw)));
+        let with_pin = Credentials {
+            smartcard_pin: Some("1".into()),
+            ..user_only
+        };
+        assert!(!needs_credentials(&s, Some(&with_pin)));
+    }
+
+    #[test]
+    fn stale_input_filter() {
+        use crate::engine::MouseButton;
+        let c = |c| SessionInput::Command(c);
+        let items = vec![
+            c(EngineCommand::Key {
+                scancode: 1,
+                extended: false,
+                pressed: true,
+            }),
+            c(EngineCommand::Unicode {
+                ch: 'a',
+                pressed: true,
+            }),
+            c(EngineCommand::MouseMove { x: 1, y: 2 }),
+            c(EngineCommand::MouseButton {
+                button: MouseButton::Left,
+                pressed: true,
+            }),
+            c(EngineCommand::Wheel {
+                vertical: true,
+                units: 120,
+            }),
+            c(EngineCommand::SyncLocks {
+                scroll: false,
+                num: true,
+                caps: false,
+                kana: false,
+            }),
+            c(EngineCommand::ReleaseAllKeys),
+            c(EngineCommand::Resize {
+                width: 800,
+                height: 600,
+                scale_percent: 100,
+                physical_mm: None,
+            }),
+            c(EngineCommand::MonitorLayout(vec![])),
+            c(EngineCommand::RefreshScreen),
+            c(EngineCommand::Disconnect),
+        ];
+        let kept = filter_stale(items);
+        assert_eq!(kept.len(), 4);
+        assert!(matches!(
+            kept[0],
+            SessionInput::Command(EngineCommand::Resize { .. })
+        ));
+        assert!(matches!(
+            kept[3],
+            SessionInput::Command(EngineCommand::Disconnect)
+        ));
     }
 }

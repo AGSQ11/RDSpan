@@ -4,10 +4,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gtk4 as gtk;
+use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
 use gtk4::prelude::*;
-use rdspan_core::settings::Credentials;
+use rdspan_core::credentials::{credential_key, default_store};
+use rdspan_core::settings::{ConnectionSettings, Credentials};
+
+use crate::dialog::mapping::{apply_typed_user, join_user};
 
 /// Format a SHA-256 fingerprint (hex, with or without separators) as `AA:BB:CC...`.
 pub fn format_fingerprint(raw: &str) -> String {
@@ -22,29 +26,12 @@ pub fn format_fingerprint(raw: &str) -> String {
         .join(":")
 }
 
-/// The same fingerprint as lowercase hex without separators (trust store key).
-pub fn fingerprint_hex(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .map(|c| c.to_ascii_lowercase())
-        .collect()
-}
-
 /// Text of the "View certificate..." dialog.
 pub fn certificate_summary(host: &str, der_len: usize, fingerprint: &str) -> String {
     format!(
         "Computer: {host}\nCertificate length: {der_len} bytes (DER)\nSHA-256 fingerprint:\n{}",
         format_fingerprint(fingerprint)
     )
-}
-
-/// Persist "don't ask me again" for a host and fingerprint.
-fn remember_trust(host: &str, fingerprint: &str) {
-    let store = rdspan_core::trust::TrustStore::open_default();
-    match store.remember(host, &fingerprint_hex(fingerprint)) {
-        Ok(()) => tracing::info!(host, "certificate fingerprint remembered"),
-        Err(e) => tracing::warn!(host, error = %e, "could not remember certificate"),
-    }
 }
 
 /// Everything the trust dialog shows.
@@ -59,17 +46,31 @@ pub struct TrustPrompt {
     pub reason: String,
 }
 
-/// Show the mstsc style trust dialog. `decide(accept, remember)` is called exactly once.
+/// Split an engine reason into the lines starting with `WARNING:` and the rest.
+pub fn split_reason(reason: &str) -> (Vec<String>, String) {
+    let (warn, rest): (Vec<&str>, Vec<&str>) = reason
+        .lines()
+        .partition(|l| l.trim_start().starts_with("WARNING:"));
+    (
+        warn.into_iter().map(|l| l.trim().to_string()).collect(),
+        rest.join("\n"),
+    )
+}
+
+/// Show the mstsc style trust dialog and return its window. `decide(accept, remember)`
+/// is called exactly once (closing the window answers "No"). The engine persists the
+/// pin when `remember` is true.
 pub fn show_trust_dialog(
     parent: &gtk::Window,
     prompt: TrustPrompt,
     decide: impl Fn(bool, bool) + 'static,
-) {
+) -> gtk::Window {
     let decide = Rc::new(decide);
     let answered = Rc::new(Cell::new(false));
     let win = gtk::Window::builder()
         .transient_for(parent)
         .modal(true)
+        .destroy_with_parent(true)
         .title("Remote Desktop Connection")
         .resizable(false)
         .build();
@@ -84,16 +85,25 @@ pub fn show_trust_dialog(
     heading.set_xalign(0.0);
     heading.add_css_class("title-4");
     content.append(&heading);
+    let (warnings, reason) = split_reason(&prompt.reason);
     let body = gtk::Label::new(Some(&format!(
         "The remote computer could not be authenticated due to problems with its security certificate. It may be unsafe to proceed.\n\nRemote computer: {}\nReason: {}\nSHA-256 fingerprint:\n{}",
         prompt.host,
-        prompt.reason,
+        reason,
         format_fingerprint(&prompt.fingerprint)
     )));
     body.set_xalign(0.0);
     body.set_wrap(true);
     body.set_max_width_chars(60);
     content.append(&body);
+    for w in &warnings {
+        let l = gtk::Label::new(Some(w));
+        l.add_css_class("rdspan-warn");
+        l.set_xalign(0.0);
+        l.set_wrap(true);
+        l.set_max_width_chars(60);
+        content.append(&l);
+    }
     let remember =
         gtk::CheckButton::with_label("Don't ask me again for connections to this computer");
     content.append(&remember);
@@ -111,6 +121,7 @@ pub fn show_trust_dialog(
     content.append(&buttons);
     win.set_child(Some(&content));
     win.set_default_widget(Some(&no));
+    GtkWindowExt::set_focus(&win, Some(&no));
 
     {
         let win = win.clone();
@@ -131,16 +142,11 @@ pub fn show_trust_dialog(
             remember.clone(),
             decide.clone(),
         );
-        let host = prompt.host.clone();
-        let fp = prompt.fingerprint.clone();
         Rc::new(move |accept: bool| {
             if answered.replace(true) {
                 return;
             }
             let remember = accept && remember.is_active();
-            if remember {
-                remember_trust(&host, &fp);
-            }
             decide(accept, remember);
             win.destroy();
         })
@@ -153,103 +159,67 @@ pub fn show_trust_dialog(
         let finish = finish.clone();
         no.connect_clicked(move |_| finish(false));
     }
+    {
+        // Escape answers "No".
+        let finish = finish.clone();
+        let keys = gtk::EventControllerKey::new();
+        keys.connect_key_pressed(move |_, key, _, _| {
+            if key == gdk::Key::Escape {
+                finish(false);
+                glib::Propagation::Stop
+            } else {
+                glib::Propagation::Proceed
+            }
+        });
+        win.add_controller(keys);
+    }
     win.connect_close_request(move |_| {
         finish(false);
         glib::Propagation::Proceed
     });
     win.present();
+    win
 }
 
-/// Show a simple user name / password prompt. `reply(None)` means cancelled.
+/// Ask for credentials with the shared "Windows Security" dialog and answer the
+/// engine. `reply(None)` means cancelled. A "Remember me" tick stores the
+/// password under the same key the connection dialog uses.
 pub fn show_credentials_dialog(
     parent: &gtk::Window,
-    reason: &str,
+    settings: &ConnectionSettings,
     initial: &Credentials,
     reply: impl Fn(Option<Credentials>) + 'static,
 ) {
-    let reply = Rc::new(reply);
-    let answered = Rc::new(Cell::new(false));
-    let win = gtk::Window::builder()
-        .transient_for(parent)
-        .modal(true)
-        .title("Enter your credentials")
-        .resizable(false)
-        .build();
-    let grid = gtk::Grid::builder()
-        .row_spacing(8)
-        .column_spacing(10)
-        .margin_top(18)
-        .margin_bottom(18)
-        .margin_start(20)
-        .margin_end(20)
-        .build();
-    let reason_label = gtk::Label::new(Some(reason));
-    reason_label.set_xalign(0.0);
-    reason_label.set_wrap(true);
-    grid.attach(&reason_label, 0, 0, 2, 1);
-    let user = gtk::Entry::new();
-    user.set_text(&initial.username);
-    let domain = gtk::Entry::new();
-    domain.set_text(&initial.domain);
-    let pass = gtk::PasswordEntry::new();
-    pass.set_show_peek_icon(true);
-    pass.set_activates_default(true);
-    for (row, (label, widget)) in [
-        ("User name:", user.upcast_ref::<gtk::Widget>()),
-        ("Domain:", domain.upcast_ref()),
-        ("Password:", pass.upcast_ref()),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let l = gtk::Label::new(Some(label));
-        l.set_xalign(1.0);
-        grid.attach(&l, 0, row as i32 + 1, 1, 1);
-        widget.set_hexpand(true);
-        grid.attach(widget, 1, row as i32 + 1, 1, 1);
-    }
-    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);
-    buttons.set_halign(gtk::Align::End);
-    buttons.set_margin_top(8);
-    let cancel = gtk::Button::with_label("Cancel");
-    let ok = gtk::Button::with_label("OK");
-    ok.add_css_class("suggested-action");
-    buttons.append(&cancel);
-    buttons.append(&ok);
-    grid.attach(&buttons, 0, 4, 2, 1);
-    win.set_child(Some(&grid));
-    win.set_default_widget(Some(&ok));
-
-    let finish = {
-        let (win, answered, reply) = (win.clone(), answered.clone(), reply.clone());
-        Rc::new(move |creds: Option<Credentials>| {
-            if answered.replace(true) {
-                return;
+    let parent = parent.clone();
+    let settings = settings.clone();
+    let shown = join_user(&initial.domain, &initial.username);
+    glib::spawn_future_local(async move {
+        let answer = crate::credentials_dialog::prompt(&parent, settings.host(), &shown).await;
+        match answer {
+            Some((creds, remember)) => {
+                if remember && let Some(pw) = creds.password.clone() {
+                    let mut s = settings;
+                    apply_typed_user(&mut s, &join_user(&creds.domain, &creds.username));
+                    let (host, user) = credential_key(&s);
+                    glib::spawn_future_local(async move {
+                        let res = gio::spawn_blocking(move || {
+                            default_store()
+                                .set(&host, &user, &pw)
+                                .map_err(|e| e.to_string())
+                        })
+                        .await;
+                        match res {
+                            Ok(Ok(())) => tracing::debug!("saved credentials stored"),
+                            Ok(Err(e)) => tracing::warn!("cannot store credentials: {e}"),
+                            Err(_) => tracing::warn!("credential store thread panicked"),
+                        }
+                    });
+                }
+                reply(Some(creds));
             }
-            reply(creds);
-            win.destroy();
-        })
-    };
-    {
-        let finish = finish.clone();
-        ok.connect_clicked(move |_| {
-            finish(Some(Credentials {
-                username: user.text().to_string(),
-                domain: domain.text().to_string(),
-                password: Some(pass.text().to_string()),
-                smartcard_pin: None,
-            }));
-        });
-    }
-    {
-        let finish = finish.clone();
-        cancel.connect_clicked(move |_| finish(None));
-    }
-    win.connect_close_request(move |_| {
-        finish(None);
-        glib::Propagation::Proceed
+            None => reply(None),
+        }
     });
-    win.present();
 }
 
 /// Show the "disconnected" dialog. `reconnect` is true when the user chose Reconnect;
@@ -281,7 +251,9 @@ mod tests {
         assert_eq!(format_fingerprint("aabbcc01"), "AA:BB:CC:01");
         assert_eq!(format_fingerprint("AA:bb:Cc:01"), "AA:BB:CC:01");
         assert_eq!(format_fingerprint(""), "");
-        assert_eq!(fingerprint_hex("AA:BB:cc"), "aabbcc");
+        let (w, rest) = split_reason("not trusted\nWARNING: fingerprint changed\nmore");
+        assert_eq!(w, vec!["WARNING: fingerprint changed".to_string()]);
+        assert_eq!(rest, "not trusted\nmore");
     }
 
     #[test]

@@ -52,7 +52,7 @@ pub fn gdk_keycode_to_rdp(hardware_keycode: u32) -> Option<RdpKey> {
 fn klid_for(tag: &str) -> Option<u32> {
     // Normalise "de_DE.UTF-8", "de-CH", "de(nodeadkeys)", "pt_BR@euro".
     let tag = tag.trim().to_ascii_lowercase();
-    let tag = tag.split(['.', '@', '(']).next().unwrap_or("");
+    let tag = tag.split(['.', '@', '(', '+']).next().unwrap_or("");
     let mut parts = tag.split(['_', '-']);
     let lang = parts.next().unwrap_or("");
     let region = parts.next().unwrap_or("");
@@ -105,40 +105,152 @@ fn parse_override(s: &str) -> Option<u32> {
     }
 }
 
-/// Pure resolver behind [`keyboard_layout_from_env`] (testable without touching the environment).
+/// First layout of an XKB layout list (`"us,ro"`, `"de+nodeadkeys"`, `"us(intl)"`).
+fn first_xkb_layout(list: &str) -> Option<String> {
+    let first = list.split(',').next()?.trim();
+    let first = first.split(['+', '(']).next()?.trim();
+    (!first.is_empty()).then(|| first.to_owned())
+}
+
+/// Parse `gsettings get org.gnome.desktop.input-sources sources|mru-sources`, e.g.
+/// `[('xkb', 'us'), ('xkb', 'ro+std')]` -> `us`. Non-xkb sources (ibus) are skipped.
+pub fn parse_gsettings_sources(out: &str) -> Option<String> {
+    let mut rest = out;
+    while let Some(i) = rest.find("('xkb', '") {
+        rest = &rest[i + "('xkb', '".len()..];
+        let end = rest.find('\'')?;
+        if let Some(l) = first_xkb_layout(&rest[..end]) {
+            return Some(l);
+        }
+    }
+    None
+}
+
+/// Parse `setxkbmap -query` (`layout:     us,ro`).
+pub fn parse_setxkbmap_query(out: &str) -> Option<String> {
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("layout:"))
+        .and_then(first_xkb_layout)
+}
+
+/// Parse `localectl status` (`X11 Layout: us`).
+pub fn parse_localectl_status(out: &str) -> Option<String> {
+    out.lines()
+        .find_map(|l| l.trim().strip_prefix("X11 Layout:"))
+        .and_then(first_xkb_layout)
+}
+
+/// Parse `/etc/default/keyboard` (`XKBLAYOUT="us"`).
+pub fn parse_etc_default_keyboard(content: &str) -> Option<String> {
+    content
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("XKBLAYOUT="))
+        .and_then(|v| first_xkb_layout(v.trim().trim_matches(['"', '\''])))
+}
+
+/// Run a command with a 1 second timeout, returning stdout on success.
+fn run_with_timeout(program: &str, args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+    let path = env::var_os("PATH")?;
+    if !env::split_paths(&path).any(|d| d.join(program).is_file()) {
+        return None;
+    }
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait().ok()? {
+            Some(st) if st.success() => break,
+            Some(_) => return None,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            None => std::thread::sleep(Duration::from_millis(10)),
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out)
+}
+
+/// Layout from the desktop session / system configuration (slow: runs helpers).
+fn system_layout() -> Option<String> {
+    for key in ["mru-sources", "sources"] {
+        if let Some(l) = run_with_timeout(
+            "gsettings",
+            &["get", "org.gnome.desktop.input-sources", key],
+        )
+        .and_then(|o| parse_gsettings_sources(&o))
+        {
+            return Some(l);
+        }
+    }
+    if env::var_os("DISPLAY").is_some()
+        && let Some(l) =
+            run_with_timeout("setxkbmap", &["-query"]).and_then(|o| parse_setxkbmap_query(&o))
+    {
+        return Some(l);
+    }
+    if let Some(l) =
+        run_with_timeout("localectl", &["status"]).and_then(|o| parse_localectl_status(&o))
+    {
+        return Some(l);
+    }
+    std::fs::read_to_string("/etc/default/keyboard")
+        .ok()
+        .and_then(|c| parse_etc_default_keyboard(&c))
+}
+
+/// Resolver behind [`detect_keyboard_layout`]; `system` is only called when the
+/// overrides do not decide.
 fn resolve_layout(
     override_var: Option<&str>,
-    xkb_layout: Option<&str>,
-    lc_all: Option<&str>,
-    lang: Option<&str>,
+    xkb_env: Option<&str>,
+    system: impl FnOnce() -> Option<String>,
 ) -> u32 {
     if let Some(v) = override_var.and_then(parse_override) {
         return v;
     }
-    if let Some(first) = xkb_layout.and_then(|l| l.split(',').next())
-        && let Some(v) = klid_for(first)
+    if let Some(v) = xkb_env
+        .and_then(first_xkb_layout)
+        .and_then(|l| klid_for(&l))
     {
         return v;
     }
-    for l in [lc_all, lang].into_iter().flatten() {
-        if let Some(v) = klid_for(l) {
-            return v;
-        }
-    }
-    0x0409
+    system().and_then(|l| klid_for(&l)).unwrap_or(0x0409)
 }
 
-/// Windows KLID for the local keyboard, from `RDSPAN_KEYBOARD_LAYOUT` (hex with
-/// `0x` prefix, 8-digit KLID hex, or decimal), else the first layout of `XKB_DEFAULT_LAYOUT`,
-/// else `LC_ALL`/`LANG`; defaults to 0x0409 (US).
-pub fn keyboard_layout_from_env() -> u32 {
+/// Windows KLID for the local keyboard. The locale (`LANG`/`LC_ALL`) is deliberately
+/// not used: it describes the language of the UI, not the physical layout.
+///
+/// Order: `RDSPAN_KEYBOARD_LAYOUT` (`0x` hex, 8-digit KLID hex or decimal);
+/// first group of `XKB_DEFAULT_LAYOUT`; GNOME input sources (`gsettings`,
+/// `mru-sources` then `sources`); `setxkbmap -query` (when `DISPLAY` is set);
+/// `localectl status`; `/etc/default/keyboard`; default 0x0409 (US). Helper programs
+/// get a 1 s timeout and the result of that part is cached for the process.
+pub fn detect_keyboard_layout() -> u32 {
+    use std::sync::OnceLock;
+    static SYSTEM: OnceLock<Option<String>> = OnceLock::new();
     let get = |k: &str| env::var(k).ok().filter(|v| !v.is_empty());
     resolve_layout(
         get("RDSPAN_KEYBOARD_LAYOUT").as_deref(),
         get("XKB_DEFAULT_LAYOUT").as_deref(),
-        get("LC_ALL").as_deref(),
-        get("LANG").as_deref(),
+        || SYSTEM.get_or_init(system_layout).clone(),
     )
+}
+
+/// Alias of [`detect_keyboard_layout`] (old name).
+pub fn keyboard_layout_from_env() -> u32 {
+    detect_keyboard_layout()
 }
 
 #[cfg(test)]
@@ -272,24 +384,21 @@ mod tests {
 
     #[test]
     fn klid_override_forms() {
-        assert_eq!(
-            resolve_layout(Some("0x0407"), Some("us"), None, None),
-            0x0407
-        );
-        assert_eq!(resolve_layout(Some("1033"), None, None, None), 1033);
-        assert_eq!(resolve_layout(Some("00000418"), None, None, None), 0x0418);
-        assert_eq!(
-            resolve_layout(Some("garbage!"), Some("ro"), None, None),
-            0x0418
-        );
+        let r = |o, x| resolve_layout(o, x, || None);
+        assert_eq!(r(Some("0x0407"), Some("us")), 0x0407);
+        assert_eq!(r(Some("1033"), None), 1033);
+        assert_eq!(r(Some("00000418"), None), 0x0418);
+        assert_eq!(r(Some("garbage!"), Some("ro")), 0x0418);
     }
 
     #[test]
     fn klid_from_xkb() {
-        let r = |x| resolve_layout(None, Some(x), None, None);
+        let r = |x| resolve_layout(None, Some(x), || None);
         assert_eq!(r("us,ro"), 0x0409);
         assert_eq!(r("ro,us"), 0x0418);
         assert_eq!(r("de"), 0x0407);
+        assert_eq!(r("de+nodeadkeys"), 0x0407);
+        assert_eq!(r("us(intl)"), 0x0409);
         assert_eq!(r("gb"), 0x0809);
         assert_eq!(r("fr"), 0x040C);
         assert_eq!(r("it"), 0x0410);
@@ -317,26 +426,36 @@ mod tests {
     }
 
     #[test]
-    fn klid_from_locale() {
-        let r = |l| resolve_layout(None, None, None, Some(l));
-        assert_eq!(r("de_DE.UTF-8"), 0x0407);
-        assert_eq!(r("en_GB.UTF-8"), 0x0809);
-        assert_eq!(r("en_US.UTF-8"), 0x0409);
-        assert_eq!(r("ro_RO.UTF-8"), 0x0418);
-        assert_eq!(r("pt_BR.UTF-8"), 0x0416);
-        assert_eq!(r("pt_PT.UTF-8"), 0x0816);
-        assert_eq!(r("fr_CH.UTF-8"), 0x100C);
-        assert_eq!(r("fr_CA.UTF-8"), 0x0C0C);
-        assert_eq!(r("fr_BE.UTF-8"), 0x080C);
-        assert_eq!(r("nl_BE.UTF-8"), 0x0813);
-        assert_eq!(r("de_CH.UTF-8"), 0x0807);
-        assert_eq!(r("zh_TW.UTF-8"), 0x0404);
-        assert_eq!(r("zh_CN.UTF-8"), 0x0804);
-        assert_eq!(r("C"), 0x0409);
+    fn locale_is_never_used_and_system_is_last_resort() {
+        // env xkb wins over the system query, which is not even evaluated
         assert_eq!(
-            resolve_layout(None, None, Some("ru_RU.UTF-8"), Some("de_DE")),
-            0x0419
+            resolve_layout(None, Some("ro"), || panic!("not called")),
+            0x0418
         );
-        assert_eq!(resolve_layout(None, None, None, None), 0x0409);
+        assert_eq!(resolve_layout(None, None, || Some("de".into())), 0x0407);
+        assert_eq!(resolve_layout(None, None, || None), 0x0409);
+        assert_eq!(resolve_layout(None, None, || Some("zz".into())), 0x0409);
+    }
+
+    #[test]
+    fn parsers() {
+        assert_eq!(
+            parse_gsettings_sources("[('xkb', 'us'), ('xkb', 'ro')]").as_deref(),
+            Some("us")
+        );
+        assert_eq!(
+            parse_gsettings_sources("[('ibus', 'anthy'), ('xkb', 'de+nodeadkeys')]").as_deref(),
+            Some("de")
+        );
+        assert_eq!(parse_gsettings_sources("@a(ss) []"), None);
+        assert_eq!(parse_gsettings_sources(""), None);
+        let sx = "rules:      evdev\nmodel:      pc105\nlayout:     ro,us\nvariant:    ,\n";
+        assert_eq!(parse_setxkbmap_query(sx).as_deref(), Some("ro"));
+        assert_eq!(parse_setxkbmap_query("model: pc105\n"), None);
+        let lc = "   System Locale: LANG=en_US.UTF-8\n       VC Keymap: us\n      X11 Layout: fr\n       X11 Model: pc105\n";
+        assert_eq!(parse_localectl_status(lc).as_deref(), Some("fr"));
+        let kb = "# KEYBOARD CONFIGURATION FILE\nXKBMODEL=\"pc105\"\nXKBLAYOUT=\"de,us\"\nXKBVARIANT=\"\"\n";
+        assert_eq!(parse_etc_default_keyboard(kb).as_deref(), Some("de"));
+        assert_eq!(parse_etc_default_keyboard("XKBLAYOUT=\"\"\n"), None);
     }
 }

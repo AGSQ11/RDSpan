@@ -24,10 +24,15 @@ use std::thread;
 
 use tokio::sync::mpsc;
 
+pub mod audio;
 pub mod channels;
+pub mod clipboard;
 pub mod config;
 pub mod connect;
+pub mod gateway;
+pub mod h264;
 pub mod input;
+mod rdpdr;
 pub mod reconnect;
 pub mod router;
 pub mod runner;
@@ -100,6 +105,13 @@ pub enum EngineCommand {
     },
     /// Close the session.
     Disconnect,
+    /// Clipboard redirection command (see [`clipboard`]).
+    Clipboard(clipboard::ClipboardCommand),
+    /// Answer to [`EngineEvent::GatewayCredentialsRequest`]; `None` means cancelled.
+    GatewayCredentialsReply {
+        request_id: u64,
+        credentials: Option<Credentials>,
+    },
 }
 
 /// A rectangle of changed pixels.
@@ -238,7 +250,19 @@ pub enum EngineEvent {
     Disconnected(DisconnectReason),
     /// Non-fatal or startup error text.
     Error(String),
+    /// Clipboard redirection event (see [`clipboard`]).
+    Clipboard(clipboard::ClipboardEvent),
+    /// Ask the user for the RD Gateway credentials (answer with
+    /// [`EngineCommand::GatewayCredentialsReply`]). `gateway` is `host:port`.
+    GatewayCredentialsRequest {
+        request_id: u64,
+        gateway: String,
+        reason: String,
+    },
 }
+
+/// Capacity of the engine -> UI event channel.
+pub const EVENT_CHANNEL_CAPACITY: usize = 256;
 
 /// Channel pair for one session.
 #[derive(Debug)]
@@ -246,7 +270,11 @@ pub struct EngineHandle {
     /// UI -> engine commands.
     pub commands: mpsc::UnboundedSender<EngineCommand>,
     /// Engine -> UI events.
-    pub events: mpsc::UnboundedReceiver<EngineEvent>,
+    ///
+    /// Bounded (capacity [`EVENT_CHANNEL_CAPACITY`]). The engine waits for the UI for
+    /// every event except `Frame`s, which are dropped when the channel is full and
+    /// replaced by one full-desktop frame as soon as there is room again.
+    pub events: mpsc::Receiver<EngineEvent>,
 }
 
 /// Start a session on its own thread (tokio multi-thread runtime, 2 workers) and
@@ -260,7 +288,7 @@ pub fn spawn(settings: ConnectionSettings, credentials: Option<Credentials>) -> 
     // aws-lc-rs); select ring once for the whole process. Fails harmlessly if already set.
     let _ = rustls::crypto::ring::default_provider().install_default();
     let (commands, cmd_rx) = mpsc::unbounded_channel();
-    let (event_tx, events) = mpsc::unbounded_channel();
+    let (event_tx, events) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     let tx = event_tx.clone();
     let started = thread::Builder::new()
         .name("rdspan-engine".into())
@@ -273,9 +301,9 @@ pub fn spawn(settings: ConnectionSettings, credentials: Option<Credentials>) -> 
             {
                 Ok(rt) => rt,
                 Err(e) => {
-                    let _ = tx.send(EngineEvent::Disconnected(DisconnectReason::Error(format!(
-                        "runtime: {e}"
-                    ))));
+                    let _ = tx.try_send(EngineEvent::Disconnected(DisconnectReason::Error(
+                        format!("runtime: {e}"),
+                    )));
                     return;
                 }
             };
@@ -283,14 +311,16 @@ pub fn spawn(settings: ConnectionSettings, credentials: Option<Credentials>) -> 
             rt.block_on(async move {
                 let task = tokio::spawn(runner::run(settings, credentials, tx, cmd_rx));
                 if let Err(e) = task.await {
-                    let _ = panic_tx.send(EngineEvent::Disconnected(DisconnectReason::Error(
-                        format!("engine task failed: {e}"),
-                    )));
+                    let _ = panic_tx
+                        .send(EngineEvent::Disconnected(DisconnectReason::Error(format!(
+                            "engine task failed: {e}"
+                        ))))
+                        .await;
                 }
             });
         });
     if let Err(e) = started {
-        let _ = event_tx.send(EngineEvent::Disconnected(DisconnectReason::Error(format!(
+        let _ = event_tx.try_send(EngineEvent::Disconnected(DisconnectReason::Error(format!(
             "cannot start engine thread: {e}"
         ))));
     }

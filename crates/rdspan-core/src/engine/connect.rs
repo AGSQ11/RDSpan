@@ -1,9 +1,18 @@
 //! Connection establishment: TCP (20 s timeout), X.224 negotiation, TLS with a trust
-//! callback, CredSSP, connection finalization, redirection and the NLA fallback.
+//! policy, CredSSP, connection finalization and redirection.
+//!
+//! Certificate validation uses rustls with the system root store (`CertificateValidation::Strict`).
+//! A certificate that validates normally is accepted without any prompt. Anything
+//! else (self-signed, wrong name) goes through [`trust_outcome`]. Note: if the system
+//! root store is empty or unreadable, validation fails for every server and the user
+//! is prompted for each unknown certificate (TLS fails before any prompt only when the
+//! handshake itself cannot proceed, for example on protocol errors).
 
+use std::future::Future;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ironrdp_connector::credssp::KerberosConfig;
 use ironrdp_connector::{
@@ -22,17 +31,23 @@ use tracing::{debug, info, warn};
 
 use super::channels::{self, EngineContext};
 use super::config::{self, ConfigOptions};
+use super::gateway::{self, Transport};
 use super::router::{Pending, fingerprint_sha256};
 use super::{DisconnectReason, EngineEvent};
 use crate::settings::{AuthenticationLevel, ConnectionSettings, Credentials};
+use crate::trust::{Trust, TrustDecisionKind, TrustStore, decide};
 
-/// TCP connect timeout.
+/// Overall TCP connect budget (all addresses).
 pub const TCP_TIMEOUT: Duration = Duration::from_secs(20);
+/// Per-address TCP connect timeout.
+pub const TCP_PER_ADDRESS: Duration = Duration::from_secs(5);
+/// Limit for X.224 through finalization, extended by the time spent in UI prompts.
+pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Maximum number of consecutive server redirections followed.
 const MAX_REDIRECTS: u32 = 3;
 
 /// Framed TLS transport after a successful handshake.
-pub type TlsFramed = TokioFramed<ironrdp_tls::TlsStream<TcpStream>>;
+pub type TlsFramed = TokioFramed<ironrdp_tls::TlsStream<Transport>>;
 
 /// A connected session ready for the active stage.
 pub struct Established {
@@ -146,15 +161,6 @@ impl Target {
     }
 }
 
-/// Whether a certificate failure must be shown to the user for this authentication level.
-/// Levels 0 (connect without warning) and 3 (no requirement) accept silently.
-pub fn needs_trust_prompt(level: AuthenticationLevel) -> bool {
-    !matches!(
-        level,
-        AuthenticationLevel::ConnectWithoutWarning | AuthenticationLevel::NoRequirement
-    )
-}
-
 /// Inputs for [`connect`].
 pub struct ConnectArgs<'a> {
     /// Shared context (settings, event channel).
@@ -173,9 +179,9 @@ pub struct ConnectArgs<'a> {
     pub desktop: (u16, u16),
 }
 
-fn status(ctx: &EngineContext, msg: &str) {
+async fn status(ctx: &EngineContext, msg: &str) {
     info!("{msg}");
-    let _ = ctx.events.send(EngineEvent::Status(msg.to_owned()));
+    let _ = ctx.events.send(EngineEvent::Status(msg.to_owned())).await;
 }
 
 async fn cancelled(mut rx: watch::Receiver<bool>) {
@@ -190,15 +196,7 @@ async fn cancelled(mut rx: watch::Receiver<bool>) {
 }
 
 fn kerberos_config(settings: &ConnectionSettings) -> Option<KerberosConfig> {
-    let name = settings.kdc_proxy_name.trim();
-    if name.is_empty() {
-        return None;
-    }
-    let url = if name.contains("://") {
-        name.to_owned()
-    } else {
-        format!("https://{name}/KdcProxy")
-    };
+    let url = super::gateway::kdc_proxy_url(settings)?;
     match KerberosConfig::new(Some(url), config::client_name()) {
         Ok(k) => Some(k),
         Err(e) => {
@@ -208,8 +206,8 @@ fn kerberos_config(settings: &ConnectionSettings) -> Option<KerberosConfig> {
     }
 }
 
-fn classify(e: &ConnectorError, rejected: bool) -> ConnectError {
-    if rejected {
+fn classify(e: &ConnectorError, flags: &TlsFlags) -> ConnectError {
+    if flags.rejected.load(Ordering::SeqCst) {
         return ConnectError::CertificateRejected;
     }
     let msg = e.report().to_string();
@@ -227,31 +225,20 @@ enum Outcome {
     Redirected(Box<ServerRedirectionPdu>),
 }
 
-/// Connect, following up to [`MAX_REDIRECTS`] redirections and retrying once without
-/// NLA when the server refuses the negotiation and `negotiate_security_layer` is set.
+/// Connect, following up to [`MAX_REDIRECTS`] redirections. The security policy comes
+/// from the settings only (see [`config::security_policy`]); there is no retry with a
+/// weaker policy.
 pub async fn connect(args: ConnectArgs<'_>) -> Result<Established, ConnectError> {
     let settings = Arc::clone(&args.ctx.settings);
     let mut target = args.target.clone();
     let mut creds = args.creds.clone();
-    let mut opts = ConfigOptions::detect(&settings, args.desktop, args.ctx.egfx);
+    let opts = ConfigOptions::detect(&settings, args.desktop, args.ctx.egfx);
     for _ in 0..=MAX_REDIRECTS {
-        let first = guarded(&args, &target, &creds, &opts).await;
-        let outcome = match first {
-            Err(ConnectError::Negotiation(m))
-                if opts.enable_credssp && settings.negotiate_security_layer =>
-            {
-                warn!("negotiation failed ({m}); retrying without NLA");
-                status(args.ctx, "Falling back to TLS without NLA");
-                opts.enable_credssp = false;
-                guarded(&args, &target, &creds, &opts).await
-            }
-            other => other,
-        }?;
-        match outcome {
+        match guarded(&args, &target, &creds, &opts).await? {
             Outcome::Connected(e) => return Ok(*e),
             Outcome::Redirected(pdu) => {
                 info!(target = ?pdu.target_net_address, "following server redirection");
-                status(args.ctx, "Redirecting to the remote session host...");
+                status(args.ctx, "Redirecting to the remote session host...").await;
                 target = target.redirected(&pdu);
                 if let Some((u, d)) = target.redirect_identity.clone() {
                     creds.username = u;
@@ -277,6 +264,163 @@ async fn guarded(
     }
 }
 
+/// Order addresses so that families alternate, starting with the family of the first
+/// resolved address (Happy-Eyeballs-lite, but sequential).
+pub fn interleave(addrs: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let Some(first) = addrs.first() else {
+        return addrs;
+    };
+    let first_is_v6 = first.is_ipv6();
+    let (mut a, mut b): (Vec<_>, Vec<_>) =
+        addrs.into_iter().partition(|x| x.is_ipv6() == first_is_v6);
+    a.reverse();
+    b.reverse();
+    let mut out = Vec::with_capacity(a.len() + b.len());
+    loop {
+        match (a.pop(), b.pop()) {
+            (None, None) => break,
+            (x, y) => {
+                out.extend(x);
+                out.extend(y);
+            }
+        }
+    }
+    out
+}
+
+/// Keepalive 30 s / 10 s x3 and `TCP_USER_TIMEOUT` 45 s, plus `TCP_NODELAY`, so a dead
+/// peer is noticed in under a minute instead of hours.
+fn tune_socket(stream: &TcpStream) {
+    let _ = stream.set_nodelay(true);
+    let sock = socket2::SockRef::from(stream);
+    let ka = socket2::TcpKeepalive::new()
+        .with_time(Duration::from_secs(30))
+        .with_interval(Duration::from_secs(10))
+        .with_retries(3);
+    if let Err(e) = sock.set_tcp_keepalive(&ka) {
+        warn!("cannot set TCP keepalive: {e}");
+    }
+    #[cfg(target_os = "linux")]
+    if let Err(e) = sock.set_tcp_user_timeout(Some(Duration::from_secs(45))) {
+        warn!("cannot set TCP_USER_TIMEOUT: {e}");
+    }
+}
+
+async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, ConnectError> {
+    let net = |m: String| ConnectError::Network(m);
+    let addrs: Vec<SocketAddr> =
+        tokio::time::timeout(TCP_TIMEOUT, tokio::net::lookup_host((host, port)))
+            .await
+            .map_err(|_| net(format!("timed out resolving {host}")))?
+            .map_err(|e| net(format!("cannot resolve {host}: {e}")))?
+            .collect();
+    if addrs.is_empty() {
+        return Err(net(format!("{host} has no addresses")));
+    }
+    let deadline = Instant::now() + TCP_TIMEOUT;
+    let mut last = format!("timed out connecting to {host}:{port}");
+    for addr in interleave(addrs) {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left.min(TCP_PER_ADDRESS), TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => {
+                tune_socket(&s);
+                return Ok(s);
+            }
+            Ok(Err(e)) => last = format!("cannot connect to {addr}: {e}"),
+            Err(_) => last = format!("timed out connecting to {addr}"),
+        }
+        debug!("{last}");
+    }
+    Err(net(last))
+}
+
+/// Run `fut` with a `limit` that is extended by the time the UI spent in prompts
+/// (`pending.prompt_time()`), so a user thinking about a certificate cannot time out
+/// the handshake. `None` on timeout.
+pub async fn with_prompt_pause<T>(
+    pending: &Pending,
+    limit: Duration,
+    fut: impl Future<Output = T>,
+) -> Option<T> {
+    let start = Instant::now();
+    tokio::pin!(fut);
+    loop {
+        let deadline = start + limit + pending.prompt_time();
+        tokio::select! {
+            r = &mut fut => return Some(r),
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                if Instant::now() >= start + limit + pending.prompt_time() {
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// What the trust policy decided for a certificate that failed normal validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrustOutcome {
+    /// Connect.
+    Accept,
+    /// Refuse without asking (authentication level 1, certificate not pinned).
+    Reject,
+    /// Ask the user, with this reason text.
+    Ask {
+        /// Text for `TrustRequest::reason`.
+        reason: String,
+    },
+}
+
+/// `host:port` key as used in the trust store (IPv6 hosts bracketed).
+pub fn trust_key(host: &str, port: u16) -> String {
+    if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// Apply the authentication level and the trust store to a presented certificate.
+/// Only level 0 (connect without warning) skips the lookup. `validation_error` is the
+/// TLS error text shown to the user.
+pub fn trust_outcome(
+    level: AuthenticationLevel,
+    store: &TrustStore,
+    host_port: &str,
+    fingerprint: &str,
+    validation_error: &str,
+) -> TrustOutcome {
+    if level == AuthenticationLevel::ConnectWithoutWarning {
+        return TrustOutcome::Accept;
+    }
+    let trust = store.lookup(host_port, fingerprint);
+    match decide(level, &trust) {
+        TrustDecisionKind::Accept => TrustOutcome::Accept,
+        TrustDecisionKind::Reject => TrustOutcome::Reject,
+        TrustDecisionKind::AskUser { warn_mismatch } => {
+            let reason = match (&trust, warn_mismatch) {
+                (Trust::Mismatch { stored }, true) => format!(
+                    "WARNING: the certificate changed since it was last trusted; stored fingerprint {stored}, presented {fingerprint}. {validation_error}"
+                ),
+                _ => validation_error.to_owned(),
+            };
+            TrustOutcome::Ask { reason }
+        }
+    }
+}
+
+/// Message emitted when level 1 refuses an untrusted certificate.
+pub const POLICY_REJECT_TEXT: &str = "authentication level 1: the certificate is not trusted and the policy does not allow prompting";
+
+#[derive(Default)]
+struct TlsFlags {
+    rejected: AtomicBool,
+    policy_reject: AtomicBool,
+}
+
 async fn attempt(
     args: &ConnectArgs<'_>,
     target: &Target,
@@ -285,35 +429,20 @@ async fn attempt(
 ) -> Result<Outcome, ConnectError> {
     let ctx = args.ctx;
     let settings = &ctx.settings;
-    status(ctx, "Initiating remote connection...");
+    status(ctx, "Initiating remote connection...").await;
 
-    let stream = tokio::time::timeout(
-        TCP_TIMEOUT,
-        TcpStream::connect((target.host.as_str(), target.port)),
-    )
-    .await
-    .map_err(|_| {
-        ConnectError::Network(format!(
-            "timed out connecting to {}:{}",
-            target.host, target.port
-        ))
-    })?
-    .map_err(|e| {
-        ConnectError::Network(format!(
-            "cannot connect to {}:{}: {e}",
-            target.host, target.port
-        ))
-    })?;
-    let _ = stream.set_nodelay(true);
-    let client_addr = stream
-        .local_addr()
-        .map_err(|e| ConnectError::Network(e.to_string()))?;
-    debug!(%client_addr, "TCP connected");
+    // Direct TCP or an RD Gateway tunnel, depending on the gateway settings.
+    let (stream, client_addr) =
+        gateway::open_transport(args, target, creds, tcp_connect(&target.host, target.port))
+            .await?;
+    debug!(%client_addr, transport = stream.kind(), "transport connected");
 
     let cfg = config::build_config(settings, creds, opts)
         .map_err(|e| ConnectError::Other(e.to_string()))?;
-    if settings.administrative_session || settings.restricted_admin {
-        warn!("console/admin session flags are not exposed by the connector; connecting normally");
+    // `restricted_admin` / `remote_guard` need X.224 RequestFlags (RESTRICTED_ADMIN_MODE_REQUIRED,
+    // REDIRECTED_AUTHENTICATION_MODE_REQUIRED); the connector exposes no API for them.
+    if settings.restricted_admin || settings.remote_guard {
+        warn!("restricted admin / remote guard are not supported by the connector; ignored");
     }
     let mut connector = ClientConnector::new(cfg, client_addr);
     channels::attach_all(&mut connector, ctx);
@@ -323,46 +452,90 @@ async fn attempt(
     if let Some(lb) = target.load_balance_info.clone() {
         connector = connector.with_load_balance_info(lb);
     }
-    if let Some(cluster) = target.cluster.clone() {
+    // `/admin` (console session): the FreeRDP technique is cluster data with
+    // REDIRECTED_SESSION_FIELD_VALID and session id 0. A redirect target replaces it.
+    let cluster = match (&target.cluster, settings.administrative_session) {
+        (Some(c), _) => Some(c.clone()),
+        (None, true) => {
+            info!("requesting console session");
+            Some(ClientClusterData {
+                flags: RedirectionFlags::REDIRECTION_SUPPORTED
+                    | RedirectionFlags::REDIRECTED_SESSION_FIELD_VALID,
+                redirection_version: RedirectionVersion::V4,
+                redirected_session_id: 0,
+            })
+        }
+        (None, false) => None,
+    };
+    if let Some(cluster) = cluster {
         connector = connector.with_cluster_data(cluster);
     }
     if let Some(pc) = target.password_cookie.clone() {
         connector = connector.with_redirection_password_cookie(pc);
     }
 
-    let rejected = Arc::new(AtomicBool::new(false));
+    let flags = Arc::new(TlsFlags::default());
+    let result = with_prompt_pause(
+        args.pending,
+        HANDSHAKE_TIMEOUT,
+        handshake(args, target, connector, stream, &flags),
+    )
+    .await
+    .unwrap_or_else(|| {
+        Err(ConnectError::Network(
+            "the connection handshake timed out".into(),
+        ))
+    });
+    if matches!(result, Err(ConnectError::CertificateRejected))
+        && flags.policy_reject.load(Ordering::SeqCst)
+    {
+        let _ = ctx
+            .events
+            .send(EngineEvent::Error(POLICY_REJECT_TEXT.into()))
+            .await;
+    }
+    result
+}
+
+async fn handshake(
+    args: &ConnectArgs<'_>,
+    target: &Target,
+    mut connector: ClientConnector,
+    stream: Transport,
+    flags: &Arc<TlsFlags>,
+) -> Result<Outcome, ConnectError> {
+    let ctx = args.ctx;
     let mut framed = TokioFramed::new(stream);
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
         .await
-        .map_err(|e| classify(&e, false))?;
+        .map_err(|e| classify(&e, flags))?;
 
-    status(ctx, "Securing remote connection...");
+    status(ctx, "Securing remote connection...").await;
     let (stream, leftover) = framed.into_inner();
     let endpoint = format!("{}:{}", target.host, target.port);
     let (tls, cert) = ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
         stream,
         &target.host,
         &endpoint,
-        trust_callback(args, target.host.clone(), Arc::clone(&rejected)),
+        trust_callback(args, target, Arc::clone(flags)),
     )
     .await
     .map_err(|e| {
-        if rejected.load(Ordering::SeqCst) {
+        if flags.rejected.load(Ordering::SeqCst) {
             ConnectError::CertificateRejected
         } else {
             ConnectError::Other(format!("TLS handshake failed: {e}"))
         }
     })?;
-    if let Some(n) = Some(ironrdp_tls::negotiated(&tls)) {
-        info!(version = ?n.version, cipher = ?n.cipher_suite, "TLS established");
-    }
+    let n = ironrdp_tls::negotiated(&tls);
+    info!(version = ?n.version, cipher = ?n.cipher_suite, "TLS established");
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let mut framed = TokioFramed::new_with_leftover(tls, leftover);
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&cert)
         .ok_or_else(|| ConnectError::Other("cannot extract the server public key".into()))?
         .to_owned();
 
-    status(ctx, "Configuring remote session...");
+    status(ctx, "Configuring remote session...").await;
     let outcome = ironrdp_tokio::connect_finalize(
         upgraded,
         connector,
@@ -370,10 +543,10 @@ async fn attempt(
         &mut ReqwestNetworkClient::new(),
         ServerName::new(target.host.clone()),
         server_public_key,
-        kerberos_config(settings),
+        kerberos_config(&ctx.settings),
     )
     .await
-    .map_err(|e| classify(&e, rejected.load(Ordering::SeqCst)))?;
+    .map_err(|e| classify(&e, flags))?;
 
     match outcome {
         ConnectionOutcome::Connected(result) => Ok(Outcome::Connected(Box::new(Established {
@@ -385,45 +558,123 @@ async fn attempt(
     }
 }
 
-/// Synchronous TLS validation callback. It runs on a runtime worker thread, so the wait
-/// for the UI answer uses `block_in_place`; the router task keeps running on the other worker.
+/// Synchronous TLS validation callback (called only when normal validation failed).
+/// Policy lives here: [`trust_outcome`] with the persistent [`TrustStore`]; the UI is
+/// only asked when the policy says so, and a "remember" answer is saved here. The wait
+/// for the UI uses `block_in_place`; the router task keeps running on the other worker.
 fn trust_callback(
     args: &ConnectArgs<'_>,
-    host: String,
-    rejected: Arc<AtomicBool>,
+    target: &Target,
+    flags: Arc<TlsFlags>,
 ) -> CertificateValidationCallback {
     let pending = Arc::clone(args.pending);
     let events = args.ctx.events.clone();
     let level = args.ctx.settings.authentication_level;
+    let host = target.host.clone();
+    let host_port = trust_key(&target.host, target.port);
     Arc::new(move |der: &[u8], _endpoint: &str, err: &str| {
         let fp = fingerprint_sha256(der);
-        if !needs_trust_prompt(level) {
-            warn!(%fp, reason = err, "accepting unverified server certificate (authentication level {level:?})");
-            return true;
+        let store = TrustStore::open_default();
+        match trust_outcome(level, &store, &host_port, &fp, err) {
+            TrustOutcome::Accept => {
+                info!(%fp, %host_port, reason = err, "accepting server certificate");
+                true
+            }
+            TrustOutcome::Reject => {
+                warn!(%fp, %host_port, "rejecting untrusted server certificate (authentication level 1)");
+                flags.policy_reject.store(true, Ordering::SeqCst);
+                flags.rejected.store(true, Ordering::SeqCst);
+                false
+            }
+            TrustOutcome::Ask { reason } => {
+                info!(%fp, %host_port, "asking the user to trust the server certificate");
+                let answer = tokio::task::block_in_place(|| {
+                    pending.request_trust_blocking(&events, &host, der, &reason)
+                });
+                if !answer.accept {
+                    flags.rejected.store(true, Ordering::SeqCst);
+                    return false;
+                }
+                if answer.remember
+                    && let Err(e) = store.remember(&host_port, &fp)
+                {
+                    warn!("cannot save the certificate fingerprint: {e}");
+                }
+                true
+            }
         }
-        info!(%fp, reason = err, "asking the user to trust the server certificate");
-        let accept = tokio::task::block_in_place(|| {
-            pending.request_trust_blocking(&events, &host, der, err)
-        });
-        if !accept {
-            rejected.store(true, Ordering::SeqCst);
-        }
-        accept
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trust::TrustStore;
+
+    const FP: &str = "16:66:F0:C1:88:A6:38:91:51:E4:52:2A:12:62:03:AE:51:6C:11:8B:C6:48:71:4F:24:6D:FA:69:3F:41:69:B1";
+    const FP2: &str = "AA:66:F0:C1:88:A6:38:91:51:E4:52:2A:12:62:03:AE:51:6C:11:8B:C6:48:71:4F:24:6D:FA:69:3F:41:69:B1";
+
+    fn temp_store(name: &str) -> TrustStore {
+        let p = std::env::temp_dir().join(format!("rdspan-trust-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        TrustStore::open(p)
+    }
 
     #[test]
-    fn prompt_levels() {
-        assert!(!needs_trust_prompt(
-            AuthenticationLevel::ConnectWithoutWarning
-        ));
-        assert!(!needs_trust_prompt(AuthenticationLevel::NoRequirement));
-        assert!(needs_trust_prompt(AuthenticationLevel::Warn));
-        assert!(needs_trust_prompt(AuthenticationLevel::DoNotConnect));
+    fn trust_policy_matrix() {
+        use AuthenticationLevel::*;
+        let store = temp_store("matrix");
+        let hp = trust_key("srv.example", 3389);
+        // unknown host
+        assert_eq!(
+            trust_outcome(ConnectWithoutWarning, &store, &hp, FP, "e"),
+            TrustOutcome::Accept
+        );
+        assert_eq!(
+            trust_outcome(DoNotConnect, &store, &hp, FP, "e"),
+            TrustOutcome::Reject
+        );
+        assert_eq!(
+            trust_outcome(Warn, &store, &hp, FP, "e"),
+            TrustOutcome::Ask { reason: "e".into() }
+        );
+        assert_eq!(
+            trust_outcome(NoRequirement, &store, &hp, FP, "e"),
+            TrustOutcome::Ask { reason: "e".into() }
+        );
+        // pinned: all levels accept
+        store.remember(&hp, FP).unwrap();
+        for l in [ConnectWithoutWarning, DoNotConnect, Warn, NoRequirement] {
+            assert_eq!(
+                trust_outcome(l, &store, &hp, FP, "e"),
+                TrustOutcome::Accept,
+                "{l:?}"
+            );
+        }
+        // changed certificate: level 0 still connects, 1 rejects, 2/3 ask with a warning
+        assert_eq!(
+            trust_outcome(ConnectWithoutWarning, &store, &hp, FP2, "e"),
+            TrustOutcome::Accept
+        );
+        assert_eq!(
+            trust_outcome(DoNotConnect, &store, &hp, FP2, "e"),
+            TrustOutcome::Reject
+        );
+        for l in [Warn, NoRequirement] {
+            let TrustOutcome::Ask { reason } = trust_outcome(l, &store, &hp, FP2, "bad name")
+            else {
+                panic!("expected Ask")
+            };
+            assert!(reason.starts_with("WARNING: the certificate changed since it was last trusted; stored fingerprint sha256:"), "{reason}");
+            assert!(reason.ends_with("bad name"));
+        }
+        let _ = std::fs::remove_file(store.path().unwrap());
+    }
+
+    #[test]
+    fn trust_keys() {
+        assert_eq!(trust_key("h", 3390), "h:3390");
+        assert_eq!(trust_key("::1", 3389), "[::1]:3389");
     }
 
     #[test]
@@ -478,5 +729,41 @@ mod tests {
             k.kdc_proxy_url.unwrap().as_str(),
             "https://kdc.example.com/KdcProxy"
         );
+    }
+
+    #[test]
+    fn address_interleaving() {
+        let a = |s: &str| s.parse::<SocketAddr>().unwrap();
+        let out = interleave(vec![
+            a("[::1]:1"),
+            a("[::2]:1"),
+            a("1.1.1.1:1"),
+            a("2.2.2.2:1"),
+            a("[::3]:1"),
+        ]);
+        let s: Vec<String> = out.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            s,
+            ["[::1]:1", "1.1.1.1:1", "[::2]:1", "2.2.2.2:1", "[::3]:1"]
+        );
+        let out = interleave(vec![a("1.1.1.1:1"), a("[::1]:1")]);
+        assert!(out[0].is_ipv4() && out[1].is_ipv6());
+        assert!(interleave(vec![]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn handshake_timeout_and_pause() {
+        let p = Pending::default();
+        let r = with_prompt_pause(&p, Duration::from_millis(80), async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        })
+        .await;
+        assert!(r.is_none(), "times out without a prompt");
+        let r = with_prompt_pause(&p, Duration::from_millis(300), async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            7
+        })
+        .await;
+        assert_eq!(r, Some(7));
     }
 }

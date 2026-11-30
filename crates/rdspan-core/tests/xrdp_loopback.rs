@@ -99,7 +99,17 @@ async fn wait_for<T>(
 
 async fn connect_and_paint(bpp: ColorDepth, level: AuthenticationLevel) -> EngineHandle {
     script("start-xrdp.sh");
-    let mut h = engine::spawn(settings(bpp, level), Some(creds()));
+    connect_and_paint_to("127.0.0.1", bpp, level).await
+}
+
+async fn connect_and_paint_to(
+    address: &str,
+    bpp: ColorDepth,
+    level: AuthenticationLevel,
+) -> EngineHandle {
+    let mut s = settings(bpp, level);
+    s.full_address = address.into();
+    let mut h = engine::spawn(s, Some(creds()));
     let (w, hgt) = wait_for(&mut h, Duration::from_secs(20), |e| match e {
         EngineEvent::Connected { width, height, .. } => Some((*width, *height)),
         EngineEvent::Disconnected(r) => panic!("disconnected while connecting: {r}"),
@@ -109,7 +119,7 @@ async fn connect_and_paint(bpp: ColorDepth, level: AuthenticationLevel) -> Engin
     .expect("Connected within 20 s");
     assert_eq!((w, hgt), (1024, 768), "requested desktop size");
     let t0 = Instant::now();
-    wait_for(&mut h, Duration::from_secs(15), |e| match e {
+    wait_for(&mut h, Duration::from_secs(30), |e| match e {
         EngineEvent::Frame(f) if f.pixels.iter().any(|b| *b != 0) => {
             eprintln!("first non-zero frame {f:?} after {:?}", t0.elapsed());
             Some(())
@@ -118,7 +128,7 @@ async fn connect_and_paint(bpp: ColorDepth, level: AuthenticationLevel) -> Engin
         _ => None,
     })
     .await
-    .expect("a non-zero Frame within 15 s");
+    .expect("a non-zero Frame within 30 s (15 s on an idle machine; a freshly started xrdp session paints late under load)");
     h
 }
 
@@ -211,35 +221,69 @@ async fn connect_16bpp() {
     disconnect(h).await;
 }
 
+/// TCP proxy to the xrdp server whose connections can be cut from the test, which
+/// simulates a network drop without touching the shared server (other tests and
+/// workers use it too).
+struct Proxy {
+    port: u16,
+    conns: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+}
+
+impl Proxy {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let conns = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let c2 = conns.clone();
+        tokio::spawn(async move {
+            while let Ok((mut down, _)) = listener.accept().await {
+                let h = tokio::spawn(async move {
+                    if let Ok(mut up) = tokio::net::TcpStream::connect("127.0.0.1:3389").await {
+                        let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
+                    }
+                });
+                c2.lock().unwrap().push(h);
+            }
+        });
+        Self { port, conns }
+    }
+
+    /// Abort every forwarded connection (sockets close; the listener keeps accepting).
+    fn cut(&self) {
+        for h in self.conns.lock().unwrap().drain(..) {
+            h.abort();
+        }
+    }
+}
+
 #[tokio::test]
 async fn auto_reconnect_events() {
     if !enabled() {
         return;
     }
     let _g = SERIAL.lock().await;
-    let mut h = connect_and_paint(ColorDepth::Bpp32, AuthenticationLevel::NoRequirement).await;
-    script("stop-xrdp.sh");
+    script("start-xrdp.sh");
+    let proxy = Proxy::start().await;
+    let addr = format!("127.0.0.1:{}", proxy.port);
+    let mut h =
+        connect_and_paint_to(&addr, ColorDepth::Bpp32, AuthenticationLevel::NoRequirement).await;
+    proxy.cut();
     let (attempt, max) = wait_for(&mut h, Duration::from_secs(30), |e| match e {
         EngineEvent::Reconnecting { attempt, max } => Some((*attempt, *max)),
         EngineEvent::Disconnected(r) => panic!("disconnected without reconnecting: {r}"),
         _ => None,
     })
     .await
-    .expect("Reconnecting event after the server dropped the connection");
+    .expect("Reconnecting event after the connection was cut");
     eprintln!("Reconnecting {attempt} of {max}");
     assert_eq!((attempt, max), (1, 20));
-    script("start-xrdp.sh");
-    // The server may or may not accept the cookie; either a second attempt or a
-    // fresh Connected is fine. Then leave.
-    let outcome = wait_for(&mut h, Duration::from_secs(40), |e| match e {
-        EngineEvent::Connected { .. } => Some("Connected".to_owned()),
-        EngineEvent::Reconnecting { attempt, .. } if *attempt >= 2 => {
-            Some(format!("Reconnecting {attempt}"))
-        }
+    // The proxy still accepts, so the retry reconnects (xrdp sends no auto-reconnect
+    // cookie, so this is a normal logon; a rejected cookie would also be fine).
+    wait_for(&mut h, Duration::from_secs(30), |e| match e {
+        EngineEvent::Connected { width, height, .. } => Some((*width, *height)),
         _ => None,
     })
     .await
-    .expect("another reconnect step");
-    eprintln!("after restart: {outcome}");
+    .expect("Connected again after reconnecting");
     disconnect(h).await;
 }

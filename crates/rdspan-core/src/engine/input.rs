@@ -39,15 +39,24 @@ fn button(b: MouseButton) -> RdpMouseButton {
     }
 }
 
-/// The two-event E1 sequence for Pause (`E1 1D 45`), as press or release.
-pub fn pause_events(pressed: bool) -> [FastPathInputEvent; 2] {
-    let mut flags = KeyboardFlags::EXTENDED1;
-    if !pressed {
-        flags |= KeyboardFlags::RELEASE;
-    }
+/// Events for a Pause key press: `E1 1D 45` make followed by the break, sent as one
+/// burst because the key has no auto-repeat or release of its own. This mirrors
+/// FreeRDP's `input_send_keyboard_pause_event` (libfreerdp/core/input.c): Ctrl down
+/// with the E1 prefix, 0x45 down, Ctrl up with the E1 prefix, 0x45 up.
+pub fn pause_events() -> [FastPathInputEvent; 4] {
     [
-        FastPathInputEvent::KeyboardEvent(flags, 0x1D),
-        FastPathInputEvent::KeyboardEvent(flags, 0x45),
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED1, 0x1D),
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x45),
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED1 | KeyboardFlags::RELEASE, 0x1D),
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x45),
+    ]
+}
+
+/// Ctrl+Break: Windows reports it as the extended scancode 0x46 (make and break).
+pub fn ctrl_break_events() -> [FastPathInputEvent; 2] {
+    [
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, 0x46),
+        FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE, 0x46),
     ]
 }
 
@@ -68,7 +77,16 @@ impl InputState {
                 pressed,
             } => {
                 if scancode == PAUSE_SCANCODE {
-                    return pause_events(pressed).to_vec();
+                    if !pressed {
+                        return Vec::new();
+                    }
+                    let ctrl = self.db.is_key_pressed(Scancode::from_u8(false, 0x1D))
+                        || self.db.is_key_pressed(Scancode::from_u8(true, 0x1D));
+                    return if ctrl {
+                        ctrl_break_events().to_vec()
+                    } else {
+                        pause_events().to_vec()
+                    };
                 }
                 let Ok(code) = u8::try_from(scancode) else {
                     debug!(scancode, "ignoring out-of-range scancode");
@@ -130,10 +148,13 @@ pub fn to_slow_path(events: &[FastPathInputEvent]) -> InputEventPdu {
     for e in events {
         match e {
             FastPathInputEvent::KeyboardEvent(f, code) => {
+                // Slow-path DOWN means "key was already down" (auto-repeat); a first
+                // press carries no flag. The input database turns repeats into
+                // release + press, so DOWN is never needed here.
                 let mut flags = if f.contains(KeyboardFlags::RELEASE) {
                     SlowKeyboardFlags::RELEASE
                 } else {
-                    SlowKeyboardFlags::DOWN
+                    SlowKeyboardFlags::empty()
                 };
                 if f.contains(KeyboardFlags::EXTENDED) {
                     flags |= SlowKeyboardFlags::EXTENDED;
@@ -236,20 +257,44 @@ mod tests {
     }
 
     #[test]
-    fn pause_is_e1_sequence() {
+    fn pause_is_e1_burst_on_press_only() {
         let mut s = InputState::new();
         let down = s.translate(&key(PAUSE_SCANCODE, false, true));
-        assert_eq!(down.len(), 2);
+        assert_eq!(down.len(), 4);
         assert!(
             matches!(down[0], FastPathInputEvent::KeyboardEvent(f, 0x1D) if f == KeyboardFlags::EXTENDED1)
         );
+        assert!(matches!(down[1], FastPathInputEvent::KeyboardEvent(f, 0x45) if f.is_empty()));
         assert!(
-            matches!(down[1], FastPathInputEvent::KeyboardEvent(f, 0x45) if f == KeyboardFlags::EXTENDED1)
+            matches!(down[2], FastPathInputEvent::KeyboardEvent(f, 0x1D) if f == KeyboardFlags::EXTENDED1 | KeyboardFlags::RELEASE)
         );
-        let up = s.translate(&key(PAUSE_SCANCODE, false, false));
         assert!(
-            matches!(up[1], FastPathInputEvent::KeyboardEvent(f, 0x45) if f == KeyboardFlags::EXTENDED1 | KeyboardFlags::RELEASE)
+            matches!(down[3], FastPathInputEvent::KeyboardEvent(f, 0x45) if f == KeyboardFlags::RELEASE)
         );
+        assert!(s.translate(&key(PAUSE_SCANCODE, false, false)).is_empty());
+    }
+
+    #[test]
+    fn ctrl_pause_is_ctrl_break() {
+        for ext in [false, true] {
+            let mut s = InputState::new();
+            s.translate(&key(0x1D, ext, true));
+            let ev = s.translate(&key(PAUSE_SCANCODE, false, true));
+            assert_eq!(ev.len(), 2, "ctrl ext={ext}");
+            assert!(
+                matches!(ev[0], FastPathInputEvent::KeyboardEvent(f, 0x46) if f == KeyboardFlags::EXTENDED)
+            );
+            assert!(
+                matches!(ev[1], FastPathInputEvent::KeyboardEvent(f, 0x46) if f == KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE)
+            );
+            assert!(s.translate(&key(PAUSE_SCANCODE, false, false)).is_empty());
+            s.translate(&key(0x1D, ext, false));
+            assert_eq!(
+                s.translate(&key(PAUSE_SCANCODE, false, true)).len(),
+                4,
+                "after ctrl release"
+            );
+        }
     }
 
     #[test]
@@ -335,7 +380,7 @@ mod tests {
         let mut s = InputState::new();
         let mut ev = s.translate(&key(0x1C, true, true));
         ev.extend(s.translate(&key(0x1C, true, false)));
-        ev.extend(pause_events(true));
+        ev.extend(pause_events());
         ev.extend(s.translate(&EngineCommand::MouseMove { x: 1, y: 2 }));
         ev.extend(s.translate(&EngineCommand::SyncLocks {
             scroll: true,
@@ -348,9 +393,10 @@ mod tests {
         match &pdu.0[0] {
             InputEvent::ScanCode(p) => {
                 assert_eq!(p.key_code, 0x1C);
+                assert!(p.flags.contains(SlowKeyboardFlags::EXTENDED));
                 assert!(
-                    p.flags
-                        .contains(SlowKeyboardFlags::EXTENDED | SlowKeyboardFlags::DOWN)
+                    !p.flags.contains(SlowKeyboardFlags::DOWN),
+                    "first press has no DOWN flag"
                 );
             }
             other => panic!("unexpected {other:?}"),

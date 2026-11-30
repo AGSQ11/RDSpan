@@ -63,8 +63,9 @@ pub enum InternalCommand {
 pub struct EngineContext {
     /// Connection settings of this session.
     pub settings: Arc<ConnectionSettings>,
-    /// Engine -> UI events.
-    pub events: mpsc::UnboundedSender<EngineEvent>,
+    /// Engine -> UI events (bounded). Use `send().await` for everything except pixel
+    /// frames; frames use `try_send` (see `session.rs`).
+    pub events: mpsc::Sender<EngineEvent>,
     /// Queue into the session loop (see [`InternalCommand`]).
     pub session_tx: mpsc::UnboundedSender<SessionInput>,
     /// Whether the EGFX graphics pipeline is offered to the server.
@@ -96,15 +97,20 @@ pub fn attach_dynamic_channels(drdynvc: &mut DrdynvcClient, ctx: &EngineContext)
     if ctx.egfx {
         drdynvc.attach_dynamic_channel(GraphicsPipelineClient::new(Box::new(NullGfxHandler), None));
     }
-    // Later workers: rdpsnd DVC, rdpemsc, rdpeai, ... go here.
+    super::audio::attach_dynamic(drdynvc, ctx); // AUDIO_PLAYBACK_DVC(+lossy), AUDIO_INPUT
 }
 
 /// Hook point: add static virtual channels (cliprdr, rdpdr, rdpsnd) to `connector`.
 ///
 /// Called after drdynvc has been attached.
 pub fn attach_static_channels(connector: &mut ClientConnector, ctx: &EngineContext) {
-    let _ = (connector, ctx);
-    // Later workers: connector.attach_static_channel(Cliprdr::new(..)) etc.
+    super::audio::attach_static(connector, ctx); // rdpsnd
+    // rdpdr: drives and CUPS printers (only attached when something is to be redirected).
+    if let Some(rdpdr) = super::rdpdr::build_rdpdr(ctx) {
+        connector.attach_static_channel(rdpdr);
+    }
+    super::clipboard::attach(connector, ctx);
+    // Later workers: rdpdr, rdpsnd ... go here.
 }
 
 /// Build the drdynvc channel with all dynamic channels and attach it plus the static

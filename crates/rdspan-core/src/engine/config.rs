@@ -18,6 +18,37 @@ use crate::settings::{
     AudioCaptureMode, AudioMode, ColorDepth, ConnectionSettings, ConnectionType, Credentials,
 };
 
+/// Smallest and largest desktop dimension the protocol accepts.
+pub const MIN_DESKTOP: u32 = 200;
+/// See [`MIN_DESKTOP`].
+pub const MAX_DESKTOP: u32 = 8192;
+
+/// Clamp a desktop size to 200..=8192 and make the width even (Display Control and GCC
+/// both require it).
+pub fn clamp_desktop(width: u32, height: u32) -> (u16, u16) {
+    let w = width.clamp(MIN_DESKTOP, MAX_DESKTOP) & !1;
+    let h = height.clamp(MIN_DESKTOP, MAX_DESKTOP);
+    (
+        u16::try_from(w).unwrap_or(8192),
+        u16::try_from(h).unwrap_or(8192),
+    )
+}
+
+/// Security protocol policy: `(enable_tls, enable_credssp)`.
+///
+/// * default (`negotiate_security_layer` true): offer TLS and, when
+///   `enable_credssp_support` is set, also NLA (HYBRID/HYBRID_EX). The server picks;
+///   a server without NLA (xrdp) simply selects TLS. There is no client side retry.
+/// * strict (`enable_credssp_support` true and `negotiate_security_layer` false): offer
+///   NLA only. A server that selects TLS makes the connection fail loudly instead of
+///   silently downgrading.
+///
+/// Derived from the settings only, so reconnects and redirections always use the same policy.
+pub fn security_policy(s: &ConnectionSettings) -> (bool, bool) {
+    let strict = s.enable_credssp_support && !s.negotiate_security_layer;
+    (!strict, s.enable_credssp_support)
+}
+
 /// Placeholder desktop size when the settings carry none (the UI normally passes one).
 pub const DEFAULT_DESKTOP: (u16, u16) = (1024, 768);
 
@@ -40,9 +71,6 @@ pub enum ConfigError {
 pub struct ConfigOptions {
     /// Requested desktop size.
     pub desktop: (u16, u16),
-    /// Offer NLA (CredSSP). Normally `settings.enable_credssp_support`; the connect
-    /// fallback path turns it off for one retry.
-    pub enable_credssp: bool,
     /// EGFX client attached: sets `support_dyn_vc_gfx_protocol`.
     pub egfx: bool,
     /// Local time zone.
@@ -55,10 +83,9 @@ pub struct ConfigOptions {
 
 impl ConfigOptions {
     /// Gather hostname, time zone and keyboard layout from the running system.
-    pub fn detect(settings: &ConnectionSettings, desktop: (u16, u16), egfx: bool) -> Self {
+    pub fn detect(_settings: &ConnectionSettings, desktop: (u16, u16), egfx: bool) -> Self {
         Self {
             desktop,
-            enable_credssp: settings.enable_credssp_support,
             egfx,
             timezone: local_timezone_info(),
             client_name: client_name(),
@@ -68,7 +95,7 @@ impl ConfigOptions {
 }
 
 fn keyboard_layout_or_default() -> u32 {
-    keymap::keyboard_layout_from_env()
+    keymap::detect_keyboard_layout()
 }
 
 /// Local host name truncated to 15 characters (NetBIOS limit), `RDSPAN` if unavailable.
@@ -179,6 +206,11 @@ pub fn request_data(load_balance_info: &str, username: &str) -> RequestData {
     }
 }
 
+/// Limitation: the name is the IANA name from `TZ` (not a Windows zone name such as
+/// `W. Europe Standard Time`) and daylight saving transition dates are not described
+/// (both `None`); only the *current* bias is correct, so the server will not follow a
+/// DST change during a long session.
+///
 /// Build a TimezoneInfo from the local UTC offset (seconds east of UTC) and a zone name.
 /// Daylight saving transition dates are not described (both `None`); the server only
 /// needs the current bias.
@@ -258,6 +290,7 @@ pub fn build_config(
         RdpCredentials::SmartCard { .. } => String::new(),
     };
 
+    let (enable_tls, enable_credssp) = security_policy(settings);
     let bpp = settings.session_bpp;
     // RemoteFX is only advertised for 32 bpp sessions; NSCodec is never advertised
     // because the session decoder does not implement it for surface commands.
@@ -285,9 +318,10 @@ pub fn build_config(
     };
 
     Ok(Config {
-        desktop_size: DesktopSize {
-            width: opts.desktop.0,
-            height: opts.desktop.1,
+        desktop_size: {
+            let (width, height) =
+                clamp_desktop(u32::from(opts.desktop.0), u32::from(opts.desktop.1));
+            DesktopSize { width, height }
         },
         monitor_layout: None,
         desktop_scale_factor: settings.desktop_scale_factor.unwrap_or(100),
@@ -296,8 +330,8 @@ pub fn build_config(
         device_scale_factor: None,
         monitor_extended_layout: None,
         relative_mouse_input: false,
-        enable_tls: true,
-        enable_credssp: opts.enable_credssp,
+        enable_tls,
+        enable_credssp,
         enable_standard_rdp_security: false,
         credentials,
         domain,
@@ -345,7 +379,6 @@ mod tests {
     fn opts() -> ConfigOptions {
         ConfigOptions {
             desktop: (1280, 720),
-            enable_credssp: true,
             egfx: false,
             timezone: TimezoneInfo::default(),
             client_name: "a-very-long-hostname-indeed".into(),
@@ -571,10 +604,38 @@ mod tests {
     }
 
     #[test]
+    fn security_modes() {
+        let mut s = ConnectionSettings::default();
+        assert_eq!(security_policy(&s), (true, true), "negotiate: TLS + NLA");
+        s.negotiate_security_layer = false;
+        assert_eq!(
+            security_policy(&s),
+            (false, true),
+            "strict NLA: no TLS-only offer"
+        );
+        let c = build_config(&s, &creds(), &opts()).unwrap();
+        assert!(!c.enable_tls && c.enable_credssp);
+        s.enable_credssp_support = false;
+        assert_eq!(security_policy(&s), (true, false), "no NLA: TLS only");
+        s.negotiate_security_layer = true;
+        assert_eq!(security_policy(&s), (true, false));
+    }
+
+    #[test]
+    fn desktop_clamp() {
+        assert_eq!(clamp_desktop(1, 1), (200, 200));
+        assert_eq!(clamp_desktop(1025, 768), (1024, 768));
+        assert_eq!(clamp_desktop(100_000, 100_000), (8192, 8192));
+        let mut o = opts();
+        o.desktop = (50, 9000);
+        let c = build_config(&ConnectionSettings::default(), &creds(), &o).unwrap();
+        assert_eq!((c.desktop_size.width, c.desktop_size.height), (200, 8192));
+    }
+
+    #[test]
     fn detect_runs() {
         let s = ConnectionSettings::default();
         let o = ConfigOptions::detect(&s, DEFAULT_DESKTOP, true);
         assert!(!o.client_name.is_empty() && o.client_name.chars().count() <= 15);
-        assert_eq!(o.enable_credssp, s.enable_credssp_support);
     }
 }

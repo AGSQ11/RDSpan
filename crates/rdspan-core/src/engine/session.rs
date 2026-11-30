@@ -19,8 +19,7 @@ use ironrdp_session::{
 };
 use ironrdp_tokio::{FramedWrite, single_sequence_step_read, split_tokio_framed};
 use tokio::io::{ReadHalf, WriteHalf};
-use tokio::net::TcpStream;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::Instant;
 use tracing::{debug, info, trace, warn};
 
@@ -30,7 +29,7 @@ use super::input::{self, InputState};
 use super::{DisconnectReason, EngineCommand, EngineEvent, FrameUpdate, PointerEvent};
 use crate::settings::MonitorSpec;
 
-type Tls = ironrdp_tls::TlsStream<TcpStream>;
+type Tls = ironrdp_tls::TlsStream<super::gateway::Transport>;
 type Reader = ironrdp_tokio::TokioFramed<ReadHalf<Tls>>;
 type Writer = ironrdp_tokio::TokioFramed<WriteHalf<Tls>>;
 
@@ -40,6 +39,14 @@ pub const RESIZE_DEBOUNCE: Duration = Duration::from_millis(150);
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(1500);
 /// Above this many damage regions a single bounding box is sent instead.
 const MAX_REGIONS: usize = 24;
+/// Row band height used to merge many damage regions.
+const BAND_HEIGHT: u16 = 64;
+/// Retry interval for the owed full-desktop frame.
+const REFRESH_RETRY: Duration = Duration::from_millis(50);
+/// Limit for the Deactivation-Reactivation Sequence.
+const REACTIVATION_TIMEOUT: Duration = Duration::from_secs(15);
+/// Limit for each write in graceful shutdown.
+const SHUTDOWN_WRITE: Duration = Duration::from_secs(2);
 
 /// A display change asked for by the UI.
 #[derive(Debug, Clone, PartialEq)]
@@ -181,6 +188,32 @@ fn bounding(rects: &[InclusiveRectangle]) -> Option<InclusiveRectangle> {
     }))
 }
 
+/// Merge many damage regions into row bands of [`BAND_HEIGHT`] rows: rectangles are
+/// bucketed by their top row and each band is the bounding box of its members (bands
+/// may overlap, which only repaints identical pixels). Falls back to one bounding box
+/// when there are still more than [`MAX_REGIONS`] bands.
+fn merge_bands(rects: &[InclusiveRectangle]) -> Vec<InclusiveRectangle> {
+    let mut bands: std::collections::BTreeMap<u16, InclusiveRectangle> =
+        std::collections::BTreeMap::new();
+    for r in rects {
+        bands
+            .entry(r.top / BAND_HEIGHT)
+            .and_modify(|b| {
+                b.left = b.left.min(r.left);
+                b.top = b.top.min(r.top);
+                b.right = b.right.max(r.right);
+                b.bottom = b.bottom.max(r.bottom);
+            })
+            .or_insert_with(|| r.clone());
+    }
+    let out: Vec<_> = bands.into_values().collect();
+    if out.len() > MAX_REGIONS {
+        bounding(&out).into_iter().collect()
+    } else {
+        out
+    }
+}
+
 /// Build a Display Control layout from UI monitor specs: the primary monitor (or the
 /// first one) moves to the origin and the others keep their relative positions.
 pub fn build_layout(specs: &[MonitorSpec]) -> Option<DisplayControlMonitorLayout> {
@@ -240,6 +273,9 @@ struct Active<'a> {
     announced: (u16, u16),
     pending_display: Option<DisplayRequest>,
     display_deadline: Option<Instant>,
+    /// A frame was dropped because the UI channel was full; one full frame is owed.
+    pending_full_refresh: bool,
+    refresh_deadline: Option<Instant>,
 }
 
 /// Run the session until it ends. `reconnected` requests a full redraw at start.
@@ -288,6 +324,8 @@ pub async fn run_session(
         announced: (size.width, size.height),
         pending_display: None,
         display_deadline: None,
+        pending_full_refresh: false,
+        refresh_deadline: None,
     };
     // Re-apply the last requested display geometry when it differs from what we got.
     if let Some(req) = a.state.wanted_display.clone() {
@@ -315,8 +353,52 @@ async fn sleep_until_opt(d: Option<Instant>) {
 }
 
 impl Active<'_> {
-    fn emit(&self, ev: EngineEvent) {
-        let _ = self.ctx.events.send(ev);
+    /// Send a non-frame event, waiting for room (the UI is expected to keep draining).
+    ///
+    /// Returns a future that owns a clone of the sender, so `Active` (whose stage is
+    /// not `Sync`) is not borrowed across the await.
+    fn emit(&self, ev: EngineEvent) -> impl std::future::Future<Output = ()> + Send + 'static {
+        let tx = self.ctx.events.clone();
+        async move {
+            let _ = tx.send(ev).await;
+        }
+    }
+
+    /// Send a frame without waiting. When the UI channel is full the frame is dropped
+    /// and a full-desktop frame is scheduled for when there is room again.
+    fn try_frame(&mut self, f: FrameUpdate) -> bool {
+        match self.ctx.events.try_send(EngineEvent::Frame(f)) {
+            Ok(()) => true,
+            Err(mpsc::error::TrySendError::Full(_)) => {
+                if !self.pending_full_refresh {
+                    debug!("event channel full; dropping frames until it drains");
+                }
+                self.pending_full_refresh = true;
+                self.refresh_deadline = Some(Instant::now() + REFRESH_RETRY);
+                false
+            }
+            Err(mpsc::error::TrySendError::Closed(_)) => false,
+        }
+    }
+
+    /// If frames were dropped, try to send one full-desktop frame from the current image.
+    fn catch_up(&mut self) {
+        if !self.pending_full_refresh {
+            return;
+        }
+        let (w, h) = (self.image.width(), self.image.height());
+        let full = InclusiveRectangle {
+            left: 0,
+            top: 0,
+            right: w.saturating_sub(1),
+            bottom: h.saturating_sub(1),
+        };
+        if let Some(f) = copy_region(self.image.data(), w, h, &full)
+            && self.try_frame(f)
+        {
+            self.pending_full_refresh = false;
+            self.refresh_deadline = None;
+        }
     }
 
     async fn write(&mut self, bytes: &[u8]) -> Result<(), String> {
@@ -335,9 +417,11 @@ impl Active<'_> {
         rx: &mut UnboundedReceiver<SessionInput>,
         reconnected: bool,
     ) -> Result<SessionEnd, String> {
-        if reconnected {
-            self.request_redraw().await?;
-        }
+        // Always ask for a full redraw: servers that re-attach an existing session (xrdp)
+        // send only deltas, so a fresh client would otherwise show a blank desktop until
+        // something changes. Harmless on a new session.
+        debug!(reconnected, "requesting initial full redraw");
+        self.request_redraw().await?;
         loop {
             tokio::select! {
                 pdu = reader.read_pdu() => {
@@ -347,7 +431,7 @@ impl Active<'_> {
                         .stage
                         .process(&mut self.image, action, &payload, reader.last_read_at())
                         .map_err(|e| format!("session error: {}", e.report()))?;
-                    if let Some(end) = self.handle_outputs(reader, outputs).await? {
+                    if let Some(end) = self.handle_outputs(reader, rx, outputs).await? {
                         return Ok(end);
                     }
                     if self.stage.take_bitmap_recovery_request() {
@@ -373,6 +457,10 @@ impl Active<'_> {
                 () = sleep_until_opt(self.display_deadline) => {
                     self.display_deadline = None;
                     self.try_send_display().await?;
+                }
+                () = sleep_until_opt(self.refresh_deadline) => {
+                    self.refresh_deadline = None;
+                    self.catch_up();
                 }
             }
         }
@@ -413,6 +501,10 @@ impl Active<'_> {
                             self.want_display(DisplayRequest::Layout(specs))
                         }
                         EngineCommand::RefreshScreen => self.request_redraw().await?,
+                        EngineCommand::Clipboard(c) => {
+                            let bytes = super::clipboard::handle_command(&mut self.stage, c);
+                            self.write(&bytes).await?;
+                        }
                         other => debug!(?other, "command ignored in session"),
                     }
                 }
@@ -525,7 +617,7 @@ impl Active<'_> {
                     _ => {}
                 }
             }
-            self.flush_damage(&[]);
+            self.flush_damage(&[]).await;
             Ok(())
         } else {
             let mut buf = WriteBuf::new();
@@ -554,7 +646,7 @@ impl Active<'_> {
     }
 
     /// Announce size changes and send frames for the damage of the last processing step.
-    fn flush_damage(&mut self, fallback: &[InclusiveRectangle]) {
+    async fn flush_damage(&mut self, fallback: &[InclusiveRectangle]) {
         let (w, h) = (self.image.width(), self.image.height());
         if (w, h) != self.announced {
             debug!(w, h, "desktop size changed");
@@ -562,18 +654,30 @@ impl Active<'_> {
             self.emit(EngineEvent::DesktopResized {
                 width: w,
                 height: h,
-            });
+            })
+            .await;
+            // The old surface content is meaningless; owe a full frame.
+            self.pending_full_refresh = true;
         }
         let mut regions = self.stage.take_damage_regions();
         if regions.is_empty() {
             regions = fallback.to_vec();
         }
         if regions.len() > MAX_REGIONS {
-            regions = bounding(&regions).into_iter().collect();
+            regions = merge_bands(&regions);
+        }
+        if self.pending_full_refresh {
+            // A full frame supersedes everything else.
+            self.catch_up();
+            if !self.pending_full_refresh {
+                return;
+            }
         }
         for r in &regions {
-            if let Some(f) = copy_region(self.image.data(), w, h, r) {
-                self.emit(EngineEvent::Frame(f));
+            if let Some(f) = copy_region(self.image.data(), w, h, r)
+                && !self.try_frame(f)
+            {
+                break;
             }
         }
     }
@@ -581,6 +685,7 @@ impl Active<'_> {
     async fn handle_outputs(
         &mut self,
         reader: &mut Reader,
+        rx: &mut UnboundedReceiver<SessionInput>,
         outputs: Vec<ActiveStageOutput>,
     ) -> Result<Option<SessionEnd>, String> {
         let mut rects: Vec<InclusiveRectangle> = Vec::new();
@@ -589,13 +694,14 @@ impl Active<'_> {
                 ActiveStageOutput::ResponseFrame(f) => self.write(&f).await?,
                 ActiveStageOutput::GraphicsUpdate(r) => rects.push(r),
                 ActiveStageOutput::PointerDefault => {
-                    self.emit(EngineEvent::Pointer(PointerEvent::Default))
+                    self.emit(EngineEvent::Pointer(PointerEvent::Default)).await
                 }
                 ActiveStageOutput::PointerHidden => {
-                    self.emit(EngineEvent::Pointer(PointerEvent::Hidden))
+                    self.emit(EngineEvent::Pointer(PointerEvent::Hidden)).await
                 }
                 ActiveStageOutput::PointerPosition { x, y } => {
-                    self.emit(EngineEvent::Pointer(PointerEvent::Position { x, y }));
+                    self.emit(EngineEvent::Pointer(PointerEvent::Position { x, y }))
+                        .await;
                 }
                 ActiveStageOutput::PointerBitmap(p) => {
                     self.emit(EngineEvent::Pointer(PointerEvent::Bitmap {
@@ -605,12 +711,13 @@ impl Active<'_> {
                         hotspot_y: p.hotspot_y,
                         rgba: p.bitmap_data.clone(),
                     }))
+                    .await
                 }
                 ActiveStageOutput::Terminate(reason) => {
-                    self.flush_damage(&std::mem::take(&mut rects));
+                    self.flush_damage(&std::mem::take(&mut rects)).await;
                     let (reason, text) = map_terminate(&reason);
                     if let Some(t) = text {
-                        self.emit(EngineEvent::Error(t));
+                        self.emit(EngineEvent::Error(t)).await;
                     }
                     // A bare "user requested" MCS disconnect that we did not ask for
                     // (the server process was stopped, a gateway dropped us) carries no
@@ -624,8 +731,10 @@ impl Active<'_> {
                     }));
                 }
                 ActiveStageOutput::DeactivateAll => {
-                    self.flush_damage(&std::mem::take(&mut rects));
-                    self.reactivate(reader).await?;
+                    self.flush_damage(&std::mem::take(&mut rects)).await;
+                    if !self.reactivate(reader, rx).await? {
+                        return Ok(Some(SessionEnd::User));
+                    }
                 }
                 ActiveStageOutput::SessionId(id) => {
                     debug!(id, "session id");
@@ -637,7 +746,7 @@ impl Active<'_> {
                 ActiveStageOutput::LogonErrors(info) => {
                     let msg = logon_message(&info);
                     info!(%msg, "logon notification");
-                    self.emit(EngineEvent::LogonMessage(msg));
+                    self.emit(EngineEvent::LogonMessage(msg)).await;
                 }
                 ActiveStageOutput::AutoReconnectCookie(c) => {
                     debug!("auto-reconnect cookie updated");
@@ -668,13 +777,55 @@ impl Active<'_> {
                 ActiveStageOutput::AutoDetect(r) => debug!(?r, "auto-detect"),
             }
         }
-        self.flush_damage(&rects);
+        self.flush_damage(&rects).await;
         Ok(None)
     }
 
     /// Deactivation-Reactivation Sequence ([MS-RDPBCGR] 1.3.1.3), then a full redraw.
-    async fn reactivate(&mut self, reader: &mut Reader) -> Result<(), String> {
+    /// Bounded by [`REACTIVATION_TIMEOUT`]; a `Disconnect` from the UI interrupts it
+    /// (`Ok(false)`); other queued input arriving meanwhile is re-queued.
+    async fn reactivate(
+        &mut self,
+        reader: &mut Reader,
+        rx: &mut UnboundedReceiver<SessionInput>,
+    ) -> Result<bool, String> {
         debug!("deactivation-reactivation");
+        let tx = self.ctx.session_tx.clone();
+        let mut requeue = Vec::new();
+        let outcome = {
+            let work = tokio::time::timeout(REACTIVATION_TIMEOUT, self.reactivate_steps(reader));
+            tokio::pin!(work);
+            loop {
+                tokio::select! {
+                    r = &mut work => break r.unwrap_or_else(|_| Err("reactivation timed out".into())),
+                    item = rx.recv() => match item {
+                        Some(SessionInput::Command(EngineCommand::Disconnect)) | None => {
+                            return Ok(false);
+                        }
+                        Some(other) => requeue.push(other),
+                    },
+                }
+            }
+        };
+        for i in requeue {
+            let _ = tx.send(i);
+        }
+        outcome?;
+        let (w, h) = (self.image.width(), self.image.height());
+        if (w, h) != self.announced {
+            self.announced = (w, h);
+            self.emit(EngineEvent::DesktopResized {
+                width: w,
+                height: h,
+            })
+            .await;
+            self.pending_full_refresh = true;
+        }
+        self.request_redraw().await?;
+        Ok(true)
+    }
+
+    async fn reactivate_steps(&mut self, reader: &mut Reader) -> Result<(), String> {
         let mut seq = self.factory.create();
         let mut buf = WriteBuf::new();
         loop {
@@ -721,7 +872,7 @@ impl Active<'_> {
                         h = desktop_size.height,
                         "reactivated"
                     );
-                    break;
+                    return Ok(());
                 }
                 ConnectionActivationState::Redirected { .. } => {
                     return Err("server redirected during reactivation".into());
@@ -729,15 +880,6 @@ impl Active<'_> {
                 _ => {}
             }
         }
-        let (w, h) = (self.image.width(), self.image.height());
-        if (w, h) != self.announced {
-            self.announced = (w, h);
-            self.emit(EngineEvent::DesktopResized {
-                width: w,
-                height: h,
-            });
-        }
-        self.request_redraw().await
     }
 
     /// Send a shutdown request and wait briefly for the server to acknowledge.
@@ -747,7 +889,10 @@ impl Active<'_> {
         };
         for o in outputs {
             if let ActiveStageOutput::ResponseFrame(f) = o
-                && self.write(&f).await.is_err()
+                && !matches!(
+                    tokio::time::timeout(SHUTDOWN_WRITE, self.write(&f)).await,
+                    Ok(Ok(()))
+                )
             {
                 return;
             }
@@ -766,7 +911,12 @@ impl Active<'_> {
                 for o in outs {
                     match o {
                         ActiveStageOutput::Terminate(_) => return,
-                        ActiveStageOutput::ResponseFrame(f) if self.write(&f).await.is_err() => {
+                        ActiveStageOutput::ResponseFrame(f)
+                            if !matches!(
+                                tokio::time::timeout(SHUTDOWN_WRITE, self.write(&f)).await,
+                                Ok(Ok(()))
+                            ) =>
+                        {
                             return;
                         }
                         _ => {}
@@ -775,6 +925,14 @@ impl Active<'_> {
             }
         };
         let _ = tokio::time::timeout(SHUTDOWN_WAIT, wait).await;
+        // Then close the MCS domain like mstsc does (best effort).
+        let ult =
+            ironrdp_pdu::x224::X224(ironrdp_pdu::mcs::DisconnectProviderUltimatum::from_reason(
+                ironrdp_pdu::mcs::DisconnectReason::UserRequested,
+            ));
+        if let Ok(bytes) = ironrdp_core::encode_vec(&ult) {
+            let _ = tokio::time::timeout(SHUTDOWN_WRITE, self.write(&bytes)).await;
+        }
     }
 }
 
@@ -816,6 +974,31 @@ mod tests {
         let b = bounding(&[rect(5, 5, 6, 6), rect(1, 8, 3, 9)]).unwrap();
         assert_eq!((b.left, b.top, b.right, b.bottom), (1, 5, 6, 9));
         assert!(bounding(&[]).is_none());
+    }
+
+    #[test]
+    fn bands_merge_many_regions() {
+        let rects: Vec<_> = (0..40)
+            .map(|i| rect(i, i * 10, i + 5, i * 10 + 3))
+            .collect();
+        let merged = merge_bands(&rects);
+        assert!(
+            merged.len() <= MAX_REGIONS && merged.len() > 1,
+            "{}",
+            merged.len()
+        );
+        for r in &rects {
+            assert!(
+                merged.iter().any(|m| m.left <= r.left
+                    && m.top <= r.top
+                    && m.right >= r.right
+                    && m.bottom >= r.bottom),
+                "every rect is covered"
+            );
+        }
+        // widely spread rows collapse to one box
+        let spread: Vec<_> = (0..40).map(|i| rect(0, i * 200, 1, i * 200 + 1)).collect();
+        assert_eq!(merge_bands(&spread).len(), 1);
     }
 
     #[test]

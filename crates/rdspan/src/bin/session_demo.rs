@@ -4,6 +4,19 @@
 #[allow(dead_code)]
 #[path = "../session/mod.rs"]
 mod session;
+// Modules the session dialogs reach through `crate::`.
+#[allow(dead_code)]
+#[path = "../credentials_dialog.rs"]
+mod credentials_dialog;
+#[allow(dead_code)]
+#[path = "../dialog/mapping.rs"]
+pub mod mapping;
+#[allow(dead_code)]
+#[path = "../ui_util.rs"]
+mod ui_util;
+mod dialog {
+    pub use super::mapping;
+}
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -141,26 +154,26 @@ fn full(w: u16, h: u16, pixels: Vec<u8>) -> EngineEvent {
 
 fn spawn_engine(args: Args, applied: Arc<AtomicU64>) -> EngineHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<EngineCommand>();
-    let (ev_tx, ev_rx) = mpsc::unbounded_channel::<EngineEvent>();
+    let (ev_tx, ev_rx) = mpsc::channel::<EngineEvent>(rdspan_core::engine::EVENT_CHANNEL_CAPACITY);
     std::thread::spawn(move || {
         let (mut w, mut h) = (args.width, args.height);
         let started = Instant::now();
-        let _ = ev_tx.send(EngineEvent::Status(
+        let _ = ev_tx.blocking_send(EngineEvent::Status(
             "Initiating remote connection...".into(),
         ));
         std::thread::sleep(Duration::from_millis(400));
-        let _ = ev_tx.send(EngineEvent::Connected {
+        let _ = ev_tx.blocking_send(EngineEvent::Connected {
             width: w,
             height: h,
             session_id: Some(1),
             server_name: "demo".into(),
         });
-        let _ = ev_tx.send(EngineEvent::Pointer(pointer_bitmap()));
+        let _ = ev_tx.blocking_send(EngineEvent::Pointer(pointer_bitmap()));
         if args.trust_prompt {
             let fp: String = (0u8..32)
                 .map(|i| format!("{:02x}", i.wrapping_mul(37).wrapping_add(11)))
                 .collect();
-            let _ = ev_tx.send(EngineEvent::TrustRequest {
+            let _ = ev_tx.blocking_send(EngineEvent::TrustRequest {
                 request_id: 7,
                 host: "demo.example.com:3389".into(),
                 der: vec![0x30; 1024],
@@ -185,7 +198,7 @@ fn spawn_engine(args: Args, applied: Arc<AtomicU64>) -> EngineHandle {
                         eprintln!("CMD {cmd:?}");
                         match cmd {
                             EngineCommand::Disconnect => {
-                                let _ = ev_tx.send(EngineEvent::Disconnected(
+                                let _ = ev_tx.blocking_send(EngineEvent::Disconnected(
                                     DisconnectReason::UserInitiated,
                                 ));
                                 return;
@@ -193,7 +206,8 @@ fn spawn_engine(args: Args, applied: Arc<AtomicU64>) -> EngineHandle {
                             EngineCommand::Resize { width, height, .. } if args.dynamic => {
                                 w = width;
                                 h = height;
-                                let _ = ev_tx.send(EngineEvent::DesktopResized { width, height });
+                                let _ = ev_tx
+                                    .blocking_send(EngineEvent::DesktopResized { width, height });
                             }
                             _ => {}
                         }
@@ -205,9 +219,9 @@ fn spawn_engine(args: Args, applied: Arc<AtomicU64>) -> EngineHandle {
             if let Some(s) = args.disconnect_after
                 && started.elapsed() >= Duration::from_secs(s)
             {
-                let _ = ev_tx.send(EngineEvent::Disconnected(DisconnectReason::ConnectionLost(
-                    "demo timeout".into(),
-                )));
+                let _ = ev_tx.blocking_send(EngineEvent::Disconnected(
+                    DisconnectReason::ConnectionLost("demo timeout".into()),
+                ));
                 return;
             }
             frame += 1;
@@ -221,7 +235,7 @@ fn spawn_engine(args: Args, applied: Arc<AtomicU64>) -> EngineHandle {
                 }
                 let px = bench_cache[(frame % 4) as usize].clone();
                 sent += 1;
-                if ev_tx.send(full(w, h, px)).is_err() {
+                if ev_tx.blocking_send(full(w, h, px)).is_err() {
                     return;
                 }
                 continue;
@@ -232,7 +246,7 @@ fn spawn_engine(args: Args, applied: Arc<AtomicU64>) -> EngineHandle {
                 frame,
                 (frame as usize * 6) % usize::from(w).max(1),
             );
-            if ev_tx.send(full(w, h, px)).is_err() {
+            if ev_tx.blocking_send(full(w, h, px)).is_err() {
                 return;
             }
             std::thread::sleep(tick);

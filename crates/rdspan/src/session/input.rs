@@ -2,7 +2,7 @@
 //! Windows key (system shortcut) inhibition and edge auto-scroll.
 
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -57,6 +57,54 @@ pub fn local_shortcut(
         Some(LocalShortcut::ScreenshotDesktop)
     } else {
         None
+    }
+}
+
+/// Commands for Ctrl+Alt+End. When Ctrl and Alt are already held on the remote
+/// only Del is sent; otherwise the whole Ctrl, Alt, Del sequence.
+pub fn ctrl_alt_del_commands(ctrl_down: bool, alt_down: bool) -> Vec<EngineCommand> {
+    if ctrl_down && alt_down {
+        let del = |pressed| EngineCommand::Key {
+            scancode: 0x53,
+            extended: true,
+            pressed,
+        };
+        vec![del(true), del(false)]
+    } else {
+        ctrl_alt_del_sequence()
+    }
+}
+
+/// The release matching a forwarded press command.
+pub fn release_of(cmd: &EngineCommand) -> Option<EngineCommand> {
+    match *cmd {
+        EngineCommand::Key {
+            scancode, extended, ..
+        } => Some(EngineCommand::Key {
+            scancode,
+            extended,
+            pressed: false,
+        }),
+        EngineCommand::Unicode { ch, .. } => Some(EngineCommand::Unicode { ch, pressed: false }),
+        _ => None,
+    }
+}
+
+/// Keyboard bookkeeping shared by the key and focus controllers.
+#[derive(Default)]
+struct KeyState {
+    /// Keycodes whose press was consumed locally; their release is not forwarded.
+    consumed: RefCell<HashSet<u32>>,
+    /// Press command sent per keycode (XKB turns Ctrl+Alt+KP_Add/Subtract into XF86
+    /// keysyms GDK never reports as presses, so a release without a press is dropped).
+    sent: RefCell<HashMap<u32, EngineCommand>>,
+}
+
+impl KeyState {
+    fn held(&self, scancode: u16) -> bool {
+        self.sent.borrow().values().any(|c| {
+            matches!(c, EngineCommand::Key { scancode: s, pressed: true, .. } if *s == scancode)
+        })
     }
 }
 
@@ -151,6 +199,17 @@ pub fn edge_scroll_direction(
         0
     };
     (dx, dy)
+}
+
+/// Convert surface coordinates of an event to coordinates of `widget`.
+fn surface_to_widget(widget: &gtk::DrawingArea, x: f64, y: f64) -> Option<(f64, f64)> {
+    let native = widget.native()?;
+    let (nx, ny) = native.surface_transform();
+    let p = native.upcast_ref::<gtk::Widget>().compute_point(
+        widget,
+        &gtk::graphene::Point::new((x - nx) as f32, (y - ny) as f32),
+    )?;
+    Some((f64::from(p.x()), f64::from(p.y())))
 }
 
 /// Map a GDK button number to an engine button.
@@ -262,8 +321,8 @@ pub fn install(
     cmds: UnboundedSender<EngineCommand>,
     cfg: InputConfig,
 ) {
-    install_keyboard(window, cmds.clone(), &cfg);
-    install_focus(window, cmds.clone(), cfg.keyboard_hook);
+    let ks = install_keyboard(window, cmds.clone(), &cfg);
+    install_focus(window, cmds.clone(), cfg.keyboard_hook, ks);
     install_mouse(canvas, cmds);
 }
 
@@ -271,27 +330,22 @@ fn install_keyboard(
     window: &gtk::ApplicationWindow,
     cmds: UnboundedSender<EngineCommand>,
     cfg: &InputConfig,
-) {
+) -> Rc<KeyState> {
     let key = gtk::EventControllerKey::new();
     key.set_propagation_phase(gtk::PropagationPhase::Capture);
-    // Keycodes whose press was consumed locally; their release must not be forwarded.
-    let consumed: Rc<RefCell<HashSet<u32>>> = Rc::default();
-    // Keycodes whose press was forwarded. XKB turns Ctrl+Alt+KP_Add/Subtract into XF86
-    // keysyms that GDK never reports as presses, so a release without a press is dropped
-    // (and checked for the screenshot shortcuts).
-    let down: Rc<RefCell<HashSet<u32>>> = Rc::default();
+    let state_rc: Rc<KeyState> = Rc::default();
 
     {
         let cmds = cmds.clone();
-        let (consumed, down) = (consumed.clone(), down.clone());
+        let ks = state_rc.clone();
         let toggle = cfg.toggle_fullscreen.clone();
         key.connect_key_pressed(move |_, keyval, keycode, state| {
             if let Some(sc) = local_shortcut(keyval, keycode, state) {
-                consumed.borrow_mut().insert(keycode);
+                ks.consumed.borrow_mut().insert(keycode);
                 match sc {
                     LocalShortcut::ToggleFullscreen => toggle(),
                     LocalShortcut::CtrlAltDel => {
-                        for c in ctrl_alt_del_sequence() {
+                        for c in ctrl_alt_del_commands(ks.held(0x1D), ks.held(0x38)) {
                             send(&cmds, c);
                         }
                     }
@@ -305,31 +359,37 @@ fn install_keyboard(
                 return glib::Propagation::Stop;
             }
             if let Some(c) = key_command(keyval, keycode, true) {
-                down.borrow_mut().insert(keycode);
+                ks.sent.borrow_mut().insert(keycode, c.clone());
                 send(&cmds, c);
             }
             glib::Propagation::Stop
         });
     }
-    key.connect_key_released(move |_, keyval, keycode, _| {
-        if consumed.borrow_mut().remove(&keycode) {
-            return;
-        }
-        if !down.borrow_mut().remove(&keycode) {
-            // Press-less release: Ctrl+Alt+KP_Add / KP_Subtract (see above); the state
-            // may already lack the modifiers, so go by keycode.
-            match keycode {
-                86 => tracing::info!("Ctrl+Alt+Plus: window screenshot not implemented"),
-                82 => tracing::info!("Ctrl+Alt+Minus: desktop screenshot not implemented"),
-                _ => {}
+    {
+        let ks = state_rc.clone();
+        key.connect_key_released(move |_, _keyval, keycode, _| {
+            if ks.consumed.borrow_mut().remove(&keycode) {
+                return;
             }
-            return;
-        }
-        if let Some(c) = key_command(keyval, keycode, false) {
-            send(&cmds, c);
-        }
-    });
+            let pressed = ks.sent.borrow_mut().remove(&keycode);
+            match pressed {
+                // Release exactly what the press sent (the keyval may differ on release).
+                Some(c) => {
+                    if let Some(r) = release_of(&c) {
+                        send(&cmds, r);
+                    }
+                }
+                // Press-less release: Ctrl+Alt+KP_Add / KP_Subtract; go by keycode.
+                None => match keycode {
+                    86 => tracing::info!("Ctrl+Alt+Plus: window screenshot not implemented"),
+                    82 => tracing::info!("Ctrl+Alt+Minus: desktop screenshot not implemented"),
+                    _ => {}
+                },
+            }
+        });
+    }
     window.add_controller(key);
+    state_rc
 }
 
 fn lock_state(display: &gdk::Display) -> (bool, bool, bool) {
@@ -380,6 +440,7 @@ fn install_focus(
     window: &gtk::ApplicationWindow,
     cmds: UnboundedSender<EngineCommand>,
     hook: KeyboardHook,
+    ks: Rc<KeyState>,
 ) {
     let inhibitor = Rc::new(Inhibitor {
         window: window.clone(),
@@ -401,6 +462,8 @@ fn install_focus(
                     },
                 );
             } else {
+                ks.consumed.borrow_mut().clear();
+                ks.sent.borrow_mut().clear();
                 send(&cmds, EngineCommand::ReleaseAllKeys);
             }
             inhibitor.update();
@@ -480,14 +543,22 @@ fn install_mouse(canvas: &Canvas, cmds: UnboundedSender<EngineCommand>) {
             );
             auto.dir.set(dir);
             if dir != (0, 0) && !auto.running.replace(true) {
-                let (canvas, auto, submit) = (canvas.clone(), auto.clone(), submit.clone());
+                let (auto, submit) = (auto.clone(), submit.clone());
+                let area_w = canvas.area().downgrade();
+                let scrolled_w = canvas.widget().downgrade();
                 glib::timeout_add_local(MOVE_INTERVAL, move || {
                     let (dx, dy) = auto.dir.get();
-                    if (dx, dy) == (0, 0) {
+                    let (Some(area), Some(scrolled)) = (area_w.upgrade(), scrolled_w.upgrade())
+                    else {
                         auto.running.set(false);
                         return glib::ControlFlow::Break;
+                    };
+                    if (dx, dy) == (0, 0) || !area.is_realized() {
+                        auto.running.set(false);
+                        auto.dir.set((0, 0));
+                        return glib::ControlFlow::Break;
                     }
-                    let (h, v) = (canvas.widget().hadjustment(), canvas.widget().vadjustment());
+                    let (h, v) = (scrolled.hadjustment(), scrolled.vadjustment());
                     let clamp = |a: &gtk::Adjustment, d: i32| {
                         let max = (a.upper() - a.page_size()).max(a.lower());
                         a.set_value((a.value() + f64::from(d) * EDGE_STEP).clamp(a.lower(), max));
@@ -507,38 +578,73 @@ fn install_mouse(canvas: &Canvas, cmds: UnboundedSender<EngineCommand>) {
     }
     area.add_controller(motion);
 
-    // One click gesture per button so chorded buttons work and 8/9 (X1/X2) are seen.
-    for button in [1u32, 2, 3, 8, 9] {
-        let Some(mb) = map_button(button) else {
-            continue;
-        };
-        let gesture = gtk::GestureClick::builder().button(button).build();
-        for pressed in [true, false] {
-            let (cmds, throttle, canvas) = (cmds.clone(), throttle.clone(), canvas.clone());
-            let handler = move |_: &gtk::GestureClick, _n: i32, x: f64, y: f64| {
-                if pressed {
-                    canvas.area().grab_focus();
+    // Raw button events (EventControllerLegacy): independent per-button press/release so
+    // chords such as Left held + Right click keep their own order, and buttons 8/9
+    // (X1/X2) are seen. Per-button GestureClick would end every button's gesture when any
+    // one is released.
+    let legacy = gtk::EventControllerLegacy::new();
+    let down: Rc<RefCell<HashSet<u32>>> = Rc::default();
+    {
+        let (cmds, throttle, canvas, down) =
+            (cmds.clone(), throttle.clone(), canvas.clone(), down.clone());
+        legacy.connect_event(move |_, event| {
+            let release_all = |down: &RefCell<HashSet<u32>>| {
+                for b in down.borrow_mut().drain() {
+                    if let Some(mb) = map_button(b) {
+                        send(
+                            &cmds,
+                            EngineCommand::MouseButton {
+                                button: mb,
+                                pressed: false,
+                            },
+                        );
+                    }
                 }
-                let pos = canvas.map_to_remote(x, y);
-                if let Some((px, py)) = throttle.borrow_mut().force(Instant::now(), pos) {
-                    send(&cmds, EngineCommand::MouseMove { x: px, y: py });
-                }
-                send(
-                    &cmds,
-                    EngineCommand::MouseButton {
-                        button: mb,
-                        pressed,
-                    },
-                );
             };
-            if pressed {
-                gesture.connect_pressed(handler);
-            } else {
-                gesture.connect_released(handler);
+            match event.event_type() {
+                gdk::EventType::ButtonPress | gdk::EventType::ButtonRelease => {
+                    let pressed = event.event_type() == gdk::EventType::ButtonPress;
+                    let Some(be) = event.downcast_ref::<gdk::ButtonEvent>() else {
+                        return glib::Propagation::Proceed;
+                    };
+                    let button = be.button();
+                    let Some(mb) = map_button(button) else {
+                        return glib::Propagation::Proceed;
+                    };
+                    if !pressed && !down.borrow_mut().remove(&button) {
+                        return glib::Propagation::Stop; // already released (grab broken)
+                    }
+                    if pressed {
+                        canvas.area().grab_focus();
+                        down.borrow_mut().insert(button);
+                    }
+                    if let Some((x, y)) = event.position()
+                        && let Some((ax, ay)) = surface_to_widget(canvas.area(), x, y)
+                    {
+                        let pos = canvas.map_to_remote(ax, ay);
+                        if let Some((px, py)) = throttle.borrow_mut().force(Instant::now(), pos) {
+                            send(&cmds, EngineCommand::MouseMove { x: px, y: py });
+                        }
+                    }
+                    send(
+                        &cmds,
+                        EngineCommand::MouseButton {
+                            button: mb,
+                            pressed,
+                        },
+                    );
+                    glib::Propagation::Stop
+                }
+                // The pointer grab was lost: no release will follow.
+                gdk::EventType::GrabBroken => {
+                    release_all(&down);
+                    glib::Propagation::Proceed
+                }
+                _ => glib::Propagation::Proceed,
             }
-        }
-        area.add_controller(gesture);
+        });
     }
+    area.add_controller(legacy);
 
     // Wheel: vertical and horizontal, 120 units per notch.
     let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
@@ -581,6 +687,50 @@ mod tests {
                 (0x1D, false, false),
             ]
         );
+    }
+
+    #[test]
+    fn ctrl_alt_del_only_del_when_held() {
+        let both = ctrl_alt_del_commands(true, true);
+        assert_eq!(both.len(), 2);
+        assert!(matches!(
+            both[0],
+            EngineCommand::Key {
+                scancode: 0x53,
+                extended: true,
+                pressed: true
+            }
+        ));
+        assert_eq!(ctrl_alt_del_commands(true, false).len(), 6);
+        assert_eq!(ctrl_alt_del_commands(false, false).len(), 6);
+    }
+
+    #[test]
+    fn release_mirrors_press() {
+        let p = EngineCommand::Unicode {
+            ch: 'x',
+            pressed: true,
+        };
+        assert!(matches!(
+            release_of(&p),
+            Some(EngineCommand::Unicode {
+                ch: 'x',
+                pressed: false
+            })
+        ));
+        let k = EngineCommand::Key {
+            scancode: 5,
+            extended: true,
+            pressed: true,
+        };
+        assert!(matches!(
+            release_of(&k),
+            Some(EngineCommand::Key {
+                scancode: 5,
+                extended: true,
+                pressed: false
+            })
+        ));
     }
 
     #[test]

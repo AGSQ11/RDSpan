@@ -50,14 +50,14 @@ Cargo features: `keyring` (default), `h264` (openh264 via libloading), `h264-bun
 | Display: size slider, full screen, colour depth, connection bar | Planned |
 | Dynamic resolution (displaycontrol), smart sizing | Planned |
 | Multi-monitor, span, selected monitors | Planned |
-| Local resources: remote audio playback | Planned |
-| Local resources: microphone (rdpeai) | Planned |
+| Local resources: remote audio playback | Done (engine/audio.rs): RDPSND static + AUDIO_PLAYBACK(_LOSSY)_DVC via cpal, quality mode sent. Limits: no AAC on Linux, PCM/ADPCM/G.711/Opus only; "play on remote computer" is sent as NOAUDIOPLAYBACK (connector lacks REMOTECONSOLEAUDIO) |
+| Local resources: microphone (rdpeai) | Done (engine/audio.rs): AUDIO_INPUT DVC with cpal capture; no input device answers Open with a failure HRESULT |
 | Keyboard (Windows key combinations, hook modes) | Planned |
 | Clipboard (text, images; files later) | Planned |
-| Drive redirection | Planned |
-| Printer redirection (CUPS) | Planned |
+| Drive redirection | Done (engine/rdpdr.rs): `*` = real mounts + home, explicit list, hot-plug of /media, /run/media, /mnt mounts; one native backend per drive behind a dispatching `RdpdrBackend`; symlinks inside a share are not followed, `..` refused; xrdp end-to-end check pending (see test notes) |
+| Printer redirection (CUPS) | Done (engine/rdpdr.rs): `lpstat -e`/`-d`, one PostScript queue per CUPS destination (default marked), jobs via `lp -d`; nothing when cupsd is unreachable; no raw/other drivers |
 | Smart card redirection | Planned (needs our own PC/SC backend) |
-| Serial / COM ports | Not possible on Linux (no backend in IronRDP; no port mapping) |
+| Serial / COM ports | Not implemented: rdpdr offers `RdpdrPort`/`Rdpdr::with_port` PDUs only; the native crate has no Linux port handler (Windows only) |
 | Camera redirection | Planned (needs our own V4L2 backend) |
 | USB redirection (RDPEUSB) | Planned (feature `usb`, nusb) |
 | WebAuthn redirection | Planned |
@@ -65,17 +65,22 @@ Cargo features: `keyring` (default), `h264` (openh264 via libloading), `h264-bun
 | Experience: performance flags, connection type, bitmap cache, compression | Planned |
 | Auto-reconnect | Planned |
 | Advanced: server authentication level | Planned |
-| RD Gateway (HTTPS, RPC-over-HTTP) | Planned |
-| KDC proxy | Planned |
+| RD Gateway (HTTPS WebSocket/HTTP, RPC-over-HTTP) | Implemented in `engine/gateway.rs` (policy, strict TLS + trust prompt, KDC proxy via gateway); verified against an in-process mock only, no live gateway; smart card logon and the consent notice UI are missing |
+| KDC proxy | `kdcproxyname` and `rdgiskdcproxy` feed the CredSSP Kerberos config (untested live) |
 | Entra ID (RDSAAD) authentication | Planned |
 | RemoteApp | Planned (needs our own RAIL client state machine) |
-| H.264 / AVC (EGFX) | Planned (needs openh264) |
+| H.264 / AVC420 + AVC444 (EGFX) | Done behind `h264`/`h264-bundled` (`engine/h264.rs`); off without a decoder, `RDSPAN_H264=0` forces off |
+| RemoteFX, RemoteFX Progressive, Planar, ClearCodec (EGFX, no H.264) | Done (decoded by ironrdp-egfx/session) |
 | Load balance info / redirection | Planned |
 | Administrative session, public mode, restricted admin, remote guard | Planned |
 | CLI (`/v /f /w /h /multimon /span /admin /public /edit`) | Scaffolded |
 
 ## Known Linux gaps
 
+- EGFX needs a Windows 10/11 or Server 2016+ host; xrdp never opens the channel and uses the classic
+  bitmap path. Not testable here (no Windows host). `RDSPAN_EGFX=0` disables EGFX.
+- Decode errors inside EGFX only drop that surface update (logged), the session continues.
+- Official Cisco libopenh264 2.6.0/2.7.0 only (SHA-256 checked); see `engine/h264.rs` docs.
 - H.264 needs openh264: either dlopen of Cisco's binary (`h264`) or a bundled build
   (`h264-bundled`). ironrdp-egfx-native is Windows only.
 - Smart card: ironrdp-rdpdr-native has no Linux scard handler; we write a PC/SC backend (pcsc crate).

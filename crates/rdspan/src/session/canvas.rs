@@ -251,8 +251,13 @@ impl Canvas {
 
     /// Re-apply scrollbar policy and content size after a mode, zoom, size or scale change.
     fn apply_mode(&self) {
-        let st = self.state.borrow();
-        match st.mode {
+        // Take what is needed and release the borrow before touching widgets: the
+        // setters can re-enter (notify handlers, draw) and borrow the state again.
+        let (mode, zoom, dw, dh) = {
+            let st = self.state.borrow();
+            (st.mode, st.zoom, st.desk_w, st.desk_h)
+        };
+        match mode {
             ViewMode::Smart => {
                 self.scrolled
                     .set_policy(gtk::PolicyType::Never, gtk::PolicyType::Never);
@@ -263,11 +268,11 @@ impl Canvas {
                 self.scrolled
                     .set_policy(gtk::PolicyType::Automatic, gtk::PolicyType::Automatic);
                 let p = ViewParams {
-                    mode: st.mode,
-                    zoom_percent: st.zoom,
+                    mode,
+                    zoom_percent: zoom,
                     device_scale: self.area.scale_factor(),
                 };
-                let (w, h) = content_size(&p, st.desk_w, st.desk_h);
+                let (w, h) = content_size(&p, dw, dh);
                 self.area.set_content_width(w);
                 self.area.set_content_height(h);
             }
@@ -412,10 +417,13 @@ impl Canvas {
                     &bytes,
                     w * 4,
                 );
+                // The hotspot must lie inside the texture.
+                let hx = i32::from(*hotspot_x).min(i32::from(*width) - 1);
+                let hy = i32::from(*hotspot_y).min(i32::from(*height) - 1);
                 let cursor = gdk::Cursor::from_texture(
                     &tex,
-                    i32::from(*hotspot_x),
-                    i32::from(*hotspot_y),
+                    hx,
+                    hy,
                     gdk::Cursor::from_name("default", None).as_ref(),
                 );
                 self.area.set_cursor(Some(&cursor));
