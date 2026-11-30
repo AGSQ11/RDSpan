@@ -1,0 +1,586 @@
+//! The remote session window: canvas, input, connection bar, status and dialogs.
+//!
+//! Entry point: [`open_session`]. The window owns the [`EngineHandle`]: it pumps
+//! engine events on the GLib main loop and sends input commands back.
+
+pub mod canvas;
+pub mod connection_bar;
+pub mod dialogs;
+pub mod input;
+
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gtk4 as gtk;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use rdspan_core::engine::{DisconnectReason, EngineCommand, EngineEvent, EngineHandle};
+use rdspan_core::settings::{ConnectionSettings, Credentials, ScreenMode};
+use tokio::sync::mpsc::UnboundedSender;
+
+use canvas::{Canvas, ViewMode, ZOOM_LEVELS};
+use connection_bar::{BarActions, BarConfig, ConnectionBar};
+
+/// Debounce for dynamic resolution requests.
+const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
+/// Maximum wait for the engine to confirm a disconnect on close.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long a logon message banner stays visible.
+const BANNER_TIME: Duration = Duration::from_secs(6);
+
+const CSS: &str = "
+.rdspan-status { background: rgba(0,0,0,0.72); color: white; border-radius: 10px; padding: 14px 24px; font-size: 14pt; }
+.rdspan-banner { background: rgba(32,32,32,0.85); color: white; border-radius: 8px; padding: 8px 16px; }
+.rdspan-bar { background: rgba(20,40,80,0.92); color: white; border-radius: 0 0 10px 10px; padding: 4px 10px; }
+.rdspan-bar button { color: white; }
+.rdspan-bar-title { font-weight: bold; }
+";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CloseState {
+    Open,
+    Closing,
+    Disconnected,
+    Closed,
+}
+
+struct Inner {
+    window: gtk::ApplicationWindow,
+    canvas: Canvas,
+    commands: UnboundedSender<EngineCommand>,
+    initial_credentials: Credentials,
+    dynamic: bool,
+    physical_mm: Option<(u32, u32)>,
+    state: Cell<CloseState>,
+    on_close: Box<dyn Fn()>,
+    reconnect: RefCell<Option<Box<dyn Fn()>>>,
+    status: gtk::Label,
+    banner: gtk::Label,
+    banner_gen: Cell<u32>,
+    bar: Rc<ConnectionBar>,
+    header: gtk::HeaderBar,
+    got_frame: Cell<bool>,
+    connected: Cell<bool>,
+    frames_applied: Cell<u64>,
+    resize_gen: Cell<u32>,
+    last_resize: Cell<Option<(u16, u16)>>,
+    keepalive: RefCell<Option<Rc<Inner>>>,
+}
+
+/// A remote session window.
+#[derive(Clone)]
+pub struct SessionWindow {
+    inner: Rc<Inner>,
+}
+
+fn install_css() {
+    let Some(display) = gtk::gdk::Display::default() else {
+        return;
+    };
+    let provider = gtk::CssProvider::new();
+    provider.load_from_string(CSS);
+    gtk::style_context_add_provider_for_display(
+        &display,
+        &provider,
+        gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+    );
+}
+
+fn first_monitor_size(display: &gtk::gdk::Display) -> Option<(i32, i32)> {
+    let m = display
+        .monitors()
+        .item(0)?
+        .downcast::<gtk::gdk::Monitor>()
+        .ok()?;
+    let g = m.geometry();
+    Some((g.width(), g.height()))
+}
+
+fn monitor_mm(window: &gtk::ApplicationWindow) -> Option<(u32, u32)> {
+    let display = WidgetExt::display(window);
+    let surface = window.surface()?;
+    let m = display
+        .monitor_at_surface(&surface)
+        .or_else(|| display.monitors().item(0)?.downcast().ok())?;
+    let (w, h) = (m.width_mm(), m.height_mm());
+    (w > 0 && h > 0).then_some((w as u32, h as u32))
+}
+
+fn status_label(css: &str, valign: gtk::Align) -> gtk::Label {
+    let l = gtk::Label::new(None);
+    l.add_css_class(css);
+    l.set_halign(gtk::Align::Center);
+    l.set_valign(valign);
+    l.set_visible(false);
+    l.set_can_target(false);
+    l
+}
+
+/// Create and show the session window for `handle`.
+///
+/// `on_close` runs once when the window has closed (after the engine confirmed the
+/// disconnect or after at most two seconds).
+pub fn open_session(
+    app: &gtk::Application,
+    settings: &ConnectionSettings,
+    handle: EngineHandle,
+    on_close: Box<dyn Fn()>,
+) -> SessionWindow {
+    install_css();
+    let EngineHandle {
+        commands,
+        mut events,
+    } = handle;
+    let smart = settings.smart_sizing;
+    let dynamic = settings.dynamic_resolution && !smart;
+    let (dw, dh) = (
+        settings.desktop_width.unwrap_or(1024),
+        settings.desktop_height.unwrap_or(768),
+    );
+    let canvas = Canvas::new(dw, dh, smart);
+
+    let title = if settings.full_address.is_empty() {
+        "Remote Desktop".to_string()
+    } else {
+        settings.full_address.clone()
+    };
+    let window = gtk::ApplicationWindow::builder()
+        .application(app)
+        .title(&title)
+        .build();
+
+    // Header bar with the zoom menu (hidden in full screen).
+    let header = gtk::HeaderBar::new();
+    window.set_titlebar(Some(&header));
+    if !smart {
+        let menu = gio::Menu::new();
+        for z in ZOOM_LEVELS {
+            let item = gio::MenuItem::new(Some(&format!("{z}%")), None);
+            item.set_action_and_target_value(Some("win.zoom"), Some(&z.to_variant()));
+            menu.append_item(&item);
+        }
+        let button = gtk::MenuButton::builder()
+            .label("Zoom")
+            .menu_model(&menu)
+            .build();
+        header.pack_end(&button);
+        let action = gio::SimpleAction::new_stateful(
+            "zoom",
+            Some(glib::VariantTy::UINT32),
+            &100u32.to_variant(),
+        );
+        window.add_action(&action);
+        let canvas = canvas.clone();
+        action.connect_activate(move |a, param| {
+            if let Some(p) = param
+                && let Some(z) = p.get::<u32>()
+            {
+                canvas.set_zoom(z);
+                a.set_state(p);
+            }
+        });
+    }
+
+    // Window size: fit the desktop when it fits the monitor, else scroll.
+    let sf = window.scale_factor().max(1);
+    let (ww, wh) = (dw as i32 / sf, dh as i32 / sf);
+    match first_monitor_size(&WidgetExt::display(&window)) {
+        Some((mw, mh)) if !smart && (ww > mw - 40 || wh > mh - 140) => {
+            window.set_default_size((ww).min(mw - 40), (wh).min(mh - 140));
+        }
+        _ if smart => window.set_default_size(ww.min(1280), wh.min(800)),
+        _ => {
+            canvas.widget().set_propagate_natural_width(true);
+            canvas.widget().set_propagate_natural_height(true);
+        }
+    }
+
+    // Content: overlay with canvas, status label, banner and connection bar.
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(canvas.widget()));
+    let status = status_label("rdspan-status", gtk::Align::Center);
+    status.set_label("Initiating remote connection...");
+    status.set_visible(true);
+    let banner = status_label("rdspan-banner", gtk::Align::End);
+    banner.set_margin_bottom(24);
+    overlay.add_overlay(&status);
+    overlay.add_overlay(&banner);
+    window.set_child(Some(&overlay));
+
+    let weak_slot: Rc<RefCell<Option<std::rc::Weak<Inner>>>> = Rc::default();
+    let bar = {
+        let (w1, w2, slot) = (window.clone(), window.clone(), weak_slot.clone());
+        ConnectionBar::new(
+            BarConfig {
+                title: title.clone(),
+                pinned: settings.pin_connection_bar,
+                enabled: settings.display_connection_bar,
+            },
+            BarActions {
+                minimize: Box::new(move || w1.minimize()),
+                restore: Box::new(move || w2.unfullscreen()),
+                close: Box::new(move || {
+                    if let Some(i) = slot.borrow().as_ref().and_then(std::rc::Weak::upgrade) {
+                        i.begin_close();
+                    }
+                }),
+            },
+        )
+    };
+    bar.attach(&overlay, &window);
+
+    let inner = Rc::new(Inner {
+        window: window.clone(),
+        canvas: canvas.clone(),
+        commands: commands.clone(),
+        initial_credentials: Credentials {
+            username: settings.username.clone(),
+            domain: settings.domain.clone(),
+            ..Default::default()
+        },
+        dynamic,
+        physical_mm: None,
+        state: Cell::new(CloseState::Open),
+        on_close,
+        reconnect: RefCell::new(None),
+        status,
+        banner,
+        banner_gen: Cell::new(0),
+        bar,
+        header,
+        got_frame: Cell::new(false),
+        connected: Cell::new(false),
+        frames_applied: Cell::new(0),
+        resize_gen: Cell::new(0),
+        last_resize: Cell::new(None),
+        keepalive: RefCell::new(None),
+    });
+    *weak_slot.borrow_mut() = Some(Rc::downgrade(&inner));
+    *inner.keepalive.borrow_mut() = Some(inner.clone());
+
+    // Input.
+    let toggle: Rc<dyn Fn()> = {
+        let w = window.clone();
+        Rc::new(move || {
+            if w.is_fullscreen() {
+                w.unfullscreen();
+            } else {
+                w.fullscreen();
+            }
+        })
+    };
+    input::install(
+        &window,
+        &canvas,
+        commands,
+        input::InputConfig {
+            keyboard_hook: settings.keyboard_hook,
+            toggle_fullscreen: toggle,
+        },
+    );
+
+    // Full screen handling.
+    {
+        let weak = Rc::downgrade(&inner);
+        window.connect_fullscreened_notify(move |w| {
+            if let Some(i) = weak.upgrade() {
+                let fs = w.is_fullscreen();
+                i.header.set_visible(!fs);
+                i.bar.set_fullscreen(fs);
+            }
+        });
+    }
+    if settings.screen_mode == ScreenMode::FullScreen {
+        if settings.span_monitors || settings.use_multimon {
+            tracing::warn!(
+                "multi-monitor spanning is not implemented: using full screen on the current monitor"
+            );
+        }
+        window.fullscreen();
+    }
+
+    // Dynamic resolution.
+    if dynamic {
+        let weak = Rc::downgrade(&inner);
+        canvas.connect_viewport_changed(move || {
+            if let Some(i) = weak.upgrade() {
+                i.schedule_resize();
+            }
+        });
+    }
+
+    // Close handling.
+    {
+        let inner = inner.clone();
+        window.connect_close_request(move |_| {
+            if matches!(
+                inner.state.get(),
+                CloseState::Disconnected | CloseState::Closed
+            ) {
+                inner.finish_close();
+                return glib::Propagation::Proceed;
+            }
+            inner.begin_close();
+            glib::Propagation::Stop
+        });
+    }
+
+    // Event pump.
+    {
+        let weak = Rc::downgrade(&inner);
+        glib::MainContext::default().spawn_local(async move {
+            while let Some(ev) = events.recv().await {
+                let Some(inner) = weak.upgrade() else { return };
+                inner.handle_event(ev);
+            }
+            if let Some(inner) = weak.upgrade()
+                && inner.state.get() != CloseState::Closed
+            {
+                inner.handle_disconnected(DisconnectReason::Error(
+                    "the engine stopped unexpectedly".into(),
+                ));
+            }
+        });
+    }
+
+    SessionWindow { inner }
+}
+
+impl SessionWindow {
+    /// The underlying window.
+    pub fn window(&self) -> &gtk::Window {
+        self.inner.window.upcast_ref()
+    }
+
+    /// Show the window and focus the canvas.
+    pub fn present(&self) {
+        self.inner.window.present();
+        self.inner.canvas.area().grab_focus();
+    }
+
+    /// Ask the engine to disconnect and close the window (waits at most two seconds).
+    pub fn disconnect(&self) {
+        self.inner.begin_close();
+    }
+
+    /// Install the handler run when the user picks Reconnect in the disconnect dialog.
+    pub fn set_reconnect_handler(&self, handler: Box<dyn Fn()>) {
+        *self.inner.reconnect.borrow_mut() = Some(handler);
+    }
+
+    /// Number of frame updates applied to the framebuffer so far.
+    pub fn frames_applied(&self) -> u64 {
+        self.inner.frames_applied.get()
+    }
+
+    /// Number of canvas draw callbacks so far.
+    pub fn frames_drawn(&self) -> u64 {
+        self.inner.canvas.frames_drawn()
+    }
+}
+
+impl Inner {
+    fn send(&self, cmd: EngineCommand) {
+        if self.commands.send(cmd).is_err() {
+            tracing::debug!("engine command channel closed");
+        }
+    }
+
+    fn show_status(&self, text: &str) {
+        self.status.set_label(text);
+        self.status.set_visible(true);
+    }
+
+    fn show_banner(self: &Rc<Self>, text: &str) {
+        self.banner.set_label(text);
+        self.banner.set_visible(true);
+        let token = self.banner_gen.get().wrapping_add(1);
+        self.banner_gen.set(token);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(BANNER_TIME, move || {
+            if let Some(i) = weak.upgrade()
+                && i.banner_gen.get() == token
+            {
+                i.banner.set_visible(false);
+            }
+        });
+    }
+
+    fn handle_event(self: &Rc<Self>, ev: EngineEvent) {
+        match ev {
+            EngineEvent::Status(s) => {
+                if !self.got_frame.get() {
+                    self.show_status(&s);
+                }
+            }
+            EngineEvent::Connected {
+                width,
+                height,
+                server_name,
+                ..
+            } => {
+                tracing::info!(width, height, server_name, "session connected");
+                self.canvas
+                    .resize_desktop(u32::from(width), u32::from(height));
+                self.connected.set(true);
+                self.last_resize.set(Some((width, height)));
+                if self.dynamic {
+                    self.schedule_resize();
+                }
+            }
+            EngineEvent::Frame(f) => {
+                if !self.got_frame.replace(true) {
+                    self.status.set_visible(false);
+                }
+                self.canvas.apply_frame(&f);
+                self.frames_applied.set(self.frames_applied.get() + 1);
+            }
+            EngineEvent::DesktopResized { width, height } => {
+                self.canvas
+                    .resize_desktop(u32::from(width), u32::from(height));
+                self.last_resize.set(Some((width, height)));
+            }
+            EngineEvent::Pointer(p) => self.canvas.set_pointer(&p),
+            EngineEvent::TrustRequest {
+                request_id,
+                host,
+                der,
+                fingerprint_sha256,
+                reason,
+            } => {
+                let commands = self.commands.clone();
+                dialogs::show_trust_dialog(
+                    self.window.upcast_ref(),
+                    dialogs::TrustPrompt {
+                        host,
+                        der,
+                        fingerprint: fingerprint_sha256,
+                        reason,
+                    },
+                    move |accept, remember| {
+                        let _ = commands.send(EngineCommand::TrustDecision {
+                            request_id,
+                            accept,
+                            remember,
+                        });
+                    },
+                );
+            }
+            EngineEvent::CredentialsRequest { request_id, reason } => {
+                let commands = self.commands.clone();
+                dialogs::show_credentials_dialog(
+                    self.window.upcast_ref(),
+                    &reason,
+                    &self.initial_credentials,
+                    move |credentials| {
+                        let _ = commands.send(EngineCommand::CredentialsReply {
+                            request_id,
+                            credentials,
+                        });
+                    },
+                );
+            }
+            EngineEvent::LogonMessage(m) => self.show_banner(&m),
+            EngineEvent::Reconnecting { attempt, max } => {
+                self.got_frame.set(false);
+                self.show_status(&format!("Attempting to reconnect ({attempt} of {max})"));
+            }
+            EngineEvent::Disconnected(reason) => self.handle_disconnected(reason),
+            EngineEvent::Error(e) => {
+                tracing::warn!(error = %e, "engine error");
+                self.show_banner(&e);
+            }
+        }
+    }
+
+    fn handle_disconnected(self: &Rc<Self>, reason: DisconnectReason) {
+        match self.state.get() {
+            CloseState::Closing => self.finish_close(),
+            CloseState::Open => {
+                self.state.set(CloseState::Disconnected);
+                if reason == DisconnectReason::UserInitiated {
+                    self.finish_close();
+                    return;
+                }
+                let me = self.clone();
+                dialogs::show_disconnected_dialog(
+                    self.window.upcast_ref(),
+                    &reason.to_string(),
+                    move |reconnect| {
+                        if reconnect && let Some(h) = me.reconnect.borrow().as_ref() {
+                            h();
+                        }
+                        me.finish_close();
+                    },
+                );
+            }
+            CloseState::Disconnected | CloseState::Closed => {}
+        }
+    }
+
+    /// Send Disconnect and close once the engine confirms, or after two seconds.
+    fn begin_close(self: &Rc<Self>) {
+        if self.state.get() != CloseState::Open {
+            if self.state.get() == CloseState::Disconnected {
+                self.finish_close();
+            }
+            return;
+        }
+        self.state.set(CloseState::Closing);
+        self.send(EngineCommand::Disconnect);
+        let me = self.clone();
+        glib::timeout_add_local_once(CLOSE_TIMEOUT, move || me.finish_close());
+    }
+
+    fn finish_close(&self) {
+        if self.state.replace(CloseState::Closed) == CloseState::Closed {
+            return;
+        }
+        self.window.destroy();
+        (self.on_close)();
+        // Break the self reference; everything is freed once GTK drops the window.
+        let keep = self.keepalive.borrow_mut().take();
+        drop(keep);
+    }
+
+    fn schedule_resize(self: &Rc<Self>) {
+        if !self.dynamic || !self.connected.get() || self.state.get() != CloseState::Open {
+            return;
+        }
+        let token = self.resize_gen.get().wrapping_add(1);
+        self.resize_gen.set(token);
+        let weak = Rc::downgrade(self);
+        glib::timeout_add_local_once(RESIZE_DEBOUNCE, move || {
+            if let Some(i) = weak.upgrade()
+                && i.resize_gen.get() == token
+            {
+                i.send_resize();
+            }
+        });
+    }
+
+    fn send_resize(&self) {
+        if self.canvas.mode() != ViewMode::Native {
+            return;
+        }
+        let (vw, vh) = self.canvas.viewport_size();
+        if vw < 1.0 || vh < 1.0 {
+            return;
+        }
+        let sf = self.window.scale_factor().max(1);
+        let (w, h) = canvas::dynamic_resize_request(vw, vh, self.canvas.zoom(), sf);
+        if self.last_resize.get() == Some((w, h)) {
+            return;
+        }
+        self.last_resize.set(Some((w, h)));
+        let mm = self.physical_mm.or_else(|| monitor_mm(&self.window));
+        self.send(EngineCommand::Resize {
+            width: w,
+            height: h,
+            scale_percent: sf as u32 * 100,
+            physical_mm: mm,
+        });
+    }
+}

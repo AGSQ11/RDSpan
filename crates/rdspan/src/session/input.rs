@@ -1,0 +1,698 @@
+//! Keyboard and mouse input forwarding, mstsc local shortcuts, lock key sync,
+//! Windows key (system shortcut) inhibition and edge auto-scroll.
+
+use std::cell::{Cell, RefCell};
+use std::collections::HashSet;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use gtk4 as gtk;
+use gtk4::gdk;
+use gtk4::glib;
+use gtk4::prelude::*;
+use rdspan_core::engine::{EngineCommand, MouseButton};
+use rdspan_core::settings::KeyboardHook;
+use tokio::sync::mpsc::UnboundedSender;
+
+use super::canvas::{Canvas, ViewMode};
+
+/// Local interval between pointer moves sent to the engine (about 60 per second).
+const MOVE_INTERVAL: Duration = Duration::from_millis(16);
+/// Distance from the viewport edge that triggers auto-scroll, in logical pixels.
+const EDGE_MARGIN: f64 = 2.0;
+/// Auto-scroll step per 16 ms tick, in logical pixels.
+const EDGE_STEP: f64 = 12.0;
+
+/// Shortcuts handled locally instead of being sent to the remote computer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalShortcut {
+    /// Ctrl+Alt+Break / Ctrl+Alt+Pause: toggle full screen.
+    ToggleFullscreen,
+    /// Ctrl+Alt+End: send Ctrl+Alt+Del to the remote.
+    CtrlAltDel,
+    /// Ctrl+Alt+Plus (numpad): mstsc "copy active window" screenshot key.
+    ScreenshotWindow,
+    /// Ctrl+Alt+Minus (numpad): mstsc "copy desktop" screenshot key.
+    ScreenshotDesktop,
+}
+
+/// Classify a key press as a local shortcut. `keycode` is the GDK hardware keycode
+/// (evdev + 8), checked in addition to the keyval so it works on any layout.
+pub fn local_shortcut(
+    keyval: gdk::Key,
+    keycode: u32,
+    state: gdk::ModifierType,
+) -> Option<LocalShortcut> {
+    let want = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+    if !state.contains(want) {
+        return None;
+    }
+    if keyval == gdk::Key::Pause || keyval == gdk::Key::Break || keycode == 127 {
+        Some(LocalShortcut::ToggleFullscreen)
+    } else if keyval == gdk::Key::End || keyval == gdk::Key::KP_End || keycode == 115 {
+        Some(LocalShortcut::CtrlAltDel)
+    } else if keyval == gdk::Key::KP_Add || keycode == 86 {
+        Some(LocalShortcut::ScreenshotWindow)
+    } else if keyval == gdk::Key::KP_Subtract || keycode == 82 {
+        Some(LocalShortcut::ScreenshotDesktop)
+    } else {
+        None
+    }
+}
+
+/// The command sequence for Ctrl+Alt+Del: Ctrl, Alt, Del down, then up in reverse.
+pub fn ctrl_alt_del_sequence() -> Vec<EngineCommand> {
+    let key = |scancode: u16, extended: bool, pressed: bool| EngineCommand::Key {
+        scancode,
+        extended,
+        pressed,
+    };
+    vec![
+        key(0x1D, false, true),
+        key(0x38, false, true),
+        key(0x53, true, true),
+        key(0x53, true, false),
+        key(0x38, false, false),
+        key(0x1D, false, false),
+    ]
+}
+
+/// Look up the RDP scancode for a GDK hardware keycode.
+fn lookup_scancode(keycode: u32) -> Option<(u16, bool)> {
+    rdspan_core::keymap::gdk_keycode_to_rdp(keycode).map(|k| (k.scancode, k.extended))
+}
+
+/// Turn a key event into engine commands (scancode, else Unicode, else nothing).
+pub fn key_command(keyval: gdk::Key, keycode: u32, pressed: bool) -> Option<EngineCommand> {
+    if let Some((scancode, extended)) = lookup_scancode(keycode) {
+        return Some(EngineCommand::Key {
+            scancode,
+            extended,
+            pressed,
+        });
+    }
+    keyval
+        .to_unicode()
+        .map(|ch| EngineCommand::Unicode { ch, pressed })
+}
+
+/// Accumulates scroll deltas (GTK notches) into WHEEL_DELTA units of 120.
+#[derive(Debug, Default)]
+pub struct WheelAccumulator {
+    v: f64,
+    h: f64,
+}
+
+impl WheelAccumulator {
+    /// Add GTK scroll deltas; returns `(vertical, units)` events for every whole 120.
+    /// GTK dy > 0 is scroll down, which Windows reports as negative.
+    pub fn add(&mut self, dx: f64, dy: f64) -> Vec<(bool, i16)> {
+        let mut out = Vec::new();
+        self.v -= dy * 120.0;
+        self.h += dx * 120.0;
+        for (vertical, acc) in [(true, &mut self.v), (false, &mut self.h)] {
+            let n = ((*acc + acc.signum() * 1e-6) / 120.0)
+                .trunc()
+                .clamp(-273.0, 273.0);
+            if n != 0.0 {
+                *acc -= n * 120.0;
+                out.push((vertical, (n * 120.0) as i16));
+            }
+        }
+        out
+    }
+}
+
+/// Which way to auto-scroll for a pointer at `(px, py)` in viewport coordinates.
+/// Returns `(dx, dy)` each in -1..=1.
+#[allow(clippy::too_many_arguments)]
+pub fn edge_scroll_direction(
+    px: f64,
+    py: f64,
+    vw: f64,
+    vh: f64,
+    can_left: bool,
+    can_right: bool,
+    can_up: bool,
+    can_down: bool,
+) -> (i32, i32) {
+    let dx = if px < EDGE_MARGIN && can_left {
+        -1
+    } else if px >= vw - EDGE_MARGIN && can_right {
+        1
+    } else {
+        0
+    };
+    let dy = if py < EDGE_MARGIN && can_up {
+        -1
+    } else if py >= vh - EDGE_MARGIN && can_down {
+        1
+    } else {
+        0
+    };
+    (dx, dy)
+}
+
+/// Map a GDK button number to an engine button.
+pub fn map_button(button: u32) -> Option<MouseButton> {
+    match button {
+        1 => Some(MouseButton::Left),
+        2 => Some(MouseButton::Middle),
+        3 => Some(MouseButton::Right),
+        8 => Some(MouseButton::X1),
+        9 => Some(MouseButton::X2),
+        _ => None,
+    }
+}
+
+/// What to do with a pointer position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThrottleAction {
+    /// Send this position now.
+    SendNow((u16, u16)),
+    /// Hold; call `flush` after this delay.
+    Defer(Duration),
+    /// Duplicate of the last position, nothing to do.
+    Nothing,
+}
+
+/// Coalesces pointer moves to at most one per interval, always delivering the last.
+#[derive(Debug)]
+pub struct MoveThrottle {
+    interval: Duration,
+    last_time: Option<Instant>,
+    last_sent: Option<(u16, u16)>,
+    pending: Option<(u16, u16)>,
+}
+
+impl MoveThrottle {
+    /// New throttle with the given minimum interval.
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_time: None,
+            last_sent: None,
+            pending: None,
+        }
+    }
+
+    /// Offer a new position at time `now`.
+    pub fn submit(&mut self, now: Instant, pos: (u16, u16)) -> ThrottleAction {
+        if self.last_sent == Some(pos) {
+            self.pending = None;
+            return ThrottleAction::Nothing;
+        }
+        match self.last_time {
+            Some(t) if now.duration_since(t) < self.interval => {
+                self.pending = Some(pos);
+                ThrottleAction::Defer(self.interval - now.duration_since(t))
+            }
+            _ => {
+                self.mark_sent(now, pos);
+                ThrottleAction::SendNow(pos)
+            }
+        }
+    }
+
+    /// Take the pending position, if any, marking it as sent.
+    pub fn flush(&mut self, now: Instant) -> Option<(u16, u16)> {
+        let pos = self.pending.take()?;
+        if self.last_sent == Some(pos) {
+            return None;
+        }
+        self.mark_sent(now, pos);
+        Some(pos)
+    }
+
+    /// Send immediately regardless of the interval (before button events).
+    pub fn force(&mut self, now: Instant, pos: (u16, u16)) -> Option<(u16, u16)> {
+        self.pending = None;
+        if self.last_sent == Some(pos) {
+            return None;
+        }
+        self.mark_sent(now, pos);
+        Some(pos)
+    }
+
+    fn mark_sent(&mut self, now: Instant, pos: (u16, u16)) {
+        self.last_time = Some(now);
+        self.last_sent = Some(pos);
+        self.pending = None;
+    }
+}
+
+/// Behaviour options for [`install`].
+pub struct InputConfig {
+    /// `keyboardhook:i` mode.
+    pub keyboard_hook: KeyboardHook,
+    /// Called for Ctrl+Alt+Break.
+    pub toggle_fullscreen: Rc<dyn Fn()>,
+}
+
+fn send(cmds: &UnboundedSender<EngineCommand>, cmd: EngineCommand) {
+    if cmds.send(cmd).is_err() {
+        tracing::debug!("engine command channel closed");
+    }
+}
+
+/// Install keyboard and mouse controllers on the window and canvas.
+pub fn install(
+    window: &gtk::ApplicationWindow,
+    canvas: &Canvas,
+    cmds: UnboundedSender<EngineCommand>,
+    cfg: InputConfig,
+) {
+    install_keyboard(window, cmds.clone(), &cfg);
+    install_focus(window, cmds.clone(), cfg.keyboard_hook);
+    install_mouse(canvas, cmds);
+}
+
+fn install_keyboard(
+    window: &gtk::ApplicationWindow,
+    cmds: UnboundedSender<EngineCommand>,
+    cfg: &InputConfig,
+) {
+    let key = gtk::EventControllerKey::new();
+    key.set_propagation_phase(gtk::PropagationPhase::Capture);
+    // Keycodes whose press was consumed locally; their release must not be forwarded.
+    let consumed: Rc<RefCell<HashSet<u32>>> = Rc::default();
+    // Keycodes whose press was forwarded. XKB turns Ctrl+Alt+KP_Add/Subtract into XF86
+    // keysyms that GDK never reports as presses, so a release without a press is dropped
+    // (and checked for the screenshot shortcuts).
+    let down: Rc<RefCell<HashSet<u32>>> = Rc::default();
+
+    {
+        let cmds = cmds.clone();
+        let (consumed, down) = (consumed.clone(), down.clone());
+        let toggle = cfg.toggle_fullscreen.clone();
+        key.connect_key_pressed(move |_, keyval, keycode, state| {
+            if let Some(sc) = local_shortcut(keyval, keycode, state) {
+                consumed.borrow_mut().insert(keycode);
+                match sc {
+                    LocalShortcut::ToggleFullscreen => toggle(),
+                    LocalShortcut::CtrlAltDel => {
+                        for c in ctrl_alt_del_sequence() {
+                            send(&cmds, c);
+                        }
+                    }
+                    LocalShortcut::ScreenshotWindow => {
+                        tracing::info!("Ctrl+Alt+Plus: window screenshot not implemented")
+                    }
+                    LocalShortcut::ScreenshotDesktop => {
+                        tracing::info!("Ctrl+Alt+Minus: desktop screenshot not implemented")
+                    }
+                }
+                return glib::Propagation::Stop;
+            }
+            if let Some(c) = key_command(keyval, keycode, true) {
+                down.borrow_mut().insert(keycode);
+                send(&cmds, c);
+            }
+            glib::Propagation::Stop
+        });
+    }
+    key.connect_key_released(move |_, keyval, keycode, _| {
+        if consumed.borrow_mut().remove(&keycode) {
+            return;
+        }
+        if !down.borrow_mut().remove(&keycode) {
+            // Press-less release: Ctrl+Alt+KP_Add / KP_Subtract (see above); the state
+            // may already lack the modifiers, so go by keycode.
+            match keycode {
+                86 => tracing::info!("Ctrl+Alt+Plus: window screenshot not implemented"),
+                82 => tracing::info!("Ctrl+Alt+Minus: desktop screenshot not implemented"),
+                _ => {}
+            }
+            return;
+        }
+        if let Some(c) = key_command(keyval, keycode, false) {
+            send(&cmds, c);
+        }
+    });
+    window.add_controller(key);
+}
+
+fn lock_state(display: &gdk::Display) -> (bool, bool, bool) {
+    match display.default_seat().and_then(|s| s.keyboard()) {
+        Some(kb) => (
+            kb.is_scroll_locked(),
+            kb.is_num_locked(),
+            kb.is_caps_locked(),
+        ),
+        None => (false, false, false),
+    }
+}
+
+struct Inhibitor {
+    window: gtk::ApplicationWindow,
+    hook: KeyboardHook,
+    inhibited: Cell<bool>,
+}
+
+impl Inhibitor {
+    fn update(&self) {
+        let active = self.window.is_active();
+        let want = match self.hook {
+            KeyboardHook::Remote => active,
+            KeyboardHook::FullScreenOnly => active && self.window.is_fullscreen(),
+            KeyboardHook::Local | KeyboardHook::RemoteApp => false,
+        };
+        if want == self.inhibited.get() {
+            return;
+        }
+        let Some(toplevel) = self
+            .window
+            .surface()
+            .and_then(|s| s.downcast::<gdk::Toplevel>().ok())
+        else {
+            return;
+        };
+        if want {
+            toplevel.inhibit_system_shortcuts(None::<&gdk::Event>);
+        } else {
+            toplevel.restore_system_shortcuts();
+        }
+        self.inhibited.set(want);
+    }
+}
+
+fn install_focus(
+    window: &gtk::ApplicationWindow,
+    cmds: UnboundedSender<EngineCommand>,
+    hook: KeyboardHook,
+) {
+    let inhibitor = Rc::new(Inhibitor {
+        window: window.clone(),
+        hook,
+        inhibited: Cell::new(false),
+    });
+    {
+        let inhibitor = inhibitor.clone();
+        window.connect_is_active_notify(move |w| {
+            if w.is_active() {
+                let (scroll, num, caps) = lock_state(&WidgetExt::display(w));
+                send(
+                    &cmds,
+                    EngineCommand::SyncLocks {
+                        scroll,
+                        num,
+                        caps,
+                        kana: false,
+                    },
+                );
+            } else {
+                send(&cmds, EngineCommand::ReleaseAllKeys);
+            }
+            inhibitor.update();
+        });
+    }
+    window.connect_fullscreened_notify(move |_| inhibitor.update());
+}
+
+struct AutoScroll {
+    dir: Cell<(i32, i32)>,
+    running: Cell<bool>,
+    /// Pointer position in viewport coordinates.
+    pointer: Cell<(f64, f64)>,
+}
+
+fn install_mouse(canvas: &Canvas, cmds: UnboundedSender<EngineCommand>) {
+    let area = canvas.area().clone();
+    let throttle = Rc::new(RefCell::new(MoveThrottle::new(MOVE_INTERVAL)));
+    let timer_armed = Rc::new(Cell::new(false));
+
+    // Shared pointer submit: widget coordinates -> remote move, throttled.
+    let submit: Rc<dyn Fn(f64, f64)> = {
+        let (canvas, cmds, throttle, timer_armed) = (
+            canvas.clone(),
+            cmds.clone(),
+            throttle.clone(),
+            timer_armed.clone(),
+        );
+        Rc::new(move |x, y| {
+            let pos = canvas.map_to_remote(x, y);
+            let action = throttle.borrow_mut().submit(Instant::now(), pos);
+            match action {
+                ThrottleAction::SendNow((x, y)) => send(&cmds, EngineCommand::MouseMove { x, y }),
+                ThrottleAction::Defer(delay) => {
+                    if !timer_armed.replace(true) {
+                        let (cmds, throttle, timer_armed) =
+                            (cmds.clone(), throttle.clone(), timer_armed.clone());
+                        glib::timeout_add_local_once(delay, move || {
+                            timer_armed.set(false);
+                            if let Some((x, y)) = throttle.borrow_mut().flush(Instant::now()) {
+                                send(&cmds, EngineCommand::MouseMove { x, y });
+                            }
+                        });
+                    }
+                }
+                ThrottleAction::Nothing => {}
+            }
+        })
+    };
+
+    // Motion plus edge auto-scroll.
+    let motion = gtk::EventControllerMotion::new();
+    let auto = Rc::new(AutoScroll {
+        dir: Cell::new((0, 0)),
+        running: Cell::new(false),
+        pointer: Cell::new((0.0, 0.0)),
+    });
+    {
+        let (submit, canvas, auto) = (submit.clone(), canvas.clone(), auto.clone());
+        motion.connect_motion(move |_, x, y| {
+            submit(x, y);
+            if canvas.mode() != ViewMode::Native {
+                return;
+            }
+            let (h, v) = (canvas.widget().hadjustment(), canvas.widget().vadjustment());
+            let (vx, vy) = (x - h.value(), y - v.value());
+            auto.pointer.set((vx, vy));
+            let dir = edge_scroll_direction(
+                vx,
+                vy,
+                h.page_size(),
+                v.page_size(),
+                h.value() > h.lower(),
+                h.value() + h.page_size() < h.upper() - 0.5,
+                v.value() > v.lower(),
+                v.value() + v.page_size() < v.upper() - 0.5,
+            );
+            auto.dir.set(dir);
+            if dir != (0, 0) && !auto.running.replace(true) {
+                let (canvas, auto, submit) = (canvas.clone(), auto.clone(), submit.clone());
+                glib::timeout_add_local(MOVE_INTERVAL, move || {
+                    let (dx, dy) = auto.dir.get();
+                    if (dx, dy) == (0, 0) {
+                        auto.running.set(false);
+                        return glib::ControlFlow::Break;
+                    }
+                    let (h, v) = (canvas.widget().hadjustment(), canvas.widget().vadjustment());
+                    let clamp = |a: &gtk::Adjustment, d: i32| {
+                        let max = (a.upper() - a.page_size()).max(a.lower());
+                        a.set_value((a.value() + f64::from(d) * EDGE_STEP).clamp(a.lower(), max));
+                    };
+                    clamp(&h, dx);
+                    clamp(&v, dy);
+                    let (vx, vy) = auto.pointer.get();
+                    submit(vx + h.value(), vy + v.value());
+                    glib::ControlFlow::Continue
+                });
+            }
+        });
+    }
+    {
+        let auto = auto.clone();
+        motion.connect_leave(move |_| auto.dir.set((0, 0)));
+    }
+    area.add_controller(motion);
+
+    // One click gesture per button so chorded buttons work and 8/9 (X1/X2) are seen.
+    for button in [1u32, 2, 3, 8, 9] {
+        let Some(mb) = map_button(button) else {
+            continue;
+        };
+        let gesture = gtk::GestureClick::builder().button(button).build();
+        for pressed in [true, false] {
+            let (cmds, throttle, canvas) = (cmds.clone(), throttle.clone(), canvas.clone());
+            let handler = move |_: &gtk::GestureClick, _n: i32, x: f64, y: f64| {
+                if pressed {
+                    canvas.area().grab_focus();
+                }
+                let pos = canvas.map_to_remote(x, y);
+                if let Some((px, py)) = throttle.borrow_mut().force(Instant::now(), pos) {
+                    send(&cmds, EngineCommand::MouseMove { x: px, y: py });
+                }
+                send(
+                    &cmds,
+                    EngineCommand::MouseButton {
+                        button: mb,
+                        pressed,
+                    },
+                );
+            };
+            if pressed {
+                gesture.connect_pressed(handler);
+            } else {
+                gesture.connect_released(handler);
+            }
+        }
+        area.add_controller(gesture);
+    }
+
+    // Wheel: vertical and horizontal, 120 units per notch.
+    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::BOTH_AXES);
+    let acc = RefCell::new(WheelAccumulator::default());
+    scroll.connect_scroll(move |_, dx, dy| {
+        for (vertical, units) in acc.borrow_mut().add(dx, dy) {
+            send(&cmds, EngineCommand::Wheel { vertical, units });
+        }
+        glib::Propagation::Stop
+    });
+    area.add_controller(scroll);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ctrl_alt_del_order() {
+        let seq = ctrl_alt_del_sequence();
+        let got: Vec<(u16, bool, bool)> = seq
+            .iter()
+            .map(|c| match c {
+                EngineCommand::Key {
+                    scancode,
+                    extended,
+                    pressed,
+                } => (*scancode, *extended, *pressed),
+                other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (0x1D, false, true),
+                (0x38, false, true),
+                (0x53, true, true),
+                (0x53, true, false),
+                (0x38, false, false),
+                (0x1D, false, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn wheel_discrete_signs() {
+        let mut w = WheelAccumulator::default();
+        assert_eq!(w.add(0.0, -1.0), vec![(true, 120)]);
+        assert_eq!(w.add(0.0, 1.0), vec![(true, -120)]);
+        assert_eq!(w.add(1.0, 0.0), vec![(false, 120)]);
+        assert_eq!(w.add(-2.0, 0.0), vec![(false, -240)]);
+    }
+
+    #[test]
+    fn wheel_smooth_accumulates() {
+        let mut w = WheelAccumulator::default();
+        let mut total = 0i32;
+        let mut events = 0;
+        for _ in 0..25 {
+            for (v, u) in w.add(0.0, -0.1) {
+                assert!(v);
+                total += i32::from(u);
+                events += 1;
+            }
+        }
+        // 25 * 0.1 notches = 2.5 notches: two whole events, half a notch left over.
+        assert_eq!((total, events), (240, 2));
+    }
+
+    #[test]
+    fn shortcuts() {
+        let ca = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+        assert_eq!(
+            local_shortcut(gdk::Key::Pause, 127, ca),
+            Some(LocalShortcut::ToggleFullscreen)
+        );
+        assert_eq!(
+            local_shortcut(gdk::Key::Break, 0, ca),
+            Some(LocalShortcut::ToggleFullscreen)
+        );
+        assert_eq!(
+            local_shortcut(gdk::Key::End, 115, ca),
+            Some(LocalShortcut::CtrlAltDel)
+        );
+        assert_eq!(
+            local_shortcut(gdk::Key::KP_Add, 86, ca),
+            Some(LocalShortcut::ScreenshotWindow)
+        );
+        assert_eq!(
+            local_shortcut(gdk::Key::KP_Subtract, 82, ca),
+            Some(LocalShortcut::ScreenshotDesktop)
+        );
+        assert_eq!(
+            local_shortcut(gdk::Key::End, 115, gdk::ModifierType::CONTROL_MASK),
+            None
+        );
+        assert_eq!(local_shortcut(gdk::Key::a, 38, ca), None);
+    }
+
+    #[test]
+    fn buttons() {
+        assert_eq!(map_button(8), Some(MouseButton::X1));
+        assert_eq!(map_button(9), Some(MouseButton::X2));
+        assert_eq!(map_button(4), None);
+    }
+
+    #[test]
+    fn throttle_leading_and_trailing() {
+        let mut t = MoveThrottle::new(Duration::from_millis(16));
+        let t0 = Instant::now();
+        assert_eq!(t.submit(t0, (1, 1)), ThrottleAction::SendNow((1, 1)));
+        assert!(matches!(
+            t.submit(t0 + Duration::from_millis(2), (2, 2)),
+            ThrottleAction::Defer(_)
+        ));
+        assert!(matches!(
+            t.submit(t0 + Duration::from_millis(4), (3, 3)),
+            ThrottleAction::Defer(_)
+        ));
+        assert_eq!(t.flush(t0 + Duration::from_millis(16)), Some((3, 3)));
+        assert_eq!(t.flush(t0 + Duration::from_millis(17)), None);
+        assert_eq!(
+            t.submit(t0 + Duration::from_millis(40), (3, 3)),
+            ThrottleAction::Nothing
+        );
+        assert_eq!(
+            t.force(t0 + Duration::from_millis(41), (9, 9)),
+            Some((9, 9))
+        );
+    }
+
+    #[test]
+    fn edge_directions() {
+        let d = |px, py| edge_scroll_direction(px, py, 800.0, 600.0, true, true, true, true);
+        assert_eq!(d(0.0, 300.0), (-1, 0));
+        assert_eq!(d(799.0, 300.0), (1, 0));
+        assert_eq!(d(400.0, 0.5), (0, -1));
+        assert_eq!(d(799.5, 599.5), (1, 1));
+        assert_eq!(d(400.0, 300.0), (0, 0));
+        assert_eq!(
+            edge_scroll_direction(0.0, 0.0, 800.0, 600.0, false, true, false, true),
+            (0, 0)
+        );
+    }
+
+    #[test]
+    fn unicode_fallback() {
+        // Keycode 1 has no scancode in the table; a printable keyval becomes Unicode.
+        match key_command(gdk::Key::eacute, 1, true) {
+            Some(EngineCommand::Unicode { ch, pressed }) => {
+                assert_eq!((ch, pressed), ('\u{e9}', true))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(key_command(gdk::Key::Shift_L, 1, true).is_none());
+    }
+}
