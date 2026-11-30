@@ -8,10 +8,8 @@
 //! different default than the mstsc UI uses, both are noted. Booleans map
 //! 0 -> false, 1 -> true.
 //!
-//! Provenance tags used in docs: **MS** = confirmed by the Microsoft RDP
-//! properties page; **FreeRDP** = confirmed by FreeRDP `client/common/file.c`
-//! and `settings_types.h` (key names and value ranges); **ASSUMED** = from
-//! memory of mstsc behaviour, not confirmed by either source.
+//! Provenance tags: **MS page** = Microsoft RDP properties page; **FreeRDP** =
+//! `client/common/file.c` / `settings_types.h`; **ASSUMED** = unconfirmed.
 
 use std::fmt;
 
@@ -20,8 +18,7 @@ use ironrdp_propertyset::PropertySet;
 /// Default RDP TCP port.
 pub const DEFAULT_PORT: u16 = 3389;
 
-/// `screen mode id:i` values. Values 1 and 2 and the default 2: MS (VERIFIED).
-/// The Microsoft page notes that `use multimon:i:1` overrides this setting.
+/// `screen mode id:i`: 1 windowed, 2 full screen (MS page; default 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum ScreenMode {
@@ -32,8 +29,7 @@ pub enum ScreenMode {
     FullScreen = 2,
 }
 
-/// `session bpp:i` values. 15/16/24/32 as offered by mstsc: ASSUMED (the MS page does not
-/// list `session bpp`; FreeRDP accepts the key). `Default.rdp` writes 32.
+/// `session bpp:i`: 15/16/24/32 (ASSUMED from the mstsc UI; not on the MS page).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum ColorDepth {
@@ -48,7 +44,7 @@ pub enum ColorDepth {
     Bpp32 = 32,
 }
 
-/// `audiomode:i` values 0/1/2 and default 0: MS (VERIFIED).
+/// `audiomode:i` (MS page; default 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum AudioMode {
@@ -61,7 +57,7 @@ pub enum AudioMode {
     DoNotPlay = 2,
 }
 
-/// `audiocapturemode:i` values 0/1 and default 0: MS (VERIFIED).
+/// `audiocapturemode:i` (MS page; default 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum AudioCaptureMode {
@@ -72,8 +68,7 @@ pub enum AudioCaptureMode {
     Enabled = 1,
 }
 
-/// `audioqualitymode:i` values: key name FreeRDP (VERIFIED), values 0/1/2 ASSUMED
-/// (not on the MS page).
+/// `audioqualitymode:i`: key in FreeRDP, values ASSUMED.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum AudioQualityMode {
@@ -86,7 +81,7 @@ pub enum AudioQualityMode {
     High = 2,
 }
 
-/// `keyboardhook:i` values 0-3 and default 2: MS (VERIFIED). FreeRDP only knows 0-2.
+/// `keyboardhook:i` 0..=3 (MS page; default 2; FreeRDP knows 0..=2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum KeyboardHook {
@@ -102,9 +97,7 @@ pub enum KeyboardHook {
     RemoteApp = 3,
 }
 
-/// `connection type:i` values 1..=7 (selects the performance profile). The MS
-/// page does not document this key and FreeRDP only stores the integer, so the
-/// labels are ASSUMED from the mstsc Experience tab; 7 = `Default.rdp`.
+/// `connection type:i` 1..=7: labels ASSUMED from the mstsc Experience tab.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum ConnectionType {
@@ -125,8 +118,7 @@ pub enum ConnectionType {
     AutoDetect = 7,
 }
 
-/// `authentication level:i` values 0..=3: MS (VERIFIED). MS lists default 3, but
-/// mstsc `Default.rdp` writes 2, which `Default` follows.
+/// `authentication level:i` 0..=3 (MS page; MS default 3, `Default.rdp` writes 2).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum AuthenticationLevel {
@@ -139,14 +131,11 @@ pub enum AuthenticationLevel {
     #[default]
     Warn = 2,
     /// 3 = no authentication requirement specified (Microsoft doc default);
-    /// treated like 0 by the trust policy.
+    /// the trust policy treats it like 2 (warn), see `trust::decide`.
     NoRequirement = 3,
 }
 
-/// `gatewayusagemethod:i` values 0..=4: FreeRDP `TSC_PROXY_MODE_*` constants
-/// (VERIFIED: NONE_DIRECT 0, DIRECT 1, DETECT 2, DEFAULT 3, NONE_DETECT 4; these
-/// are the [MS-TSGU] values). The wording of each is from the Microsoft
-/// RDP file docs as remembered (ASSUMED).
+/// `gatewayusagemethod:i` 0..=4: values from FreeRDP `TSC_PROXY_MODE_*`; wording ASSUMED.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum GatewayUsageMethod {
@@ -163,10 +152,7 @@ pub enum GatewayUsageMethod {
     BypassLocal = 4,
 }
 
-/// `gatewaycredentialssource:i` values. Accepted range 0..=5 and the meaning of 0
-/// (password), 1 (smart card), 2 (any): FreeRDP (VERIFIED; FreeRDP warns and
-/// ignores values above 5). Meanings of 3, 4 and 5 and default 4: ASSUMED from
-/// `Default.rdp` and older Microsoft docs.
+/// `gatewaycredentialssource:i` 0..=5: range and 0/1/2 from FreeRDP; meanings of 3..=5 ASSUMED.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum GatewayCredentialsSource {
@@ -174,8 +160,7 @@ pub enum GatewayCredentialsSource {
     NtlmPassword = 0,
     /// 1 = use smart card.
     SmartCard = 1,
-    /// 2 = "any" (FreeRDP `TSC_PROXY_CREDS_MODE_ANY`, VERIFIED value); the older
-    /// Microsoft wording "use the credentials of the logged on user" is ASSUMED.
+    /// 2 = "any" (FreeRDP `TSC_PROXY_CREDS_MODE_ANY`); other wording ASSUMED.
     CurrentUser = 2,
     /// 3 = prompt the user for credentials (value in range per FreeRDP, meaning ASSUMED).
     Prompt = 3,
@@ -186,7 +171,7 @@ pub enum GatewayCredentialsSource {
     Cookie = 5,
 }
 
-/// `videoplaybackmode:i` values 0/1 and default 1: MS (VERIFIED).
+/// `videoplaybackmode:i` (MS page; default 1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum VideoPlaybackMode {
@@ -197,7 +182,7 @@ pub enum VideoPlaybackMode {
     Enabled = 1,
 }
 
-/// `redirected video capture encoding quality:i` values 0/1/2 and default 0: MS (VERIFIED).
+/// `redirected video capture encoding quality:i` (MS page; default 0).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[repr(u8)]
 pub enum VideoCaptureQuality {
@@ -210,10 +195,9 @@ pub enum VideoCaptureQuality {
     HighQuality = 2,
 }
 
-/// `drivestoredirect:s` parsed form. Syntax (MS, VERIFIED): empty, `*`,
-/// `DynamicDrives`, or a `;` separated list such as `C:\;E:\;`. A list may also
-/// mix in the `DynamicDrives` token (`C:;D:;DynamicDrives`, ASSUMED from mstsc);
-/// that token is kept as an element of [`RedirectDrives::List`].
+/// `drivestoredirect:s` parsed form: empty, `*`, `DynamicDrives` or a `;` list
+/// (MS page). Mixing the `DynamicDrives` token into a list is ASSUMED; it stays
+/// an element of [`RedirectDrives::List`].
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum RedirectDrives {
     /// Empty value: do not redirect any drive. mstsc default.
@@ -327,13 +311,13 @@ pub struct ConnectionSettings {
     pub username: String,
     /// .rdp key: "domain:s". Default: empty.
     pub domain: String,
-    /// .rdp key: "prompt for credentials:i" (1 = always prompt; FreeRDP key VERIFIED). Default: 0.
+    /// .rdp key: "prompt for credentials:i" (1 = always prompt; key present in FreeRDP). Default: 0.
     pub prompt_for_credentials: bool,
     /// .rdp key: "prompt for credentials on client:i" (prompt on the client
     /// rather than the server). Default: 0.
     pub prompt_for_credentials_on_client: bool,
     /// .rdp key: "promptcredentialonce:i" (reuse gateway credentials for the
-    /// remote computer). Default 1 in both `Default.rdp` and the Microsoft docs (MS VERIFIED).
+    /// remote computer). Default 1 per the MS page; the `Default.rdp` value is ASSUMED to be 1 too (unconfirmed).
     pub prompt_credential_once: bool,
     /// .rdp key: "authentication level:i". Default.rdp: 2 (warn); Microsoft doc default 3.
     pub authentication_level: AuthenticationLevel,
@@ -360,8 +344,8 @@ pub struct ConnectionSettings {
     /// Not on the MS page nor in FreeRDP, key name ASSUMED. Default: 0.
     pub remote_guard: bool,
     /// .rdp key: "public mode:i" (public computer mode, do not cache
-    /// credentials/bitmaps; mstsc `/public`). Key name with the space: FreeRDP
-    /// (VERIFIED). Default: 0.
+    /// credentials/bitmaps; mstsc `/public`). Key name with the space: FreeRDP.
+    /// Default: 0.
     pub public_mode: bool,
     /// .rdp key: "loadbalanceinfo:s" (routing token/cookie for brokers). Default: empty.
     pub load_balance_info: String,
@@ -400,7 +384,7 @@ pub struct ConnectionSettings {
 
     // ---- Display ---------------------------------------------------------
     /// .rdp key: "screen mode id:i". Microsoft doc default 2 and `Default.rdp` 2
-    /// (VERIFIED); `Default` follows mstsc.
+    /// (MS page); `Default` follows mstsc.
     pub screen_mode: ScreenMode,
     /// .rdp key: "desktopwidth:i" (200..=8192 px). Default: None (match local display).
     pub desktop_width: Option<u32>,
@@ -457,7 +441,7 @@ pub struct ConnectionSettings {
     pub redirect_comports: bool,
     /// .rdp key: "redirectsmartcards:i". Default: 1.
     pub redirect_smartcards: bool,
-    /// .rdp key: "redirectwebauthn:i" (MS VERIFIED, default 1).
+    /// .rdp key: "redirectwebauthn:i" (MS page, default 1).
     pub redirect_webauthn: bool,
     /// .rdp key: "redirectlocation:i" (share local location). Default: 0.
     pub redirect_location: bool,
@@ -468,14 +452,14 @@ pub struct ConnectionSettings {
     /// .rdp key: "drivestoredirect:s". Default: empty (none).
     pub drives_to_redirect: RedirectDrives,
     /// .rdp key: "devicestoredirect:s" (MTP/PTP devices; `*`, `DynamicDevices`
-    /// or a `;` list of device instance paths; MS VERIFIED). Microsoft doc default
+    /// or a `;` list of device instance paths; MS page). Microsoft doc default
     /// `*`; mstsc `Default.rdp`: empty.
     pub devices_to_redirect: String,
     /// .rdp key: "camerastoredirect:s" (`*` or a `;` list of KSCATEGORY_VIDEO_CAMERA
-    /// symbolic links, `-` prefix excludes one; MS VERIFIED). Default: empty.
+    /// symbolic links, `-` prefix excludes one; MS page). Default: empty.
     pub cameras_to_redirect: String,
     /// .rdp key: "usbdevicestoredirect:s" (`*`, `{class GUID}` or instance ID; MS
-    /// VERIFIED, `;` separated). Default: empty.
+    /// MS page, `;` separated). Default: empty.
     pub usb_devices_to_redirect: String,
     /// .rdp key: "encode redirected video capture:i". Default: 1.
     pub encode_redirected_video_capture: bool,
@@ -549,18 +533,23 @@ pub struct ConnectionSettings {
 /// Splits an address string as typed in the mstsc Computer box into host and
 /// optional port. Accepts `host`, `host:3390`, `[2001:db8::1]` and
 /// `[2001:db8::1]:3390`. A bare IPv6 literal (more than one colon, no
-/// brackets) is returned whole as the host. The returned host keeps its
+/// brackets) is returned whole as the host. Port 0 and empty brackets are
+/// rejected (the whole string is returned as the host with no port). The returned host keeps its
 /// brackets when it was bracketed.
 pub fn split_host_port(address: &str) -> (&str, Option<u16>) {
     let a = address.trim();
     if let Some(rest) = a.strip_prefix('[') {
         if let Some(end) = rest.find(']') {
+            if end == 0 {
+                return (a, None); // empty brackets
+            }
             let host_end = end + 2; // include both brackets
             let host = &a[..host_end];
             let tail = &a[host_end..];
             let port = tail
                 .strip_prefix(':')
-                .and_then(|p| p.trim().parse::<u16>().ok());
+                .and_then(|p| p.trim().parse::<u16>().ok())
+                .filter(|p| *p != 0);
             return (host, port);
         }
         return (a, None);
@@ -569,6 +558,7 @@ pub fn split_host_port(address: &str) -> (&str, Option<u16>) {
         1 => {
             if let Some((h, p)) = a.split_once(':')
                 && let Ok(port) = p.trim().parse::<u16>()
+                && port != 0
             {
                 return (h, Some(port));
             }
@@ -751,6 +741,9 @@ mod tests {
         );
         assert_eq!(split_host_port("[2001:db8::1]"), ("[2001:db8::1]", None));
         assert_eq!(split_host_port("2001:db8::1"), ("2001:db8::1", None));
+        assert_eq!(split_host_port("host:0"), ("host:0", None));
+        assert_eq!(split_host_port("[::1]:0"), ("[::1]", None));
+        assert_eq!(split_host_port("[]:3389"), ("[]:3389", None));
         let mut s = ConnectionSettings::default();
         s.set_full_address("2001:db8::1", 3390);
         assert_eq!(s.full_address, "[2001:db8::1]");

@@ -1,6 +1,7 @@
-//! RDSpan core: connection settings model, UI/engine contract and (later) the
-//! RDP engine, `.rdp` file handling, key mapping, certificate trust and
-//! credential storage. This crate never depends on GTK.
+//! RDSpan core: the mstsc connection settings model, the UI/engine contract
+//! and RDP engine, `.rdp` file reading and writing, key mapping, server
+//! certificate trust, saved credentials and persisted application state.
+//! This crate never depends on GTK.
 
 pub mod app_state;
 pub mod credentials;

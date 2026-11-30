@@ -43,7 +43,7 @@ pub struct WindowGeometry {
 
 /// Persisted state. Unknown JSON fields are ignored and missing ones default,
 /// so older and newer versions can share the file.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppState {
     /// Recently used computers, most recent first (at most [`MAX_MRU`]).
@@ -100,7 +100,11 @@ impl AppState {
                 AppState::default()
             }
         };
-        s.mru.truncate(MAX_MRU);
+        // Re-run entries through push_mru (oldest first) to dedupe and drop blanks.
+        let entries = std::mem::take(&mut s.mru);
+        for e in entries.iter().rev() {
+            s.push_mru(e);
+        }
         s.path = Some(path.to_owned());
         s
     }
@@ -116,18 +120,31 @@ impl AppState {
 
     /// Saves to an explicit path (atomic replace; directory created).
     pub fn save_to(&self, path: &Path) -> Result<(), StateError> {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::create_dir_all(dir)?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
         }
         let json = serde_json::to_vec_pretty(self)?;
-        let tmp = path.with_extension("json.tmp");
-        {
+        let mut name = path
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_default();
+        name.push(format!(".tmp.{}", std::process::id()));
+        let tmp = path.with_file_name(name);
+        let result = (|| -> std::io::Result<()> {
             let mut f = fs::File::create(&tmp)?;
             f.write_all(&json)?;
             f.sync_all()?;
+            fs::rename(&tmp, path)
+        })();
+        if result.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
-        fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(result?)
     }
 
     /// Moves `computer` to the front of the MRU list (case-insensitive
@@ -188,13 +205,7 @@ mod tests {
     fn save_and_load_round_trip() {
         let p = tmp("rt");
         let mut s = AppState::load_from(&p);
-        assert_eq!(
-            s,
-            AppState {
-                path: Some(p.clone()),
-                ..AppState::default()
-            }
-        );
+        assert!(s.mru.is_empty() && s.window.is_none() && s.last_settings_path.is_none());
         s.push_mru("a.example.com");
         s.window = Some(WindowGeometry {
             x: -10,
@@ -219,6 +230,8 @@ mod tests {
         fs::write(&p, "{ nope").unwrap();
         assert!(AppState::load_from(&p).mru.is_empty());
         fs::write(&p, r#"{"mru":["a","b"],"future_field":1}"#).unwrap();
+        assert_eq!(AppState::load_from(&p).mru, vec!["a", "b"]);
+        fs::write(&p, r#"{"mru":["a"," ","A","b",""]}"#).unwrap();
         assert_eq!(AppState::load_from(&p).mru, vec!["a", "b"]);
         let many: Vec<String> = (0..30).map(|i| format!("h{i}")).collect();
         fs::write(

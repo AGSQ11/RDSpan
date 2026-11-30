@@ -18,9 +18,18 @@
 //! written when it is part of the `Default.rdp` key set or differs from its
 //! default, so reading back always reproduces the settings exactly. Passwords
 //! are never written (and a `password` key found in a file is discarded).
-//! `full address:s:` holds the host only (IPv6 in brackets); `server port:i:`
-//! is written only when the port is not 3389. A port embedded in `full address`
-//! (`host:3390`, `[::1]:3390`) is read and moved to `server_port`.
+//! Like mstsc, a port other than 3389 is written inside `full address:s:`
+//! (`host:3390`, `[::1]:3390`) and no `server port:i:` line is emitted; both
+//! forms are read, and an embedded port wins over `server port`. Keys
+//! `signature` and `signscope` are dropped on write (a rewritten file would
+//! carry a stale signature), `winposstr` is written only when non-empty, and
+//! the file is saved atomically (temporary file, then rename).
+//!
+//! Limitation: binary (`:b:`) lines are ignored when reading and therefore not
+//! preserved when the file is saved again.
+//!
+//! Input is normalised before parsing: keys, type tags and integer values are
+//! trimmed. A no-BOM file that is not valid UTF-8 is decoded as Latin-1.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -46,9 +55,6 @@ pub enum RdpFileError {
     /// Lines that could not be parsed (each entry is `line N: <text>`).
     #[error("malformed lines: {0:?}")]
     Parse(Vec<String>),
-    /// Reserved for features that are not implemented.
-    #[error("not implemented")]
-    NotImplemented,
 }
 
 /// Key order of a stock Windows `Default.rdp`; other keys follow alphabetically.
@@ -148,8 +154,38 @@ pub fn decode_rdp_bytes(bytes: &[u8]) -> Result<String, RdpFileError> {
     if bytes.len() >= 2 && bytes[0] != 0 && bytes[1] == 0 {
         return decode_utf16(bytes, true);
     }
-    String::from_utf8(bytes.to_vec())
-        .map_err(|e| RdpFileError::Encoding(format!("invalid UTF-8: {e}")))
+    // No BOM: UTF-8, or Latin-1 when the bytes are not valid UTF-8 (hand-edited
+    // files from legacy tools).
+    match std::str::from_utf8(bytes) {
+        Ok(t) => Ok(t.to_owned()),
+        Err(e) => {
+            tracing::warn!("`.rdp` file is not valid UTF-8 ({e}); decoding as Latin-1");
+            Ok(bytes.iter().map(|&b| b as char).collect())
+        }
+    }
+}
+
+/// Trims keys, type tags and integer values on every line (mstsc tolerates
+/// `screen mode id:i:1 `). Line count is preserved so error line numbers stay
+/// valid. String values are kept verbatim.
+fn normalize_lines(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for line in text.lines() {
+        let mut parts = line.splitn(3, ':');
+        match (parts.next(), parts.next(), parts.next()) {
+            (Some(k), Some(ty), Some(v)) => {
+                let ty = ty.trim();
+                out.push_str(k.trim());
+                out.push(':');
+                out.push_str(ty);
+                out.push(':');
+                out.push_str(if ty == "i" { v.trim() } else { v });
+            }
+            _ => out.push_str(line),
+        }
+        out.push('\n');
+    }
+    out
 }
 
 /// Loads a `.rdp` file (see the module docs for accepted encodings and the
@@ -184,7 +220,7 @@ pub fn parse_rdp_strict(text: &str) -> Result<ConnectionSettings, RdpFileError> 
 /// (`:b:`) lines are not reported.
 pub fn parse_rdp_report(text: &str) -> (ConnectionSettings, Vec<String>) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let parsed = ironrdp_rdpfile::parse(text);
+    let parsed = ironrdp_rdpfile::parse(&normalize_lines(text));
     let lines: Vec<&str> = text.lines().collect();
     let mut bad = Vec::new();
     for err in &parsed.errors {
@@ -625,11 +661,6 @@ pub fn to_rdp_string(settings: &ConnectionSettings) -> String {
             w.int($key, i64::from(s.$f), i64::from(d.$f))
         };
     }
-    macro_rules! n {
-        ($key:expr, $f:ident) => {
-            w.int($key, i64::from(s.$f), i64::from(d.$f))
-        };
-    }
     macro_rules! e {
         ($key:expr, $f:ident) => {
             w.int($key, s.$f as i64, d.$f as i64)
@@ -642,10 +673,15 @@ pub fn to_rdp_string(settings: &ConnectionSettings) -> String {
     }
 
     // Address: host only, port separate.
+    // mstsc writes the port inside `full address` and no `server port` line.
     let (host, embedded) = split_host_port(&s.full_address);
     let port = embedded.unwrap_or(s.server_port);
-    w.string("full address", host, "");
-    w.int("server port", i64::from(port), i64::from(DEFAULT_PORT));
+    let address = if port == DEFAULT_PORT {
+        host.to_owned()
+    } else {
+        format!("{host}:{port}")
+    };
+    w.string("full address", &address, "");
     t!("alternate full address", alternate_full_address);
     t!("username", username);
     t!("domain", domain);
@@ -672,15 +708,15 @@ pub fn to_rdp_string(settings: &ConnectionSettings) -> String {
     t!("shell working directory", shell_working_directory);
     b!("disableconnectionsharing", disable_connection_sharing);
     b!("autoreconnection enabled", autoreconnection_enabled);
-    n!("autoreconnect max retries", autoreconnect_max_retries);
+    b!("autoreconnect max retries", autoreconnect_max_retries);
     b!("enableworkspacereconnect", enable_workspace_reconnect);
     b!("disable ctrl+alt+del", disable_ctrl_alt_del);
 
     t!("gatewayhostname", gateway_hostname);
     e!("gatewayusagemethod", gateway_usage_method);
     e!("gatewaycredentialssource", gateway_credentials_source);
-    n!("gatewayprofileusagemethod", gateway_profile_usage_method);
-    n!("gatewaybrokeringtype", gateway_brokering_type);
+    b!("gatewayprofileusagemethod", gateway_profile_usage_method);
+    b!("gatewaybrokeringtype", gateway_brokering_type);
 
     e!("screen mode id", screen_mode);
     w.opt("desktopwidth", s.desktop_width.map(i64::from));
@@ -777,7 +813,17 @@ pub fn to_rdp_string(settings: &ConnectionSettings) -> String {
     let mut entries: Vec<Entry> = w
         .entries
         .into_iter()
-        .filter(|e| is_default_key(&e.key) || e.def.as_ref() != Some(&e.val))
+        .filter(|e| {
+            let lower = e.key.to_ascii_lowercase();
+            // A rewritten file would carry a stale signature: drop it.
+            if lower == "signature" || lower == "signscope" {
+                return false;
+            }
+            if lower == "winposstr" && e.val == Value::Str(String::new()) {
+                return false;
+            }
+            is_default_key(&e.key) || e.def.as_ref() != Some(&e.val)
+        })
         .collect();
     entries.sort_by_key(|e| {
         let lower = e.key.to_ascii_lowercase();
@@ -818,8 +864,17 @@ fn encode_utf16le_bom(text: &str) -> Vec<u8> {
 /// Saves settings as a `.rdp` file (UTF-16LE with BOM, CRLF). Never writes a password.
 pub fn save_rdp(settings: &ConnectionSettings, path: &Path) -> Result<(), RdpFileError> {
     let bytes = encode_utf16le_bom(&to_rdp_string(settings));
-    std::fs::write(path, bytes)?;
-    Ok(())
+    let mut name = path
+        .file_name()
+        .map(|n| n.to_os_string())
+        .unwrap_or_default();
+    name.push(format!(".tmp.{}", std::process::id()));
+    let tmp = path.with_file_name(name);
+    let result = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path));
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    Ok(result?)
 }
 
 #[cfg(test)]
@@ -836,6 +891,7 @@ mod tests {
         let text = to_rdp_string(&d);
         assert!(text.starts_with("screen mode id:i:2\r\nuse multimon:i:0\r\n"));
         assert!(text.contains("\r\nfull address:s:\r\n"));
+        assert!(!text.contains("winposstr"));
         assert!(!text.contains("server port"));
         assert!(text.contains("drivestoredirect:s:\r\n"));
         let back = parse_rdp(&text).unwrap();
@@ -920,7 +976,7 @@ mod tests {
             Err(RdpFileError::Encoding(_))
         ));
         assert!(matches!(
-            decode_rdp_bytes(&[0xC3, 0x28]),
+            decode_rdp_bytes(&[0xEF, 0xBB, 0xBF, 0xC3, 0x28]),
             Err(RdpFileError::Encoding(_))
         ));
     }
@@ -985,8 +1041,9 @@ mod tests {
             ("2001:db8::1", 3390, 3390)
         );
         let out = to_rdp_string(&s);
-        assert!(out.contains("full address:s:[2001:db8::1]\r\n"));
-        assert!(out.contains("server port:i:3390\r\n"));
+        assert!(out.contains("full address:s:[2001:db8::1]:3390\r\n"));
+        assert!(!out.contains("server port"));
+        assert_eq!(parse_rdp(&out).unwrap(), s);
 
         let s = parse_rdp("full address:s:host:3390\n").unwrap();
         assert_eq!((s.full_address.as_str(), s.server_port), ("host", 3390));
@@ -997,6 +1054,45 @@ mod tests {
         let s = parse_rdp("full address:s:2001:db8::1\n").unwrap();
         assert_eq!(s.full_address, "2001:db8::1");
         assert_eq!(s.port(), 3389);
+    }
+
+    #[test]
+    fn latin1_fallback_without_bom() {
+        let bytes = b"username:s:Jos\xe9\r\n";
+        let text = decode_rdp_bytes(bytes).unwrap();
+        assert_eq!(parse_rdp(&text).unwrap().username, "Jos\u{e9}");
+    }
+
+    #[test]
+    fn port_written_inside_full_address() {
+        let mut s = ConnectionSettings::default();
+        s.set_full_address("srv", 3390);
+        let out = to_rdp_string(&s);
+        assert!(out.contains("full address:s:srv:3390\r\n"));
+        assert!(!out.contains("server port"));
+        assert_eq!(parse_rdp(&out).unwrap(), s);
+        let both = parse_rdp("full address:s:srv:4000\nserver port:i:5000\n").unwrap();
+        assert_eq!(both.port(), 4000);
+    }
+
+    #[test]
+    fn whitespace_tolerance() {
+        let s =
+            parse_rdp(" screen mode id :i: 1 \r\nuse multimon:i:1 \r\n weird key :s:v \n").unwrap();
+        assert_eq!(s.screen_mode, ScreenMode::Windowed);
+        assert!(s.use_multimon);
+        assert_eq!(s.extra.get::<&str>("weird key"), Some("v "));
+    }
+
+    #[test]
+    fn signature_dropped_on_write() {
+        let s =
+            parse_rdp("full address:s:h\nsignscope:s:Full Address\nsignature:s:AAAA\nother:i:1\n")
+                .unwrap();
+        assert!(s.extra.get::<&str>("signature").is_some());
+        let out = to_rdp_string(&s);
+        assert!(!out.contains("signature") && !out.contains("signscope"));
+        assert!(out.contains("other:i:1"));
     }
 
     #[test]
