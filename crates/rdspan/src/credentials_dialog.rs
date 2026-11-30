@@ -1,0 +1,130 @@
+//! "Enter your credentials" dialog, awaitable from async code.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use gtk4::prelude::*;
+use gtk4::{self as gtk};
+use rdspan_core::settings::Credentials;
+
+use crate::dialog::mapping::split_user;
+use crate::ui_util::{Sender, close_on_escape, mnemonic_label, oneshot};
+
+type SharedSender = Rc<RefCell<Option<Sender<(Credentials, bool)>>>>;
+
+/// Ask for credentials. Returns the credentials and the "Remember me" flag, or
+/// `None` when the user cancels or closes the dialog.
+pub async fn prompt(
+    parent: &impl IsA<gtk::Window>,
+    host: &str,
+    username: &str,
+) -> Option<(Credentials, bool)> {
+    let (tx, rx) = oneshot::<(Credentials, bool)>();
+    let tx: SharedSender = Rc::new(RefCell::new(Some(tx)));
+
+    let win = gtk::Window::builder()
+        .title("Windows Security")
+        .transient_for(parent)
+        .modal(true)
+        .resizable(false)
+        .build();
+    let vbox = gtk::Box::new(gtk::Orientation::Vertical, 12);
+    vbox.set_margin_top(18);
+    vbox.set_margin_bottom(18);
+    vbox.set_margin_start(18);
+    vbox.set_margin_end(18);
+    let head = gtk::Label::new(None);
+    head.set_markup("<big><b>Enter your credentials</b></big>");
+    head.set_xalign(0.0);
+    vbox.append(&head);
+    let note = gtk::Label::new(Some(&format!(
+        "These credentials will be used to connect to {host}."
+    )));
+    note.set_xalign(0.0);
+    note.set_wrap(true);
+    note.set_max_width_chars(48);
+    vbox.append(&note);
+
+    let grid = gtk::Grid::builder()
+        .column_spacing(12)
+        .row_spacing(8)
+        .build();
+    let user = gtk::Entry::builder()
+        .hexpand(true)
+        .text(username)
+        .activates_default(false)
+        .build();
+    let pass = gtk::PasswordEntry::builder()
+        .hexpand(true)
+        .show_peek_icon(true)
+        .build();
+    grid.attach(&mnemonic_label("_User name:", &user), 0, 0, 1, 1);
+    grid.attach(&user, 1, 0, 1, 1);
+    grid.attach(&mnemonic_label("_Password:", &pass), 0, 1, 1, 1);
+    grid.attach(&pass, 1, 1, 1, 1);
+    vbox.append(&grid);
+    let remember = gtk::CheckButton::with_mnemonic("_Remember me");
+    vbox.append(&remember);
+
+    let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    buttons.set_halign(gtk::Align::End);
+    let cancel = gtk::Button::with_mnemonic("_Cancel");
+    let ok = gtk::Button::with_mnemonic("_OK");
+    ok.add_css_class("suggested-action");
+    buttons.append(&cancel);
+    buttons.append(&ok);
+    vbox.append(&buttons);
+    win.set_child(Some(&vbox));
+    win.set_default_widget(Some(&ok));
+    pass.set_activates_default(true);
+    user.connect_activate({
+        let pass = pass.clone();
+        move |_| {
+            pass.grab_focus();
+        }
+    });
+
+    {
+        let (tx, win, user, pass, remember) = (
+            tx.clone(),
+            win.clone(),
+            user.clone(),
+            pass.clone(),
+            remember.clone(),
+        );
+        ok.connect_clicked(move |_| {
+            let (domain, name) = split_user(&user.text());
+            let creds = Credentials {
+                username: name,
+                domain,
+                password: Some(pass.text().to_string()),
+                smartcard_pin: None,
+            };
+            if let Some(tx) = tx.borrow_mut().take() {
+                tx.send((creds, remember.is_active()));
+            }
+            win.close();
+        });
+    }
+    {
+        let win = win.clone();
+        cancel.connect_clicked(move |_| win.close());
+    }
+    // Closing by any route without OK drops the sender, which resolves to None.
+    {
+        let tx = tx.clone();
+        win.connect_close_request(move |_| {
+            tx.borrow_mut().take();
+            gtk4::glib::Propagation::Proceed
+        });
+    }
+    close_on_escape(&win);
+    win.present();
+    if username.is_empty() {
+        user.grab_focus();
+    } else {
+        pass.grab_focus();
+    }
+    drop(tx);
+    rx.await
+}

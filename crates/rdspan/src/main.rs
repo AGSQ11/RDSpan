@@ -3,14 +3,20 @@
 use std::path::PathBuf;
 
 use clap::Parser;
-use gtk4::prelude::*;
-use gtk4::{Application, ApplicationWindow, glib};
+use gtk4::glib;
 
-const APP_ID: &str = "io.github.agsq11.rdspan";
+mod app;
+mod credentials_dialog;
+mod dialog;
+mod ui_util;
 
 /// Command line, accepting mstsc style `/v:host` switches and GNU long options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Parser)]
-#[command(name = "rdspan", version, about = "Remote Desktop Connection for Linux")]
+#[command(
+    name = "rdspan",
+    version,
+    about = "Remote Desktop Connection for Linux"
+)]
 pub struct CliArgs {
     /// Computer to connect to, `host[:port]` (mstsc: /v:host[:port]).
     #[arg(long = "host", value_name = "HOST[:PORT]")]
@@ -102,16 +108,24 @@ fn main() -> glib::ExitCode {
     }
     tracing::debug!(?cli, "parsed command line");
 
-    let app = Application::builder().application_id(APP_ID).build();
-    app.connect_activate(|app| {
-        let window = ApplicationWindow::builder()
-            .application(app)
-            .title("Remote Desktop Connection")
-            .default_width(420)
-            .default_height(480)
-            .build();
-        window.present();
-    });
-    // CLI was already consumed by clap; do not let GTK re-parse it.
-    app.run_with_args::<&str>(&[])
+    app::run(cli)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn t(args: &[&str]) -> Vec<String> {
+        translate_mstsc_args(args.iter().map(|s| s.to_string()))
+    }
+
+    #[test]
+    fn translates_switches() {
+        assert_eq!(
+            t(&["/v:host:3390", "/f", "/w:800"]),
+            ["--host=host:3390", "--fullscreen", "--width=800"]
+        );
+        assert_eq!(t(&["/edit", "a.rdp"]), ["--edit", "a.rdp"]);
+        assert_eq!(t(&["/home/u/a.rdp"]), ["/home/u/a.rdp"]);
+    }
 }
