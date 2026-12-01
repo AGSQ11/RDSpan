@@ -871,8 +871,11 @@ impl Active<'_> {
     }
 
     /// Deactivation-Reactivation Sequence ([MS-RDPBCGR] 1.3.1.3), then a full redraw.
-    /// Bounded by [`REACTIVATION_TIMEOUT`]; a `Disconnect` from the UI interrupts it
-    /// (`Ok(false)`); other queued input arriving meanwhile is re-queued.
+    /// Bounded by [`REACTIVATION_TIMEOUT`]; other queued input arriving meanwhile is
+    /// re-queued. Returns `Ok(None)` when reactivated and the session continues;
+    /// `Ok(Some(SessionEnd::User))` when a UI `Disconnect` interrupted it;
+    /// `Ok(Some(end))` when the stage ended the session (Terminate, redirection);
+    /// `Err` on a protocol error or the 15 s timeout.
     async fn reactivate(
         &mut self,
         reader: &mut Reader,

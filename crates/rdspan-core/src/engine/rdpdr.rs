@@ -1422,11 +1422,24 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
     let plan = &ctx.rdpdr;
     let printers = plan.printers.as_ref();
     let scard = smartcard_backend(ctx);
+    // Built first so the emptiness check below sees only ports that really attach.
+    let mut rdpdr_ports = Vec::new();
+    let mut port_specs = Vec::new();
+    for (id, p) in (SERIAL_ID_BASE..).zip(&plan.ports) {
+        match RdpdrPort::new(id, RdpdrPortKind::Serial, p.name.clone()) {
+            Ok(port) => {
+                info!(path = %p.path.display(), id, name = %p.name, "redirecting serial port");
+                port_specs.push((id, p.path.clone(), p.name.clone()));
+                rdpdr_ports.push(port);
+            }
+            Err(_) => warn!(name = %p.name, "invalid serial port name; skipped"),
+        }
+    }
     if plan.drives.initial.is_empty()
         && !plan.drives.hotplug
         && printers.is_none()
         && scard.is_none()
-        && plan.ports.is_empty()
+        && rdpdr_ports.is_empty()
     {
         return None;
     }
@@ -1481,24 +1494,12 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
     }
     #[cfg(not(feature = "smartcard"))]
     let _ = scard;
-    let mut rdpdr_ports = Vec::new();
-    if !plan.ports.is_empty() {
-        let mut specs = Vec::new();
-        for (id, p) in (SERIAL_ID_BASE..).zip(&plan.ports) {
-            match RdpdrPort::new(id, RdpdrPortKind::Serial, p.name.clone()) {
-                Ok(port) => {
-                    info!(path = %p.path.display(), id, name = %p.name, "redirecting serial port");
-                    specs.push((id, p.path.clone(), p.name.clone()));
-                    rdpdr_ports.push(port);
-                }
-                Err(_) => warn!(name = %p.name, "invalid serial port name; skipped"),
-            }
-        }
+    if !rdpdr_ports.is_empty() {
         let tx = ctx.session_tx.clone();
         let notify: super::serial::Notify = Arc::new(move || {
             let _ = tx.send(stage_cmd(|r| r.poll_deferred_messages()));
         });
-        backend.serial = Some(super::serial::SerialBackend::new(specs, notify));
+        backend.serial = Some(super::serial::SerialBackend::new(port_specs, notify));
     }
     let mut rdpdr = Rdpdr::new(Box::new(backend), client_name());
     for port in rdpdr_ports {
