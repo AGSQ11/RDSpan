@@ -1102,7 +1102,10 @@ mod tests {
 
     #[test]
     fn size_comes_from_the_locked_snapshot() {
-        let dir = std::env::temp_dir().join(format!("rdspan-clip-test-{}", std::process::id()));
+        // Unique per test: files.rs tests also create `rdspan-clip-test-<pid>` and wipe it,
+        // and tests of one process run in parallel.
+        let dir = std::env::temp_dir().join(format!("rdspan-clip-size-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let a = dir.join("a.bin");
         let b = dir.join("b.bin");
@@ -1124,6 +1127,32 @@ mod tests {
             FileReply::Data(vec![1; 4])
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_contents_request_on_empty_snapshot_fails_without_panicking() {
+        let (events, _) = mpsc::channel(8);
+        let (session_tx, mut session_rx) = mpsc::unbounded_channel();
+        let be = ProxyBackend::new(EngineContext {
+            settings: Arc::new(ConnectionSettings::default()),
+            events,
+            session_tx,
+            egfx: false,
+            rdpdr: Arc::default(),
+            monitors: Arc::default(),
+        });
+        for (index, data_id) in [(0, None), (5, None), (0, Some(99)), (i32::MAX, None)] {
+            be.serve_file_contents(&FileContentsRequest {
+                stream_id: 1,
+                index,
+                flags: FileContentsFlags::SIZE,
+                position: 0,
+                requested_size: 8,
+                data_id,
+            });
+            // The failure response is queued immediately; no file job is spawned.
+            assert!(session_rx.try_recv().is_ok(), "index {index} got no reply");
+        }
     }
 
     #[test]
