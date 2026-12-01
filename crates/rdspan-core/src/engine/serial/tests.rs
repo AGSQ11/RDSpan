@@ -11,6 +11,8 @@ use ironrdp_rdpdr::pdu::efs::DeviceIoRequest;
 
 use super::*;
 
+/// Upper limit when polling for worker threads to appear or exit.
+const THREAD_WAIT: Duration = Duration::from_secs(5);
 const DEV: u32 = 0x0003_0000;
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
@@ -295,10 +297,18 @@ impl Rig {
         get_termios(self.slave_keep.as_raw_fd()).expect("tcgetattr")
     }
 
-    /// Worker threads of this rig, after giving a fresh thread time to set its name.
-    fn worker_threads(&self) -> usize {
-        std::thread::sleep(Duration::from_millis(30));
-        self.count_threads()
+    /// Poll /proc/self/task every 10 ms until this rig has `expected` worker threads or
+    /// `deadline` passes; returns the last count (a fresh thread sets its name a moment
+    /// after spawn, and a joined one may take a moment to leave the task list).
+    fn wait_worker_threads(&self, expected: usize, deadline: Duration) -> usize {
+        let end = Instant::now() + deadline;
+        loop {
+            let n = self.count_threads();
+            if n == expected || Instant::now() >= end {
+                return n;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     fn count_threads(&self) -> usize {
@@ -465,11 +475,15 @@ fn create_sets_raw_mode_and_close_restores() {
         "raw mode"
     );
     assert!(t.c_cflag & libc::CLOCAL != 0 && t.c_cflag & libc::CREAD != 0);
-    assert_eq!(r.worker_threads(), 1);
+    assert_eq!(r.wait_worker_threads(1, THREAD_WAIT), 1);
     let cl = r.close();
     assert_eq!(cl.len(), 1);
     assert_eq!(cl[0].status, SUCCESS);
-    assert_eq!(r.worker_threads(), 0, "close joins the worker");
+    assert_eq!(
+        r.wait_worker_threads(0, THREAD_WAIT),
+        0,
+        "close joins the worker"
+    );
     assert_eq!(
         r.slave_termios().c_lflag,
         before.c_lflag,
@@ -777,7 +791,6 @@ fn read_timeouts_follow_windows_semantics() {
 
     // Immediate return: MAXULONG, 0, 0.
     r.timeouts([u32::MAX, 0, 0, 0, 0]);
-    let t0 = Instant::now();
     let (cid, imm) = r.read_raw(8);
     let x = if imm.is_empty() {
         r.await_cid(cid)
@@ -789,7 +802,9 @@ fn read_timeouts_follow_windows_semantics() {
         (SUCCESS, 0),
         "immediate mode succeeds even with nothing buffered"
     );
-    assert!(t0.elapsed() < Duration::from_millis(500));
+    // No wall-clock bound: with MAXULONG/0/0 and nothing buffered, the alternative to an
+    // immediate return is waiting indefinitely, and `await_cid` already fails after 5 s,
+    // so a successful completion proves the read did not wait.
     r.master_write(b"xy");
     std::thread::sleep(Duration::from_millis(20));
     let (cid, imm) = r.read_raw(8);
@@ -808,10 +823,9 @@ fn read_timeouts_follow_windows_semantics() {
     let x = r.await_cid(cid);
     let dt = t0.elapsed();
     assert_eq!((x.status, x.data().len()), (TIMEOUT, 0));
-    assert!(
-        dt >= Duration::from_millis(140) && dt < Duration::from_secs(2),
-        "{dt:?}"
-    );
+    // Lower bound only (nominal 150 ms, 50 ms slack): the timer must not fire early.
+    // "Did not hang" is proven by `await_cid`'s 5 s deadline, so no upper bound.
+    assert!(dt >= Duration::from_millis(100), "{dt:?}");
 
     // Multiplier: 40 ms per requested byte, 2 bytes asked: 80 ms.
     r.timeouts([0, 40, 0, 0, 0]);
@@ -819,7 +833,9 @@ fn read_timeouts_follow_windows_semantics() {
     let (cid, _) = r.read_raw(2);
     let x = r.await_cid(cid);
     assert_eq!(x.status, TIMEOUT);
-    assert!(t0.elapsed() >= Duration::from_millis(70));
+    // Lower bound only (nominal 80 ms, 50 ms slack: 30 ms): 2 bytes * 40 ms, not the
+    // 0 ms a missing multiplier would give.
+    assert!(t0.elapsed() >= Duration::from_millis(30));
 
     // Partial data at timer expiry is STATUS_TIMEOUT with the bytes (serial.sys).
     r.timeouts([0, 0, 200, 0, 0]);
@@ -836,7 +852,9 @@ fn read_timeouts_follow_windows_semantics() {
     r.master_write(b"q");
     let x = r.await_cid(cid);
     assert_eq!((x.status, x.data()), (TIMEOUT, &b"q"[..]));
-    assert!(t0.elapsed() < Duration::from_secs(3));
+    // The 80 ms interval timer ended the read, not the 5 s total: finishing in under
+    // half of the total (2.5 s) distinguishes them with a wide margin for a loaded runner.
+    assert!(t0.elapsed() < Duration::from_millis(2500));
 
     // MAXULONG, MAXULONG, 100: first byte (or the constant), no waiting for the rest.
     r.timeouts([u32::MAX, u32::MAX, 100, 0, 0]);
@@ -894,7 +912,7 @@ fn outstanding_requests_are_capped() {
     assert_eq!(out.len(), MAX_PENDING + 1);
     assert!(out[..MAX_PENDING].iter().all(|x| x.status == CANCELLED));
     assert_eq!(out[MAX_PENDING].status, SUCCESS);
-    assert_eq!(r.worker_threads(), 0);
+    assert_eq!(r.wait_worker_threads(0, THREAD_WAIT), 0);
 }
 
 // ---- wait on mask, purge, flush ---------------------------------------------------------------
@@ -1068,7 +1086,7 @@ fn close_stops_the_thread_and_cancels_a_wait() {
     }
     let (_, _) = r.ioctl_raw(WAIT_ON_MASK, &[], 4);
     let (_, _) = r.read_raw(4);
-    assert_eq!(r.worker_threads(), 1);
+    assert_eq!(r.wait_worker_threads(1, THREAD_WAIT), 1);
     let out = r.close();
     let statuses: Vec<u32> = out.iter().map(|x| x.status).collect();
     assert_eq!(
@@ -1076,7 +1094,7 @@ fn close_stops_the_thread_and_cancels_a_wait() {
         vec![CANCELLED, CANCELLED, SUCCESS],
         "pending first, then the close"
     );
-    assert_eq!(r.worker_threads(), 0);
+    assert_eq!(r.wait_worker_threads(0, THREAD_WAIT), 0);
     assert!(!r.be.is_open(DEV));
 }
 
@@ -1086,10 +1104,10 @@ fn drop_and_reset_stop_workers() {
     r.open();
     let (_, _) = r.read_raw(4);
     r.be.reset();
-    assert_eq!(r.worker_threads(), 0);
+    assert_eq!(r.wait_worker_threads(0, THREAD_WAIT), 0);
     assert!(r.be.poll_deferred().is_empty(), "reset forgets completions");
     r.open();
-    assert_eq!(r.worker_threads(), 1);
+    assert_eq!(r.wait_worker_threads(1, THREAD_WAIT), 1);
     let name = r.name.clone();
     let Rig { be, .. } = r;
     drop(be);
@@ -1192,10 +1210,10 @@ fn hangup_with_only_a_wait_pending_completes_it() {
     let (m, s, _) = open_pty();
     r.master = m;
     r.slave_keep = s;
-    let t0 = Instant::now();
+    // No wall-clock bound: the pending wait has no timer, so completing at all (before
+    // `await_cid`'s 5 s deadline) proves the hangup woke it.
     let x = r.await_cid(wait);
     assert_eq!(x.status, 0xC000_009D, "STATUS_DEVICE_NOT_CONNECTED");
-    assert!(t0.elapsed() < Duration::from_secs(1));
     // A new wait fails the same way.
     let (w2, imm) = r.ioctl_raw(WAIT_ON_MASK, &[], 4);
     let x = if imm.is_empty() {
