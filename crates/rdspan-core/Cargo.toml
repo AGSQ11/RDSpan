@@ -1,0 +1,87 @@
+[package]
+name = "rdspan-core"
+description = "Protocol engine, settings model and .rdp handling for RDSpan (no GUI dependency)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+default = ["keyring", "h264", "smartcard"]
+# H.264 (AVC420/444) through EGFX, loading Cisco's openh264 binary at runtime.
+h264 = ["ironrdp-egfx/openh264-libloading"]
+# H.264 with openh264 compiled from source (needs C compiler and NASM).
+h264-bundled = ["ironrdp-egfx/openh264-bundled"]
+# Smart card authentication to RD Gateway.
+gateway-smartcard = ["ironrdp-mstsgu/smartcard"]
+# USB redirection (RDPEUSB).
+usb = ["dep:ironrdp-rdpeusb", "dep:ironrdp-rdpeusb-native"]
+# Saved credentials in the Secret Service through libsecret.
+keyring = ["dep:libsecret", "dep:gio"]
+# PC/SC smart card backend (dependency only for now).
+smartcard = ["dep:pcsc"]
+
+[dependencies]
+ironrdp-core.workspace = true
+ironrdp-pdu.workspace = true
+ironrdp-connector.workspace = true
+ironrdp-session.workspace = true
+ironrdp-tokio.workspace = true
+ironrdp-tls.workspace = true
+ironrdp-graphics.workspace = true
+ironrdp-input.workspace = true
+ironrdp-svc.workspace = true
+ironrdp-rail.workspace = true
+ironrdp-dvc.workspace = true
+ironrdp-cliprdr.workspace = true
+ironrdp-cliprdr-format.workspace = true
+ironrdp-rdpdr.workspace = true
+ironrdp-rdpdr-native.workspace = true
+ironrdp-rdpsnd.workspace = true
+ironrdp-rdpsnd-native.workspace = true
+ironrdp-rdpeai.workspace = true
+ironrdp-displaycontrol.workspace = true
+ironrdp-egfx.workspace = true
+ironrdp-mstsgu.workspace = true
+ironrdp-rdpfile.workspace = true
+ironrdp-propertyset.workspace = true
+ironrdp-rdpeusb = { workspace = true, optional = true }
+ironrdp-rdpeusb-native = { workspace = true, optional = true }
+sspi.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+thiserror.workspace = true
+smallvec.workspace = true
+bytes.workspace = true
+dirs.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+base64.workspace = true
+pcsc = { workspace = true, optional = true }
+sha2.workspace = true
+gethostname.workspace = true
+socket2.workspace = true
+rustls.workspace = true
+
+# Linux only: libsecret needs the Secret Service stack. On other targets the `keyring`
+# feature is accepted but compiles to the file store.
+[target.'cfg(target_os = "linux")'.dependencies]
+libsecret = { workspace = true, optional = true }
+gio = { workspace = true, optional = true }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Time"] }
+
+[dev-dependencies]
+tracing-subscriber.workspace = true
+png = "0.18"
+# In-process fake RD Gateway for tests/gateway_mock.rs.
+ironrdp-mstsgu = { workspace = true, features = ["test-support"] }
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+http-body-util = "0.1"
+futures-util = "0.3"

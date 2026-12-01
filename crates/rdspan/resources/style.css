@@ -1,0 +1,9 @@
+.rdspan-banner {
+  background-color: alpha(@accent_bg_color, 0.12);
+  border-bottom: 1px solid alpha(currentColor, 0.15);
+  padding: 10px 14px;
+}
+.rdspan-banner-small { font-size: 11pt; }
+.rdspan-banner-large { font-size: 22pt; font-weight: bold; }
+entry.error { border-color: @error_color; }
+label.error { color: @error_color; }

@@ -1,0 +1,55 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake nasm clang \
+            libgtk-4-dev libasound2-dev libpcsclite-dev libsecret-1-dev libssl-dev \
+            libudev-dev desktop-file-utils appstream
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --component clippy,rustfmt
+          rustup default 1.97.0
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo build --release -p rdspan
+      # tests/xrdp_*.rs (RDSPAN_TEST_XRDP=1, plus RDSPAN_TEST_XRDP_RAIL=1 for RemoteApp) and
+      # tests/scard_live.rs (RDSPAN_TEST_PCSC=1) need a local xrdp server / pcscd. They are
+      # env-gated: without those variables each one prints "skipped" and passes without
+      # testing anything, so a green "ok" for them in this job is not coverage.
+      - run: cargo test --workspace
+      - run: cargo doc --workspace --no-deps
+      - name: Validate desktop and AppStream files
+        run: |
+          desktop-file-validate data/io.github.agsq11.rdspan.desktop
+          appstreamcli validate --no-net data/io.github.agsq11.rdspan.metainfo.xml
+
+  # Keeps the Linux-only code gated: the engine library must still compile for Windows.
+  windows-core-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --target x86_64-pc-windows-gnu
+          rustup default 1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-core-check
+      - run: cargo check --locked --target x86_64-pc-windows-gnu -p rdspan-core --no-default-features --features h264,smartcard
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc

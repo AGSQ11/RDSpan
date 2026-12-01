@@ -1,0 +1,97 @@
+# RDSpan architecture
+
+## Goal
+
+Feature parity with Windows Remote Desktop Connection (mstsc.exe) on Linux: the same
+tabs and options, the same `.rdp` files, native GTK4 look, Wayland and X11.
+
+## Decisions
+
+- **Own engine on ironrdp-connector 0.12 / ironrdp-session 0.13, not ironrdp-client 0.1.**
+  ironrdp-client has a Linux clipboard stub, a no-op rdpdr, TLS verification off, and
+  version pins that block the Linux native backends (cliprdr-native, rdpdr-native).
+- **GTK4 (min 4.6).** The code uses `MessageDialog` and `FileChooserNative` (deprecated since 4.10, `#[allow(deprecated)]` at the two helpers) instead of `AlertDialog`/`FileDialog`, so that the AppImage can be built on Ubuntu 22.04. Native Wayland/X11, `inhibit_system_shortcuts` for Windows-key capture,
+  native clipboard, HiDPI, file chooser portal.
+- **rustls with `CertificateValidation::Strict` plus a trust callback.** The ironrdp-tls
+  callback only works with rustls; trust decisions go to the UI as `TrustRequest`.
+- **Message passing with dirty-rect pixel payloads.** No shared framebuffer mutex; the UI owns
+  its surface and applies `FrameUpdate`s.
+- **BGRX pixel format = cairo `Format::Rgb24`.** Frames paint without conversion.
+- **GDK hardware keycode (evdev + 8) to RDP set-1 scancode table in core.** Layout independent,
+  server applies its own layout.
+- **libsecret for saved credentials, 0600 base64 file fallback (not encrypted; the credentials prompt says which is used).** Works under GNOME/KDE keyrings.
+- **`.rdp` files** are read as UTF-16LE with BOM or UTF-8, written as UTF-16LE with BOM and CRLF
+  like mstsc.
+
+## Threading model
+
+GTK main thread owns all widgets. One tokio runtime thread per session runs the engine.
+Communication is only through `EngineHandle`: UnboundedSender<EngineCommand> (UI to engine) and
+UnboundedReceiver<EngineEvent> (engine to UI), drained on the GTK main loop.
+
+## Crate map
+
+| Crate | Role |
+|---|---|
+| `crates/rdspan-core` | No GTK ever. `settings` (all mstsc/.rdp options), `engine` (UI contract, later the engine), `rdpfile`, `keymap`, `trust`, `credentials` |
+| `crates/rdspan` | GTK4 binary: CLI (`CliArgs`), application, dialog, session window |
+| `data/` | `.desktop` file, icons, shared-mime-info for `.rdp`, AppStream metainfo |
+
+Cargo features: `keyring`, `h264` (openh264 via libloading) and `smartcard` (all three default), `h264-bundled`
+(openh264 built from source, needs NASM), `gateway-smartcard`, `usb` (opt in).
+
+## Feature parity matrix
+
+| mstsc option / feature | Status |
+|---|---|
+| General: computer, user name, domain, save/open/save-as .rdp | Done (dialog + `rdpfile`) |
+| Saved credentials, prompt for credentials | Done (`dialog` lookup/store off-thread, `credentials_dialog`, engine CredentialsRequest uses the same dialog) |
+| NLA (CredSSP NTLM/Kerberos), TLS, certificate trust prompt | Done (`engine/connect.rs`): rustls strict validation plus trust store and prompt; server authentication levels 0 to 3; verified against xrdp (TLS); CredSSP not tried against a Windows host |
+| Display: size slider, full screen, colour depth, connection bar | Done in the dialog and `session/` (Ctrl+Alt+Break toggles full screen); pin state is kept in memory across reconnects |
+| Dynamic resolution (displaycontrol), smart sizing | Done (`session/`, `engine/session.rs` resize debounce) |
+| Multi-monitor, span, selected monitors | In progress by another worker (`session/monitors.rs`); on Wayland the compositor decides window placement |
+| Local resources: remote audio playback | Done (engine/audio.rs): RDPSND static + AUDIO_PLAYBACK(_LOSSY)_DVC via cpal, quality mode sent. Limits: no AAC on Linux, PCM/ADPCM/G.711/Opus only; "play on remote computer" is sent as NOAUDIOPLAYBACK (connector lacks REMOTECONSOLEAUDIO) |
+| Local resources: microphone (rdpeai) | Done (engine/audio.rs): AUDIO_INPUT DVC with cpal capture; no input device answers Open with a failure HRESULT |
+| Keyboard (Windows key combinations, hook modes) | Partial (`session/input.rs`): shortcut inhibition through GTK; on Wayland it needs compositor support; `RDSPAN_KEYBOARD_LAYOUT` overrides the announced layout |
+| Clipboard (text, images, files) | Done (`clipboard/`, attached per session when `redirect_clipboard`) |
+| Drive redirection | Done (engine/rdpdr.rs): `*` = real mounts + home, explicit list, hot-plug of /media, /run/media, /mnt mounts; one native backend per drive behind a dispatching `RdpdrBackend`; symlinks inside a share are not followed, `..` refused; xrdp end-to-end check pending (see test notes) |
+| Printer redirection (CUPS) | Done (engine/rdpdr.rs): `lpstat -e`/`-d`, one PostScript queue per CUPS destination (default marked), jobs via `lp -d`; nothing when cupsd is unreachable; no raw/other drivers |
+| Smart card redirection (MS-RDPESC, "Smart cards or Windows Hello for Business") | Implemented in `engine/scard.rs` behind feature `smartcard` (libpcsclite via the `pcsc` crate; needs `pcscd` at runtime, probed at connect time, no daemon means no device announced). All `SCARD_IOCTL_*` are answered; blocking calls (GetStatusChange, Transmit, Connect, transactions) run on worker threads and complete through `poll_deferred_messages`. Verified with an in-memory fake (real PDUs) and live against `pcscd` with zero readers (`tests/scard_live.rs`, `RDSPAN_TEST_PCSC=1`); never tried with a physical reader or a real Windows server. Out of scope: smart card **logon at connect time** (NLA with a certificate needs the connector's `Credentials::SmartCard` with an in-memory private key, which PC/SC cannot export); `LocateCards` by card name (no card database), reader/group administration calls (unsupported) |
+| Serial / COM ports | Not implemented: rdpdr offers `RdpdrPort`/`Rdpdr::with_port` PDUs only; the native crate has no Linux port handler (Windows only) |
+| Camera redirection | Not supported (needs our own V4L2 backend; the option is accepted and ignored) |
+| USB redirection (RDPEUSB) | Implemented in `engine/usb.rs` behind feature `usb` (`ironrdp-rdpeusb-native`, nusb). Devices are chosen by `usbdevicestoredirect` (`*`, `USB\VID_xxxx&PID_yyyy`, instance IDs, `-` exclusions) plus FreeRDP `/usb` rules in `RDSPAN_USB`; nothing is registered when no rule selects a device. Backend events are applied on the session task through `WithStage` (completions, `ADD_VIRTUAL_CHANNEL`, channel close); stale events are dropped. Rule parsing is unit tested; not tried with a physical device or a real Windows server. Linux needs write access to `/dev/bus/usb` (udev rule); audio, HID, mass storage, hub and smart card classes stay local with `*`/`auto`; no isochronous transfers; no GUI control yet |
+| WebAuthn redirection | Not supported |
+| Location redirection | Not supported |
+| Experience: performance flags, connection type, bitmap cache, compression | Done (`engine/config.rs` `performance_flags`, dialog tab) |
+| Auto-reconnect | Done (engine backoff; the Reconnect button in the disconnect dialog respawns an engine with the same settings, `connect.rs`) |
+| Advanced: server authentication level | Done (`engine/connect.rs` `trust_outcome`) |
+| RD Gateway (HTTPS WebSocket/HTTP, RPC-over-HTTP) | Implemented in `engine/gateway.rs` (policy, strict TLS + trust prompt, KDC proxy via gateway); verified against an in-process mock only, no live gateway; smart card logon and the consent notice UI are missing |
+| KDC proxy | `kdcproxyname` and `rdgiskdcproxy` feed the CredSSP Kerberos config (untested live) |
+| Entra ID (RDSAAD) authentication | Not supported |
+| RemoteApp (RAIL) | Engine side in `engine/rail/` (own client state machine, unit and demo tested; no live server handshake observed, `tests/xrdp_rail.rs` does not pass); GUI side wired: `connect.rs` routes `remote_application_mode` to `session/remoteapp.rs`, which pumps engine events into `rail::RailManager` (one GTK window per remote window, shared desktop framebuffer), reuses the trust/credentials dialogs from `session/dialogs.rs` on a status anchor window (also the clipboard owner), and ends the session (Disconnect) when the last window closes. Checked under Xvfb with `rail_probe --demo`; not tried against a Windows host. Server placement is clamped to the monitors, windows capped at 256 |
+| H.264 / AVC420 + AVC444 (EGFX) | Done behind `h264`/`h264-bundled` (`engine/h264.rs`); off without a decoder, `RDSPAN_H264=0` forces off |
+| RemoteFX, RemoteFX Progressive, Planar, ClearCodec (EGFX, no H.264) | Done (decoded by ironrdp-egfx/session) |
+| Load balance info / redirection | Done (`engine/connect.rs`, up to `MAX_REDIRECTS` redirections) |
+| Administrative session, public mode, restricted admin, remote guard | Administrative session: Done. Public mode: parsed and stored only. Restricted admin and remote guard: stored in the settings and the `.rdp` file, the connector lacks the X.224 flags, so the engine only logs a warning |
+| CLI (`/v /f /w /h /multimon /span /admin /public /restrictedAdmin /remoteGuard /prompt /edit /migrate /control /shadow /?`, file.rdp, `rdp://` URIs) | Done (`main.rs`, `uri.rs`, unit tested). `/migrate` exits 0 with a note; `/control` and `/shadow` exit 2 |
+| "Unknown publisher" consent dialog (file or URI with redirections) | Done (`consent_dialog.rs`); "don't ask again" is stored as `trusted_rdp_hosts` in `state.json` |
+| Packaging | `Makefile` (install/uninstall), `data/` (desktop file with `rdp:` handler, icons, MIME, AppStream), CI in `.github/workflows/ci.yml` |
+
+## Known Linux gaps
+
+- EGFX needs a Windows 10/11 or Server 2016+ host; xrdp never opens the channel and uses the classic
+  bitmap path. Not testable here (no Windows host). `RDSPAN_EGFX=0` disables EGFX.
+- Decode errors inside EGFX only drop that surface update (logged), the session continues.
+- Official Cisco libopenh264 2.6.0/2.7.0 only (SHA-256 checked); see `engine/h264.rs` docs.
+- H.264 needs openh264: either dlopen of Cisco's binary (`h264`) or a bundled build
+  (`h264-bundled`). ironrdp-egfx-native is Windows only.
+- Smart card: ironrdp-rdpdr-native has no Linux scard handler; `engine/scard.rs` is our PC/SC backend (pcsc crate, `PcscApi` trait with real and fake implementations).
+- Camera: ironrdp-rdpecam-native is Windows only; we write a V4L2 backend against `CameraBackend`.
+- Serial ports: no backend.
+- RemoteApp: IronRDP has RAIL PDUs only; `engine/rail/` is our client state machine, untested on Windows.
+- NSCodec is not decoded; it must not be advertised.
+
+## Test strategy
+
+Unit tests in `rdspan-core`. Integration: loopback against a local xrdp server (set up
+separately) and against `ironrdp-server`. GUI smoke test under `xvfb-run`.

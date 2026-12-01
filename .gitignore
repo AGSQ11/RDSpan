@@ -1,0 +1,6 @@
+target/
+*.rdp.bak
+.idea/
+.vscode/
+*.swp
+*.orig
