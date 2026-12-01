@@ -57,7 +57,7 @@ case "$ARCH" in
 esac
 
 fetch() { # url dest sha256
-  [ -s "$2" ] || curl -fsSL --retry 3 -o "$2" "$1"
+  [ -s "$2" ] || curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors -o "$2" "$1"
   echo "$3  $2" | sha256sum -c -
 }
 

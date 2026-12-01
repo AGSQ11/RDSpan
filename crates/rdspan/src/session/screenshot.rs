@@ -102,36 +102,70 @@ pub fn timestamp_now() -> String {
     let millis = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_millis());
-    // SAFETY: `time` accepts a null pointer; `localtime_r` writes into the zeroed `tm`.
-    let tm = unsafe {
-        let t = libc::time(std::ptr::null_mut());
-        let mut tm: libc::tm = std::mem::zeroed();
-        libc::localtime_r(&t, &mut tm);
-        tm
+    #[cfg(unix)]
+    let (year, mon, day, hour, min, sec) = {
+        // SAFETY: `time` accepts a null pointer; `localtime_r` writes into the zeroed `tm`.
+        let tm = unsafe {
+            let t = libc::time(std::ptr::null_mut());
+            let mut tm: libc::tm = std::mem::zeroed();
+            libc::localtime_r(&t, &mut tm);
+            tm
+        };
+        (
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        )
     };
-    format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}-{millis:03}",
-        tm.tm_year + 1900,
-        tm.tm_mon + 1,
-        tm.tm_mday,
-        tm.tm_hour,
-        tm.tm_min,
-        tm.tm_sec
-    )
+    // No portable local-time API in std: use UTC (civil-from-days, H. Hinnant).
+    #[cfg(not(unix))]
+    let (year, mon, day, hour, min, sec) = {
+        let secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs()) as i64;
+        let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+        let z = days + 719_468;
+        let era = z.div_euclid(146_097);
+        let doe = z.rem_euclid(146_097);
+        let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        let mp = (5 * doy + 2) / 153;
+        let d = doy - (153 * mp + 2) / 5 + 1;
+        let m = if mp < 10 { mp + 3 } else { mp - 9 };
+        let y = yoe + era * 400 + i64::from(m <= 2);
+        (
+            y as i32,
+            m as i32,
+            d as i32,
+            (rem / 3600) as i32,
+            (rem % 3600 / 60) as i32,
+            (rem % 60) as i32,
+        )
+    };
+    format!("{year:04}{mon:02}{day:02}-{hour:02}{min:02}{sec:02}-{millis:03}")
 }
 
 /// Save `png` under `<pictures>/RDSpan/` (directory mode 0700, file mode 0600) without
 /// overwriting an existing file (a counter is appended on a name clash), returning the path.
 pub fn save_copy(pictures: &Path, host: &str, stamp: &str, png: &[u8]) -> std::io::Result<PathBuf> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 
     let dir = pictures.join("RDSpan");
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    #[cfg(unix)]
+    {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)?;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(&dir)?;
     for n in 0..1000u32 {
         let stamp = if n == 0 {
             stamp.to_owned()
@@ -139,12 +173,11 @@ pub fn save_copy(pictures: &Path, host: &str, stamp: &str, png: &[u8]) -> std::i
             format!("{stamp}-{n}")
         };
         let path = dir.join(file_name(host, &stamp));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&path)
-        {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        match opts.open(&path) {
             Ok(mut f) => {
                 f.write_all(png)?;
                 return Ok(path);
@@ -280,10 +313,13 @@ mod tests {
         let p2 = save_copy(&dir, "h", "20260101-000000", b"y").unwrap();
         assert_ne!(p, p2);
         assert_eq!(std::fs::read(&p).unwrap(), b"x");
-        use std::os::unix::fs::PermissionsExt;
-        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
-        assert_eq!(mode(&p), 0o600);
-        assert_eq!(mode(p.parent().unwrap()), 0o700);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode(&p), 0o600);
+            assert_eq!(mode(p.parent().unwrap()), 0o700);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
