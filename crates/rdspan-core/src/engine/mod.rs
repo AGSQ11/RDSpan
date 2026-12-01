@@ -33,6 +33,10 @@ pub mod gateway;
 pub mod h264;
 pub mod input;
 pub mod rail;
+#[cfg(unix)]
+mod rdpdr;
+#[cfg(not(unix))]
+#[path = "rdpdr_stub.rs"]
 mod rdpdr;
 pub mod reconnect;
 pub mod router;

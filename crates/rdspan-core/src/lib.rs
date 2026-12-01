@@ -6,6 +6,7 @@
 pub mod app_state;
 pub mod credentials;
 pub mod engine;
+pub(crate) mod fsutil;
 pub mod keymap;
 pub mod rdpfile;
 pub mod settings;

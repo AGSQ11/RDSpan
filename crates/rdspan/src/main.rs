@@ -1,5 +1,9 @@
 //! RDSpan: GTK4 Remote Desktop Connection client for Linux.
 
+// Release builds on Windows are GUI-subsystem programs (no console window). Output of
+// `--version` and `--help` still reaches a redirected stdout or a pipe.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 use clap::Parser;

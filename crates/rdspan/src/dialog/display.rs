@@ -87,7 +87,6 @@ impl DisplayTab {
         for i in 0..count {
             scale.add_mark(i as f64, gtk::PositionType::Bottom, None);
         }
-        scale.update_property(&[gtk::accessible::Property::Label("Remote desktop size")]);
         let ends = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         let small = gtk::Label::new(Some("Small"));
         small.add_css_class("dim-label");
@@ -117,7 +116,6 @@ impl DisplayTab {
             "True Color (24 bit)",
             "Highest Quality (32 bit)",
         ]);
-        colors.update_property(&[gtk::accessible::Property::Label("Color depth")]);
         col.append(&colors);
 
         let conn_bar = check("Display the connection _bar when I use the full screen");

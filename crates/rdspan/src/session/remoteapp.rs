@@ -323,18 +323,15 @@ impl Inner {
             // mstsc ends the session when the program cannot start.
             self.anchor.present();
             let me = self.clone();
-            gtk::AlertDialog::builder()
-                .message("Remote Desktop Connection")
-                .detail(msg.as_str())
-                .modal(true)
-                .build()
-                .choose(
-                    Some(&self.anchor),
-                    None::<&gtk::gio::Cancellable>,
-                    move |_| {
-                        me.begin_close();
-                    },
-                );
+            crate::ui_util::alert(
+                Some(&self.anchor),
+                "Remote Desktop Connection",
+                msg.as_str(),
+                &["OK"],
+                0,
+                0,
+                move |_| me.begin_close(),
+            );
         } else if self.window_count() > 0 {
             self.anchor.set_visible(false);
         }

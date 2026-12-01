@@ -156,7 +156,6 @@ impl FileCredentialStore {
     }
 
     fn write(&self, data: &FileData) -> Result<(), CredentialError> {
-        use std::os::unix::fs::OpenOptionsExt;
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
             crate::app_state::ensure_private_dir(dir)?;
         }
@@ -170,11 +169,7 @@ impl FileCredentialStore {
         let tmp = self.path.with_file_name(name);
         let _ = fs::remove_file(&tmp);
         let result = (|| -> std::io::Result<()> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut f = crate::fsutil::private_new_file().open(&tmp)?;
             f.write_all(&json)?;
             f.sync_all()?;
             fs::rename(&tmp, &self.path)
@@ -243,7 +238,7 @@ impl CredentialStore for FileCredentialStore {
 // Secret Service (libsecret)
 // ---------------------------------------------------------------------------
 
-#[cfg(feature = "keyring")]
+#[cfg(all(feature = "keyring", target_os = "linux"))]
 mod secret_service {
     use std::collections::HashMap;
 
@@ -322,7 +317,7 @@ mod secret_service {
     }
 }
 
-#[cfg(feature = "keyring")]
+#[cfg(all(feature = "keyring", target_os = "linux"))]
 pub use secret_service::SecretServiceStore;
 
 /// Store used when there is no Secret Service and no config directory.
@@ -350,11 +345,11 @@ impl CredentialStore for UnavailableStore {
 /// [`CredentialStore::kind`] to tell the user.
 pub fn default_store() -> Box<dyn CredentialStore> {
     static USE_SECRET_SERVICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    #[cfg(feature = "keyring")]
+    #[cfg(all(feature = "keyring", target_os = "linux"))]
     if *USE_SECRET_SERVICE.get_or_init(SecretServiceStore::probe) {
         return Box::new(SecretServiceStore);
     }
-    #[cfg(not(feature = "keyring"))]
+    #[cfg(not(all(feature = "keyring", target_os = "linux")))]
     let _ = &USE_SECRET_SERVICE;
     match FileCredentialStore::at_default_path() {
         Some(f) => Box::new(f),

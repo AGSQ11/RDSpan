@@ -30,3 +30,20 @@ jobs:
         run: |
           desktop-file-validate data/io.github.agsq11.rdspan.desktop
           appstreamcli validate --no-net data/io.github.agsq11.rdspan.metainfo.xml
+
+  # Keeps the Linux-only code gated: the engine library must still compile for Windows.
+  windows-core-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install MinGW
+        run: sudo apt-get update && sudo apt-get install -y gcc-mingw-w64-x86-64
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-core-check
+      - run: cargo check --locked --target x86_64-pc-windows-gnu -p rdspan-core --no-default-features --features h264,smartcard
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc

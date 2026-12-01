@@ -310,6 +310,26 @@ pub fn local_timezone_info() -> TimezoneInfo {
     timezone_from_offset(local_utc_offset_secs(), &name)
 }
 
+#[cfg(windows)]
+fn local_utc_offset_secs() -> i32 {
+    use windows_sys::Win32::System::Time::{GetTimeZoneInformation, TIME_ZONE_INFORMATION};
+    // SAFETY: GetTimeZoneInformation fills the zeroed, correctly sized struct we pass.
+    let (id, tzi) = unsafe {
+        let mut tzi: TIME_ZONE_INFORMATION = std::mem::zeroed();
+        (GetTimeZoneInformation(&raw mut tzi), tzi)
+    };
+    // UTC = local + bias (minutes); the active standard/daylight bias is added on top.
+    // Return codes: 0 unknown, 1 standard, 2 daylight, u32::MAX failure.
+    let active = match id {
+        1 => tzi.StandardBias,
+        2 => tzi.DaylightBias,
+        0 => 0,
+        _ => return 0,
+    };
+    -(tzi.Bias + active) * 60
+}
+
+#[cfg(not(windows))]
 fn local_utc_offset_secs() -> i32 {
     // SAFETY: `time` accepts a null pointer; `localtime_r` writes into our zeroed tm.
     unsafe {

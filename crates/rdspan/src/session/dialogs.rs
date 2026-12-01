@@ -138,12 +138,7 @@ pub fn show_trust_dialog(
         let win = win.clone();
         let summary = certificate_summary(&prompt.host, prompt.der.len(), &prompt.fingerprint);
         view.connect_clicked(move |_| {
-            let dlg = gtk::AlertDialog::builder()
-                .message("Certificate")
-                .detail(summary.as_str())
-                .modal(true)
-                .build();
-            dlg.show(Some(&win));
+            crate::ui_util::message(Some(&win), "Certificate", summary.as_str());
         });
     }
     let finish = {
@@ -256,17 +251,15 @@ pub fn show_disconnected_dialog(
     detail: &str,
     done: impl FnOnce(bool) + 'static,
 ) {
-    let dialog = gtk::AlertDialog::builder()
-        .message("Your remote session has ended")
-        .detail(detail)
-        .buttons(["Reconnect", "Close"])
-        .default_button(0)
-        .cancel_button(1)
-        .modal(true)
-        .build();
-    dialog.choose(Some(parent), None::<&gio::Cancellable>, move |result| {
-        done(matches!(result, Ok(0)));
-    });
+    crate::ui_util::alert(
+        Some(parent),
+        "Your remote session has ended",
+        detail,
+        &["Reconnect", "Close"],
+        0,
+        1,
+        move |choice| done(choice == 0),
+    );
 }
 
 #[cfg(test)]

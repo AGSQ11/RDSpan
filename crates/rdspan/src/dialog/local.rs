@@ -52,9 +52,6 @@ impl LocalTab {
             "On the remote computer",
             "Only when using the full screen",
         ]);
-        keyboard.update_property(&[gtk::accessible::Property::Label(
-            "Apply Windows key combinations",
-        )]);
         kb.append(&keyboard);
         let ex = gtk::Label::new(Some("Example: ALT+TAB"));
         ex.set_xalign(0.0);

@@ -112,7 +112,7 @@ fn load_css() {
         return;
     };
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(include_str!("../resources/style.css"));
+    provider.load_from_data(include_str!("../resources/style.css"));
     gtk::style_context_add_provider_for_display(
         &display,
         &provider,
@@ -173,12 +173,11 @@ fn open_connection(app: &gtk::Application, cli: &CliArgs) {
     }
     dialog.present();
     if let Some(err) = &startup.file_error {
-        gtk::AlertDialog::builder()
-            .message("Cannot open the connection settings")
-            .detail(err.as_str())
-            .modal(true)
-            .build()
-            .show(Some(dialog.window()));
+        crate::ui_util::message(
+            Some(dialog.window().upcast_ref()),
+            "Cannot open the connection settings",
+            err.as_str(),
+        );
     }
 }
 

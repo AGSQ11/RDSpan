@@ -456,47 +456,84 @@ impl ConnectionDialog {
         }
     }
 
-    fn rdp_file_dialog(title: &str) -> gtk::FileDialog {
+    /// Modal `.rdp` file chooser; `done` gets the chosen path (never on cancel).
+    ///
+    /// `FileChooserNative` is deprecated since GTK 4.10 (`FileDialog` replaces it) but
+    /// `FileDialog` needs GTK 4.10 and the AppImage targets GTK 4.6.
+    #[allow(deprecated)]
+    fn choose_rdp_file(
+        parent: &gtk::Window,
+        title: &str,
+        action: gtk::FileChooserAction,
+        initial_name: Option<&str>,
+        done: impl FnOnce(PathBuf) + 'static,
+    ) {
         let filter = gtk::FileFilter::new();
         filter.set_name(Some("RDP files (*.rdp)"));
         filter.add_pattern("*.rdp");
-        let filters = gio::ListStore::new::<gtk::FileFilter>();
-        filters.append(&filter);
-        gtk::FileDialog::builder()
-            .title(title)
-            .modal(true)
-            .filters(&filters)
-            .default_filter(&filter)
-            .build()
+        let accept = if action == gtk::FileChooserAction::Save {
+            "_Save"
+        } else {
+            "_Open"
+        };
+        let native = gtk::FileChooserNative::new(
+            Some(title),
+            Some(parent),
+            action,
+            Some(accept),
+            Some("_Cancel"),
+        );
+        native.set_modal(true);
+        native.add_filter(&filter);
+        native.set_filter(&filter);
+        if let Some(n) = initial_name {
+            native.set_current_name(n);
+        }
+        // The native dialog must outlive this function; the handler drops it.
+        let keep: Rc<RefCell<Option<gtk::FileChooserNative>>> =
+            Rc::new(RefCell::new(Some(native.clone())));
+        let done = RefCell::new(Some(done));
+        native.connect_response(move |n, r| {
+            let path = (r == gtk::ResponseType::Accept)
+                .then(|| n.file().and_then(|f| f.path()))
+                .flatten();
+            n.destroy();
+            keep.borrow_mut().take();
+            if let (Some(p), Some(f)) = (path, done.borrow_mut().take()) {
+                f(p);
+            }
+        });
+        native.show();
     }
 
     fn save_as(self: &Rc<Self>) {
-        let dialog = Self::rdp_file_dialog("Save As");
-        dialog.set_initial_name(Some("Default.rdp"));
         let this = self.clone();
-        dialog.save(Some(&self.window), gio::Cancellable::NONE, move |res| {
-            let Some(mut path) = res.ok().and_then(|f| f.path()) else {
-                return;
-            };
-            if path.extension().is_none() {
-                path.set_extension("rdp");
-            }
-            match files::save(&this.current_settings(), &path) {
-                Ok(()) => this.set_current_path(path),
-                Err(e) => this.report("Cannot save the connection settings", &e),
-            }
-        });
+        Self::choose_rdp_file(
+            self.window.upcast_ref(),
+            "Save As",
+            gtk::FileChooserAction::Save,
+            Some("Default.rdp"),
+            move |mut path| {
+                if path.extension().is_none() {
+                    path.set_extension("rdp");
+                }
+                match files::save(&this.current_settings(), &path) {
+                    Ok(()) => this.set_current_path(path),
+                    Err(e) => this.report("Cannot save the connection settings", &e),
+                }
+            },
+        );
     }
 
     fn open(self: &Rc<Self>) {
-        let dialog = Self::rdp_file_dialog("Open");
         let this = self.clone();
-        dialog.open(Some(&self.window), gio::Cancellable::NONE, move |res| {
-            let Some(path) = res.ok().and_then(|f| f.path()) else {
-                return;
-            };
-            this.load_file(path);
-        });
+        Self::choose_rdp_file(
+            self.window.upcast_ref(),
+            "Open",
+            gtk::FileChooserAction::Open,
+            None,
+            move |path| this.load_file(path),
+        );
     }
 
     /// Load an `.rdp` file into the dialog, reporting errors in a message box.

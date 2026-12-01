@@ -149,6 +149,7 @@ pub fn parse_etc_default_keyboard(content: &str) -> Option<String> {
 }
 
 /// Run a command with a 1 second timeout, returning stdout on success.
+#[cfg(unix)]
 fn run_with_timeout(program: &str, args: &[&str]) -> Option<String> {
     use std::io::Read;
     use std::process::{Command, Stdio};
@@ -182,7 +183,15 @@ fn run_with_timeout(program: &str, args: &[&str]) -> Option<String> {
     Some(out)
 }
 
+/// Windows: not detected yet; the engine falls back to US.
+// TODO: query the user's active layout (GetKeyboardLayout / the user's default KLID).
+#[cfg(not(unix))]
+fn system_layout() -> Option<String> {
+    None
+}
+
 /// Layout from the desktop session / system configuration (slow: runs helpers).
+#[cfg(unix)]
 fn system_layout() -> Option<String> {
     for key in ["mru-sources", "sources"] {
         if let Some(l) = run_with_timeout(

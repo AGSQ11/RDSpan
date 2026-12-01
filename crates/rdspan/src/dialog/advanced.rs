@@ -43,9 +43,6 @@ impl AdvancedTab {
         ));
         body.append(&hint_label("If server authentication fails:"));
         let auth = dropdown(&["Connect and don't warn me", "Warn me", "Do not connect"]);
-        auth.update_property(&[gtk::accessible::Property::Label(
-            "If server authentication fails",
-        )]);
         body.append(&auth);
 
         let (gw_frame, gw) = section("Connect from anywhere");

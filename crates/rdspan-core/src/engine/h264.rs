@@ -48,10 +48,21 @@ pub fn disabled_by_env() -> bool {
 }
 
 /// Library file names tried in each directory, newest first.
+#[cfg(not(windows))]
 const LIB_NAMES: [&str; 3] = ["libopenh264.so.8", "libopenh264.so.7", "libopenh264.so"];
+/// Cisco's Windows release names (`openh264-2.7.0-win64.dll`), then a plain name.
+#[cfg(windows)]
+const LIB_NAMES: [&str; 3] = [
+    "openh264-2.7.0-win64.dll",
+    "openh264-2.6.0-win64.dll",
+    "openh264.dll",
+];
 
 /// System directories searched for `libopenh264` (distro packages, the Fedora/Cisco
 /// repository and the Flatpak `org.freedesktop.Platform.openh264` extension).
+#[cfg(windows)]
+const SYSTEM_DIRS: [&str; 0] = [];
+#[cfg(not(windows))]
 const SYSTEM_DIRS: [&str; 7] = [
     "/usr/lib64",
     "/usr/lib/x86_64-linux-gnu",
@@ -101,7 +112,11 @@ pub fn existing_unique_candidates() -> Vec<PathBuf> {
 fn candidate_paths_from(data_dir: Option<PathBuf>) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(d) = data_dir {
-        out.push(d.join("rdspan").join("libopenh264.so"));
+        out.push(d.join("rdspan").join(if cfg!(windows) {
+            "openh264.dll"
+        } else {
+            "libopenh264.so"
+        }));
     }
     for dir in SYSTEM_DIRS {
         for name in LIB_NAMES {

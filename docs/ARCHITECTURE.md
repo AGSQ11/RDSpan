@@ -10,7 +10,7 @@ tabs and options, the same `.rdp` files, native GTK4 look, Wayland and X11.
 - **Own engine on ironrdp-connector 0.12 / ironrdp-session 0.13, not ironrdp-client 0.1.**
   ironrdp-client has a Linux clipboard stub, a no-op rdpdr, TLS verification off, and
   version pins that block the Linux native backends (cliprdr-native, rdpdr-native).
-- **GTK4 (min 4.12).** Native Wayland/X11, `inhibit_system_shortcuts` for Windows-key capture,
+- **GTK4 (min 4.6).** The code uses `MessageDialog` and `FileChooserNative` (deprecated since 4.10, `#[allow(deprecated)]` at the two helpers) instead of `AlertDialog`/`FileDialog`, so that the AppImage can be built on Ubuntu 22.04. Native Wayland/X11, `inhibit_system_shortcuts` for Windows-key capture,
   native clipboard, HiDPI, file chooser portal.
 - **rustls with `CertificateValidation::Strict` plus a trust callback.** The ironrdp-tls
   callback only works with rustls; trust decisions go to the UI as `TrustRequest`.

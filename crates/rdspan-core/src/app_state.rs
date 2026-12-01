@@ -64,16 +64,11 @@ pub struct AppState {
 /// directory this call created or whose final component is `rdspan`; an
 /// arbitrary pre-existing directory (for example `/tmp`) is never chmod-ed.
 pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
     let existed = dir.exists();
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
     if !existed || dir.file_name().is_some_and(|n| n == "rdspan") {
-        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+        return crate::fsutil::mkdir_private(dir);
     }
-    Ok(())
+    fs::create_dir_all(dir)
 }
 
 /// `$XDG_CONFIG_HOME/rdspan/state.json`, if a config directory exists.

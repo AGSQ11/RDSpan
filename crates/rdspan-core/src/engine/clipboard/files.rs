@@ -175,9 +175,24 @@ fn hex(b: u8) -> Option<u8> {
 
 /// `file://` URI for an absolute path (percent-encoded).
 pub fn path_to_uri(path: &Path) -> String {
-    use std::os::unix::ffi::OsStrExt;
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    // Windows: `C:\a b` becomes `/C:/a b` (`file:///C:/a%20b`).
+    #[cfg(not(unix))]
+    let bytes = {
+        let p = path.to_string_lossy().replace('\\', "/");
+        let p = if p.starts_with('/') {
+            p
+        } else {
+            format!("/{p}")
+        };
+        p.into_bytes()
+    };
     let mut s = String::from("file://");
-    for &b in path.as_os_str().as_bytes() {
+    for &b in &bytes {
         if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
             s.push(char::from(b));
         } else {
@@ -189,7 +204,6 @@ pub fn path_to_uri(path: &Path) -> String {
 
 /// Absolute path of a `file://` URI (`localhost` host allowed); `None` for other schemes.
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
     let rest = uri.strip_prefix("file://")?;
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
     if !rest.starts_with('/') {
@@ -209,7 +223,23 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
-    Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+    #[cfg(not(unix))]
+    {
+        // `/C:/a` -> `C:/a`.
+        let s = String::from_utf8_lossy(&out).into_owned();
+        let b = s.as_bytes();
+        let s = if b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' {
+            s[1..].to_owned()
+        } else {
+            s
+        };
+        Some(PathBuf::from(s))
+    }
 }
 
 /// Parse a `text/uri-list` payload (comments and non-file URIs ignored).
@@ -261,7 +291,6 @@ pub fn create_unique(
     path: &Path,
     used: &mut std::collections::HashSet<PathBuf>,
 ) -> std::io::Result<(fs::File, PathBuf)> {
-    use std::os::unix::fs::OpenOptionsExt;
     for n in 1..10_000u32 {
         let cand = if n == 1 {
             path.to_path_buf()
@@ -271,12 +300,7 @@ pub fn create_unique(
         if used.contains(&cand) {
             continue;
         }
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(&cand)
-        {
+        match crate::fsutil::private_new_file().open(&cand) {
             Ok(f) => {
                 used.insert(cand.clone());
                 return Ok((f, cand));

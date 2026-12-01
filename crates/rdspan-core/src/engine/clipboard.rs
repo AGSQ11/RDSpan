@@ -277,15 +277,7 @@ pub fn attach(connector: &mut ClientConnector, ctx: &EngineContext) {
     connector.attach_static_channel(Cliprdr::new(Box::new(ProxyBackend::new(ctx.clone()))));
 }
 
-/// Create `path` (and parents) with mode 0700.
-fn mkdir_private(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(path)?;
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
-}
+use crate::fsutil::mkdir_private;
 
 impl ProxyBackend {
     /// Create the backend; must run inside a tokio runtime to forward events.

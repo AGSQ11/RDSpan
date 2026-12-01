@@ -14,7 +14,7 @@ use rdspan_core::settings::{
 
 use super::mapping::{
     GatewayChoice, MountInfo, drives_from_selection, gateway_choice, gateway_settings, keep_or,
-    parse_mounts, selection_from_drives,
+    selection_from_drives,
 };
 use crate::ui_util::{check, dropdown, hint_label, mnemonic_label, modal_dialog, section};
 
@@ -147,6 +147,29 @@ fn mount_label(m: &MountInfo) -> String {
     }
 }
 
+/// Redirectable local storage: `/proc/mounts` on Linux.
+#[cfg(target_os = "linux")]
+fn local_mounts() -> Vec<MountInfo> {
+    std::fs::read_to_string("/proc/mounts")
+        .map(|c| super::mapping::parse_mounts(&c))
+        .unwrap_or_default()
+}
+
+/// Redirectable local storage elsewhere: the existing drive letters `A:\` to `Z:\`
+/// (Windows; on other systems nothing is found).
+#[cfg(not(target_os = "linux"))]
+fn local_mounts() -> Vec<MountInfo> {
+    ('A'..='Z')
+        .map(|l| format!("{l}:\\"))
+        .filter(|p| std::fs::read_dir(p).is_ok())
+        .map(|path| MountInfo {
+            path,
+            device: String::new(),
+            fstype: String::new(),
+        })
+        .collect()
+}
+
 /// "Local devices and resources" detail dialog (the "More..." button).
 pub fn more_dialog(parent: &gtk::Window, state: State) {
     let base = state.borrow().clone();
@@ -161,9 +184,7 @@ pub fn more_dialog(parent: &gtk::Window, state: State) {
 
     // Drives: real mounts plus any configured path that is not mounted here.
     let (selected, dyn_drives, all) = selection_from_drives(&base.drives_to_redirect);
-    let mut mounts = std::fs::read_to_string("/proc/mounts")
-        .map(|c| parse_mounts(&c))
-        .unwrap_or_default();
+    let mut mounts = local_mounts();
     for p in &selected {
         if !mounts.iter().any(|m| &m.path == p) {
             mounts.push(MountInfo {

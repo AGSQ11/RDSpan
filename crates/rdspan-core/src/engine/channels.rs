@@ -71,6 +71,7 @@ pub struct EngineContext {
     /// Whether the EGFX graphics pipeline is offered to the server.
     pub egfx: bool,
     /// Devices to redirect over RDPDR, discovered by `rdpdr::prepare` before connecting.
+    #[cfg_attr(not(unix), allow(dead_code))]
     pub(crate) rdpdr: Arc<super::rdpdr::RdpdrPlan>,
     /// Local monitors for the initial multi monitor layout (empty: single monitor).
     pub monitors: Arc<Vec<crate::settings::MonitorSpec>>,

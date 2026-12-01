@@ -122,7 +122,7 @@ fn install_css() {
         return;
     };
     let provider = gtk::CssProvider::new();
-    provider.load_from_string(CSS);
+    provider.load_from_data(CSS);
     gtk::style_context_add_provider_for_display(
         &display,
         &provider,

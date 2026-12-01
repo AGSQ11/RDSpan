@@ -83,7 +83,6 @@ impl ExperienceTab {
             "LAN (10 Mbps or higher)",
             "Detect connection quality automatically",
         ]);
-        speed.update_property(&[gtk::accessible::Property::Label("Connection speed")]);
         body.append(&speed);
         body.append(&hint_label("Allow the following:"));
         let checks = Checks {

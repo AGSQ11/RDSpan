@@ -17,7 +17,7 @@ User guide: [docs/USAGE.md](docs/USAGE.md). Design record: [docs/ARCHITECTURE.md
 
 ## Install
 
-Rust 1.94 or newer, GTK 4.12 or newer.
+Rust 1.94 or newer, GTK 4.6 or newer (Ubuntu 22.04 has 4.6; newer GTK dialog APIs are not used).
 
 Ubuntu / Debian:
 
@@ -57,6 +57,40 @@ Cargo features of crate `rdspan`:
 | `gateway-smartcard` | no | Smart card sign-in to an RD Gateway |
 
 Example: `make FEATURES=usb,h264-bundled`.
+
+## Install from releases
+
+Every tagged version has a [GitHub release](https://github.com/agsq11/RDSpan/releases)
+with these files (`SHA256SUMS` lists their checksums):
+
+| File | For |
+|---|---|
+| `rdspan-<version>-x86_64.AppImage` | Linux x86_64, self-contained |
+| `rdspan-<version>-aarch64.AppImage` | Linux arm64 (best effort, may be missing) |
+| `rdspan-<version>-linux-<arch>.tar.gz` | Bare binary plus desktop file, icons, MIME type and AppStream data; unpack into a prefix |
+| `rdspan-<version>-windows-x86_64.zip` | Windows 10 1809 or newer, 64-bit |
+
+Linux AppImage:
+
+    chmod +x rdspan-0.1.0-x86_64.AppImage
+    ./rdspan-0.1.0-x86_64.AppImage /v:host
+
+It bundles GTK 4 and its data. It needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12,
+Fedora 36 and later or anything newer. If FUSE 2 is missing, run it with
+`--appimage-extract-and-run`. The AppImage lets GTK use X11 first and Wayland as the
+fallback (`GDK_BACKEND=x11,wayland`); set `RDSPAN_GDK_BACKEND=wayland` or `=x11` to force one.
+
+Windows: unzip the archive anywhere and run `bin\rdspan.exe` (the GTK DLLs and data sit
+next to it, so keep the folder together). The Windows build keeps saved passwords in a
+base64-encoded (not encrypted) file under `%APPDATA%\rdspan`, not in the Windows credential
+store (see Security). It does not
+redirect drives, printers or smart cards yet, does not detect the keyboard layout (US) and
+does not place RemoteApp windows. Everything else uses the same engine as on Linux.
+Windows builds are new and less tested than the Linux build.
+
+`pcscd` and `libopenh264` are still run-time options as described below; on Windows,
+H.264 looks for Cisco's `openh264-2.7.0-win64.dll` (or `openh264.dll`) in
+`%APPDATA%\rdspan` or at `RDSPAN_OPENH264_PATH`.
 
 ## Run-time dependencies
 
@@ -229,6 +263,29 @@ variable:
 
 They expect the xrdp test setup in `/home/user/testinfra` (outside the repository; see `crates/rdspan-core/tests/common/mod.rs`).
 Lint: `make check` (fmt, clippy with `-D warnings`, tests).
+
+## Releasing
+
+1. Set the workspace version in `Cargo.toml` (`[workspace.package] version`), update
+   `Cargo.lock` (`cargo check`), merge to `main`.
+2. Tag and push: `git tag vX.Y.Z && git push origin vX.Y.Z`. The tag must equal the
+   Cargo version with a `v` in front; the `Release` workflow stops at once when
+   `cargo metadata` reports a different version.
+3. The workflow builds the AppImage and tarball (Ubuntu 22.04, glibc 2.35 floor, checked),
+   the arm64 variant (best effort) and the Windows zip, runs `--version` smoke tests,
+   writes `SHA256SUMS` and creates the GitHub release with generated notes. Tags with a
+   suffix (`v0.2.0-rc.1`, `-beta.1`) are marked as pre-releases.
+4. File names use the tag (`rdspan-0.2.0-...`). Re-running the workflow for a tag
+   replaces the assets of its release.
+
+Before the first tag, run the workflow manually with the `snapshot` input to exercise the
+Windows build and the AppImage steps, which have not been run on GitHub yet.
+
+A manual run of the workflow (Actions, Release, Run workflow) with the tag `snapshot`
+rebuilds the rolling `snapshot` pre-release from the chosen branch. The packaging steps can
+be tried locally with `scripts/package-linux.sh VERSION x86_64` (needs the build packages
+and `GLIBC_REPORT_ONLY=1` on a newer distribution) and, in an MSYS2 UCRT64 shell,
+`scripts/package-windows.sh VERSION`.
 
 ## License
 

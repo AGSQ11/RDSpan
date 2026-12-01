@@ -215,7 +215,6 @@ impl TrustStore {
     }
 
     fn write_lines(&self, lines: &[String]) -> Result<(), TrustError> {
-        use std::os::unix::fs::OpenOptionsExt;
         let path = self.path.as_ref().ok_or(TrustError::Unavailable)?;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             crate::app_state::ensure_private_dir(dir)?;
@@ -230,11 +229,7 @@ impl TrustStore {
         let tmp = path.with_file_name(name);
         let _ = fs::remove_file(&tmp);
         let result = (|| -> std::io::Result<()> {
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&tmp)?;
+            let mut f = crate::fsutil::private_new_file().open(&tmp)?;
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
             fs::rename(&tmp, path)

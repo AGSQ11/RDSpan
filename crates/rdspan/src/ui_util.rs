@@ -196,14 +196,51 @@ pub fn modal_dialog(
     win
 }
 
+/// Modal message box with the given buttons. `done` receives the index of the button
+/// pressed; Esc or closing the window counts as button `cancel`. `default` is activated by
+/// Enter.
+///
+/// `gtk::MessageDialog` is deprecated since GTK 4.10 (`AlertDialog` replaces it), but the
+/// replacement needs GTK 4.10 and the AppImage targets Ubuntu 22.04 (GTK 4.6).
+#[allow(deprecated)]
+pub fn alert(
+    parent: Option<&gtk::Window>,
+    text: &str,
+    detail: &str,
+    buttons: &[&str],
+    default: usize,
+    cancel: usize,
+    done: impl FnOnce(usize) + 'static,
+) {
+    let d = gtk::MessageDialog::builder()
+        .modal(true)
+        .message_type(gtk::MessageType::Other)
+        .buttons(gtk::ButtonsType::None)
+        .text(text)
+        .secondary_text(detail)
+        .build();
+    d.set_transient_for(parent);
+    for (i, b) in buttons.iter().enumerate() {
+        d.add_button(b, gtk::ResponseType::Other(i as u16));
+    }
+    d.set_default_response(gtk::ResponseType::Other(default as u16));
+    let done = RefCell::new(Some(done));
+    d.connect_response(move |d, r| {
+        let idx = match r {
+            gtk::ResponseType::Other(i) => usize::from(i),
+            _ => cancel,
+        };
+        d.destroy();
+        if let Some(f) = done.borrow_mut().take() {
+            f(idx);
+        }
+    });
+    d.present();
+}
+
 /// Show a simple message with an OK button.
 pub fn message(parent: Option<&gtk::Window>, text: &str, detail: &str) {
-    let d = gtk::AlertDialog::builder()
-        .message(text)
-        .detail(detail)
-        .modal(true)
-        .build();
-    d.show(parent);
+    alert(parent, text, detail, &["OK"], 0, 0, |_| {});
 }
 
 #[cfg(test)]
