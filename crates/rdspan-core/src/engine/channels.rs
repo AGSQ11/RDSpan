@@ -121,7 +121,10 @@ impl GfxLogHandler {
 
 impl GraphicsPipelineHandler for GfxLogHandler {
     fn on_bitmap_updated(&mut self, update: &ironrdp_egfx::client::BitmapUpdate) {
-        // Progressive tiles are reported as `Uncompressed`; `on_wire_to_surface2` counts them.
+        // ironrdp-egfx reports decoded RFX Progressive tiles as `Uncompressed` (it hands
+        // over RGBA), indistinguishable here from a genuine WireToSurface1 uncompressed
+        // update. `on_wire_to_surface2` counts Progressive, so skipping `Uncompressed`
+        // avoids double counting; genuine uncompressed updates go uncounted.
         if !matches!(update.codec_id, Codec1Type::Uncompressed) {
             self.note_codec(codec_name(update.codec_id));
         }
