@@ -28,6 +28,11 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.0.0" date="2026-12-01">
+      <description>
+        <p>First release: full mstsc-style client with clipboard, drives, printers, smart cards, audio, RD Gateway, RemoteApp, multi-monitor, H.264.</p>
+      </description>
+    </release>
     <release version="0.1.0" date="2026-12-01"/>
   </releases>
 </component>

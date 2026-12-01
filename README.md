@@ -72,8 +72,8 @@ with these files (`SHA256SUMS` lists their checksums):
 
 Linux AppImage:
 
-    chmod +x rdspan-0.1.0-x86_64.AppImage
-    ./rdspan-0.1.0-x86_64.AppImage /v:host
+    chmod +x rdspan-1.0.0-x86_64.AppImage
+    ./rdspan-1.0.0-x86_64.AppImage /v:host
 
 It bundles GTK 4 and its data. It needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12,
 Fedora 36 and later or anything newer. If FUSE 2 is missing, run it with
