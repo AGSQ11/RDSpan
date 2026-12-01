@@ -405,6 +405,7 @@ impl ConnectionDialog {
     async fn resolve_and_connect(self: &Rc<Self>, mut settings: ConnectionSettings, auto: bool) {
         let mut creds = None;
         if !settings.prompt_for_credentials
+            && PersistencePolicy::new(settings.public_mode).use_saved_credentials()
             && let Some(pw) = lookup_password(&settings).await
         {
             let (domain, username) = identity(&settings);
@@ -554,7 +555,7 @@ impl ConnectionDialog {
 
     /// Remember the file that Save writes to (also recorded in the app state).
     pub fn set_current_path(&self, path: PathBuf) {
-        {
+        if PersistencePolicy::new(self.state.borrow().public_mode).save_last_path() {
             let mut st = self.app_state.borrow_mut();
             st.last_settings_path = Some(path.clone());
             if let Err(e) = st.save() {

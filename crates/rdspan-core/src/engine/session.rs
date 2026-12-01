@@ -2,10 +2,12 @@
 
 use std::time::Duration;
 
+use ironrdp_connector::Sequence as _;
 use ironrdp_connector::connection_activation::ConnectionActivationState;
 use ironrdp_core::WriteBuf;
 use ironrdp_displaycontrol::pdu::{DisplayControlMonitorLayout, MonitorLayoutEntry};
 use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_pdu::Action;
 use ironrdp_pdu::geometry::InclusiveRectangle;
 use ironrdp_pdu::rdp::capability_sets::InputFlags;
 use ironrdp_pdu::rdp::headers::ShareDataPdu;
@@ -17,7 +19,7 @@ use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{
     ActiveStage, ActiveStageBuilder, ActiveStageOutput, GracefulDisconnectReason,
 };
-use ironrdp_tokio::{FramedWrite, single_sequence_step_read, split_tokio_framed};
+use ironrdp_tokio::{FramedWrite, split_tokio_framed};
 use tokio::io::{ReadHalf, WriteHalf};
 use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::Instant;
@@ -897,9 +899,34 @@ impl Active<'_> {
         let mut seq = self.factory.create();
         let mut buf = WriteBuf::new();
         loop {
-            let written = single_sequence_step_read(reader, &mut seq, &mut buf)
-                .await
-                .map_err(|e| format!("reactivation: {}", e.report()))?;
+            buf.clear();
+            let written = if let Some(hint) = seq.next_pdu_hint() {
+                let pdu = reader
+                    .read_by_hint(hint)
+                    .await
+                    .map_err(|e| format!("reactivation: read frame: {e}"))?;
+                // Servers (FreeRDP shadow) open dynamic channels right after the first
+                // activation, so drdynvc/static channel data can arrive between the
+                // Demand Active and the finalization PDUs. The connector only understands
+                // the I/O channel; give everything else to the active stage.
+                if is_other_channel_pdu(&pdu, seq.io_channel_id()) {
+                    trace!(len = pdu.len(), "channel data during reactivation");
+                    let outs = self
+                        .stage
+                        .process(&mut self.image, Action::X224, &pdu, reader.last_read_at())
+                        .map_err(|e| format!("reactivation: {}", e.report()))?;
+                    for o in outs {
+                        if let ActiveStageOutput::ResponseFrame(f) = o {
+                            self.write(&f).await?;
+                        }
+                    }
+                    continue;
+                }
+                seq.step(&pdu, reader.last_read_at(), &mut buf)
+            } else {
+                seq.step_no_input(&mut buf)
+            }
+            .map_err(|e| format!("reactivation: {}", e.report()))?;
             if written.size().is_some() {
                 let bytes = buf.filled().to_vec();
                 self.write(&bytes).await?;
@@ -1004,6 +1031,17 @@ impl Active<'_> {
             let _ = tokio::time::timeout(SHUTDOWN_WRITE, self.write(&bytes)).await;
         }
     }
+}
+
+/// True when `pdu` is an MCS Send Data Indication on a channel other than the I/O
+/// channel (a static or dynamic virtual channel), which the connector cannot consume.
+fn is_other_channel_pdu(pdu: &[u8], io_channel_id: u16) -> bool {
+    use ironrdp_pdu::mcs::McsMessage;
+    use ironrdp_pdu::x224::X224;
+    matches!(
+        ironrdp_core::decode::<X224<McsMessage<'_>>>(pdu),
+        Ok(X224(McsMessage::SendDataIndication(m))) if m.channel_id != io_channel_id
+    )
 }
 
 #[cfg(test)]

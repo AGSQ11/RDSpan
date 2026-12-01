@@ -67,10 +67,9 @@ pub fn texture(w: u32, h: u32, rgba: &[u8]) -> Option<gdk::MemoryTexture> {
     ))
 }
 
-/// PNG bytes for tightly packed RGBA pixels.
-pub fn encode_png(w: u32, h: u32, rgba: &[u8]) -> Option<Vec<u8>> {
-    let tex = texture(w, h, rgba)?;
-    Some(tex.save_to_png_bytes().to_vec())
+/// PNG bytes of a texture.
+pub fn png_bytes(tex: &gdk::MemoryTexture) -> Vec<u8> {
+    tex.save_to_png_bytes().to_vec()
 }
 
 /// Replace characters that are unsafe in a file name.
@@ -98,8 +97,11 @@ pub fn file_name(host: &str, stamp: &str) -> String {
     format!("{}-{stamp}.png", sanitize_host(host))
 }
 
-/// Local time as `YYYYMMDD-HHMMSS`.
+/// Local time as `YYYYMMDD-HHMMSS-mmm`.
 pub fn timestamp_now() -> String {
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_millis());
     // SAFETY: `time` accepts a null pointer; `localtime_r` writes into the zeroed `tm`.
     let tm = unsafe {
         let t = libc::time(std::ptr::null_mut());
@@ -108,7 +110,7 @@ pub fn timestamp_now() -> String {
         tm
     };
     format!(
-        "{:04}{:02}{:02}-{:02}{:02}{:02}",
+        "{:04}{:02}{:02}-{:02}{:02}{:02}-{millis:03}",
         tm.tm_year + 1900,
         tm.tm_mon + 1,
         tm.tm_mday,
@@ -118,29 +120,68 @@ pub fn timestamp_now() -> String {
     )
 }
 
-/// Save `png` under `<pictures>/RDSpan/`, returning the path.
+/// Save `png` under `<pictures>/RDSpan/` (directory mode 0700, file mode 0600) without
+/// overwriting an existing file (a counter is appended on a name clash), returning the path.
 pub fn save_copy(pictures: &Path, host: &str, stamp: &str, png: &[u8]) -> std::io::Result<PathBuf> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+
     let dir = pictures.join("RDSpan");
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(file_name(host, stamp));
-    std::fs::write(&path, png)?;
-    Ok(path)
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    for n in 0..1000u32 {
+        let stamp = if n == 0 {
+            stamp.to_owned()
+        } else {
+            format!("{stamp}-{n}")
+        };
+        let path = dir.join(file_name(host, &stamp));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(png)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "too many screenshots with the same name",
+    ))
 }
 
-/// Put the picture on `display`'s clipboard and save a PNG copy. Returns whether the
-/// clipboard was set.
-pub fn copy(display: &gdk::Display, host: &str, w: u32, h: u32, rgba: &[u8]) -> bool {
-    let Some(tex) = texture(w, h, rgba) else {
+/// A texture handed to the worker thread that writes the PNG copy.
+struct SendTexture(gdk::MemoryTexture);
+// SAFETY: a GdkTexture is immutable after creation and documented as usable from any
+// thread (its reference count is atomic); the worker only calls `save_to_png_bytes`.
+unsafe impl Send for SendTexture {}
+
+/// Put the picture on `display`'s clipboard. With `save`, a PNG copy is encoded and
+/// written on a worker thread from the same texture. Returns whether the clipboard was set.
+pub fn copy(display: &gdk::Display, host: &str, w: u32, h: u32, rgba: Vec<u8>, save: bool) -> bool {
+    let Some(tex) = texture(w, h, &rgba) else {
         return false;
     };
+    drop(rgba);
     display.clipboard().set_texture(&tex);
-    if let Some(dir) = rdspan_core::app_state::pictures_dir()
-        && let Some(png) = encode_png(w, h, rgba)
-    {
-        match save_copy(&dir, host, &timestamp_now(), &png) {
-            Ok(p) => tracing::info!(path = %p.display(), "screenshot saved"),
-            Err(e) => tracing::warn!("cannot save the screenshot copy: {e}"),
-        }
+    if save && let Some(dir) = rdspan_core::app_state::pictures_dir() {
+        let (host, stamp, tex) = (host.to_owned(), timestamp_now(), SendTexture(tex));
+        gtk::gio::spawn_blocking(move || {
+            let png = png_bytes(&tex.0);
+            match save_copy(&dir, &host, &stamp, &png) {
+                Ok(p) => tracing::info!(path = %p.display(), "screenshot saved"),
+                Err(e) => tracing::warn!("cannot save the screenshot copy: {e}"),
+            }
+        });
     }
     true
 }
@@ -211,12 +252,12 @@ mod tests {
             },
         )
         .unwrap();
-        let png = encode_png(3, 2, &rgba).unwrap();
+        let png = png_bytes(&texture(3, 2, &rgba).unwrap());
         assert_eq!(&png[..8], b"\x89PNG\r\n\x1a\n");
         // IHDR width and height.
         assert_eq!(&png[16..24], &[0, 0, 0, 3, 0, 0, 0, 2]);
-        assert!(encode_png(3, 3, &rgba).is_none());
-        assert!(encode_png(0, 2, &[]).is_none());
+        assert!(texture(3, 3, &rgba).is_none());
+        assert!(texture(0, 2, &[]).is_none());
     }
 
     #[test]
@@ -230,11 +271,19 @@ mod tests {
             file_name("a/b", "20260101-101010"),
             "a_b-20260101-101010.png"
         );
-        assert_eq!(timestamp_now().len(), 15);
+        assert_eq!(timestamp_now().len(), 19);
         let dir = std::env::temp_dir().join(format!("rdspan-shot-{}", std::process::id()));
         let p = save_copy(&dir, "h", "20260101-000000", b"x").unwrap();
         assert!(p.ends_with("RDSpan/h-20260101-000000.png"));
         assert_eq!(std::fs::read(&p).unwrap(), b"x");
+        // Same name again: no overwrite.
+        let p2 = save_copy(&dir, "h", "20260101-000000", b"y").unwrap();
+        assert_ne!(p, p2);
+        assert_eq!(std::fs::read(&p).unwrap(), b"x");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&p), 0o600);
+        assert_eq!(mode(p.parent().unwrap()), 0o700);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

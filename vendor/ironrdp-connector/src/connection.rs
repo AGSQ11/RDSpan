@@ -1995,6 +1995,12 @@ fn monitor_extended_layout(config: &Config) -> Option<gcc::ClientMonitorExtended
     Some(extended.clone())
 }
 
+/// Client Info flags the connector would send for `config` (RDSpan local patch, for tests).
+pub fn client_info_flags(config: &Config) -> ironrdp_pdu::rdp::client_info::ClientInfoFlags {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    create_client_info_pdu(config, &addr, None, None, false).client_info.flags
+}
+
 fn create_client_info_pdu(
     config: &Config,
     client_addr: &SocketAddr,

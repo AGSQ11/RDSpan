@@ -62,6 +62,20 @@ impl WinPos {
         self.show_cmd == SHOW_MAXIMIZED
     }
 
+    /// Whether a window of this placement keeps at least 64x64 px on some monitor
+    /// (`monitors` are `(x, y, w, h)` in logical pixels; none known means visible).
+    pub fn visible_on(&self, monitors: &[(i32, i32, i32, i32)]) -> bool {
+        let Some((w, h)) = self.size() else {
+            return false;
+        };
+        monitors.is_empty()
+            || monitors.iter().any(|&(mx, my, mw, mh)| {
+                let ow = (self.left + w).min(mx + mw) - self.left.max(mx);
+                let oh = (self.top + h).min(my + mh) - self.top.max(my);
+                ow >= 64 && oh >= 64
+            })
+    }
+
     /// Placement to save when a session closes. `size` is the current window size and
     /// `pos` its top-left corner when known; a maximized window keeps the previous
     /// restored rectangle (its current size is the whole screen).
@@ -76,8 +90,20 @@ impl WinPos {
         } else {
             SHOW_NORMAL
         };
-        if maximized && let Some(p) = prev {
-            return Some(WinPos { show_cmd, ..p });
+        if maximized {
+            // The current size is the whole screen; keep the restored rectangle, or a
+            // default one when there is none.
+            return Some(WinPos {
+                show_cmd,
+                ..prev.unwrap_or(WinPos {
+                    flags: 0,
+                    show_cmd,
+                    left: 0,
+                    top: 0,
+                    right: 1024,
+                    bottom: 768,
+                })
+            });
         }
         let (w, h) = size;
         if w <= 0 || h <= 0 {
@@ -127,6 +153,19 @@ mod tests {
     }
 
     #[test]
+    fn visibility_uses_every_monitor() {
+        let two = [(0, 0, 1920, 1080), (1920, 0, 1280, 1024)];
+        let on_second = WinPos::parse("0,1,2000,100,2800,700").unwrap();
+        assert!(on_second.visible_on(&two));
+        assert!(!on_second.visible_on(&two[..1]));
+        let off = WinPos::parse("0,1,5000,100,5800,700").unwrap();
+        assert!(!off.visible_on(&two));
+        let sliver = WinPos::parse("0,1,1900,100,2700,700").unwrap();
+        assert!(sliver.visible_on(&two), "mostly on the second monitor");
+        assert!(off.visible_on(&[]));
+    }
+
+    #[test]
     fn close_placement() {
         let prev = WinPos::parse("0,1,10,20,810,620");
         let n = WinPos::for_close(prev, (1000, 700), Some((5, 6)), false).unwrap();
@@ -135,6 +174,8 @@ mod tests {
         assert_eq!(n.format(), "0,1,10,20,1010,720");
         let m = WinPos::for_close(prev, (1920, 1080), Some((0, 0)), true).unwrap();
         assert_eq!(m.format(), "0,3,10,20,810,620");
+        let d = WinPos::for_close(None, (1920, 1080), None, true).unwrap();
+        assert_eq!(d.format(), "0,3,0,0,1024,768");
         assert_eq!(
             WinPos::for_close(None, (800, 600), None, false)
                 .unwrap()

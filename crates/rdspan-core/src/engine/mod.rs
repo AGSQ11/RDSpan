@@ -43,6 +43,8 @@ pub mod router;
 pub mod runner;
 #[cfg(feature = "smartcard")]
 pub mod scard;
+#[cfg(unix)]
+mod serial;
 pub mod session;
 #[cfg(feature = "usb")]
 pub mod usb;

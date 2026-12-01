@@ -18,9 +18,11 @@ use ironrdp_connector::ClientConnector;
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_egfx::client::{GraphicsPipelineClient, GraphicsPipelineHandler};
+use ironrdp_egfx::pdu::Codec1Type;
 use ironrdp_session::{ActiveStage, SessionResult};
 use ironrdp_svc::SvcMessage;
 use tokio::sync::mpsc;
+use tracing::info;
 
 use super::{EngineCommand, EngineEvent};
 use crate::settings::{ColorDepth, ConnectionSettings};
@@ -88,11 +90,60 @@ impl EngineContext {
     }
 }
 
-/// EGFX handler that accepts everything; `ActiveStage` composites frames itself.
+/// EGFX handler: `ActiveStage` composites frames itself, this only keeps statistics and
+/// logs which codec carries the pixels (first use of each codec at info level, so a
+/// session log answers "RemoteFX, planar, progressive or AVC?").
 #[derive(Debug, Default)]
-struct NullGfxHandler;
+struct GfxLogHandler {
+    codecs: std::collections::BTreeMap<&'static str, u64>,
+    frames: u64,
+}
 
-impl GraphicsPipelineHandler for NullGfxHandler {}
+impl GfxLogHandler {
+    /// Count one update decoded with `codec`; logs the first one.
+    fn note_codec(&mut self, codec: &'static str) {
+        let n = self.codecs.entry(codec).or_insert(0);
+        *n += 1;
+        if *n == 1 {
+            info!(codec, "EGFX first update with this codec");
+        }
+    }
+}
+
+impl GraphicsPipelineHandler for GfxLogHandler {
+    fn on_bitmap_updated(&mut self, update: &ironrdp_egfx::client::BitmapUpdate) {
+        // Progressive tiles are reported as `Uncompressed`; `on_wire_to_surface2` counts them.
+        if !matches!(update.codec_id, Codec1Type::Uncompressed) {
+            self.note_codec(codec_name(update.codec_id));
+        }
+    }
+
+    fn on_wire_to_surface2(&mut self, _pdu: &ironrdp_egfx::pdu::WireToSurface2Pdu) {
+        self.note_codec("Progressive");
+    }
+
+    fn on_frame_complete(&mut self, _frame_id: u32) {
+        self.frames += 1;
+    }
+
+    fn on_close(&mut self) {
+        info!(frames = self.frames, codecs = ?self.codecs, "EGFX channel closed");
+    }
+}
+
+fn codec_name(c: Codec1Type) -> &'static str {
+    match c {
+        Codec1Type::Uncompressed => "Uncompressed",
+        Codec1Type::RemoteFx => "RemoteFX",
+        Codec1Type::ClearCodec => "ClearCodec",
+        Codec1Type::Planar => "Planar",
+        Codec1Type::Avc420 => "AVC420",
+        Codec1Type::Alpha => "Alpha",
+        Codec1Type::Avc444 => "AVC444",
+        Codec1Type::Avc444v2 => "AVC444v2",
+        _ => "other",
+    }
+}
 
 /// Hook point: add dynamic virtual channels to `drdynvc`.
 ///
@@ -104,7 +155,7 @@ pub fn attach_dynamic_channels(drdynvc: &mut DrdynvcClient, ctx: &EngineContext)
     drdynvc.attach_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
     if ctx.egfx {
         drdynvc.attach_dynamic_channel(GraphicsPipelineClient::new(
-            Box::new(NullGfxHandler),
+            Box::new(GfxLogHandler::default()),
             super::h264::load_decoder(),
         ));
     }
@@ -147,5 +198,19 @@ mod tests {
         );
         s.session_bpp = ColorDepth::Bpp16;
         assert!(!EngineContext::egfx_allowed(&s));
+    }
+
+    #[test]
+    fn gfx_handler_counts_codecs() {
+        let mut h = GfxLogHandler::default();
+        h.note_codec("Planar");
+        h.note_codec("Planar");
+        h.note_codec("Progressive");
+        h.on_frame_complete(1);
+        assert_eq!(h.codecs["Planar"], 2);
+        assert_eq!(h.codecs["Progressive"], 1);
+        assert_eq!(h.frames, 1);
+        assert_eq!(codec_name(Codec1Type::RemoteFx), "RemoteFX");
+        assert_eq!(codec_name(Codec1Type::Avc420), "AVC420");
     }
 }

@@ -4,7 +4,10 @@
 
 Pristine crates.io 0.12.0 source plus one change, recorded in `ironrdp-connector.patch`
 (`diff -ru` against the registry copy, paths `a/ironrdp-connector/...`).
-`.cargo_vcs_info.json`, `Cargo.toml.orig` and `.cargo-ok` were removed; version stays 0.12.0.
+`.cargo_vcs_info.json`, `Cargo.toml.orig`, `.cargo-ok` and `Cargo.lock` (unused for a path dependency) were removed; version stays 0.12.0.
+
+The patch also adds `pub fn client_info_flags(&Config) -> ClientInfoFlags` (re-exported from the crate root) so
+`engine/config.rs` unit tests can check the real wire flags for audio modes 0/1/2.
 
 Why: `Config` cannot set `INFO_REMOTECONSOLEAUDIO` (0x2000, MS-RDPBCGR 2.2.1.11.1.1), which
 mstsc sends for audio mode 1 "Play on remote computer" (with `INFO_NOAUDIOPLAYBACK` clear).
@@ -14,6 +17,14 @@ flags get `REMOTE_CONSOLE_AUDIO`. Every `Config { .. }` literal must set it (RDS
 
 Wiring: root `Cargo.toml` `[patch.crates-io] ironrdp-connector = { path = "vendor/ironrdp-connector" }`.
 `--locked` builds work; `cargo tree -i ironrdp-connector` shows a single path copy.
+
+Keep the `=0.12.0` pin exact. If it were loosened and a newer registry 0.12.x resolved, Cargo
+would report "patch was not used" and the build would then fail on the missing
+`remote_console_audio` field.
+
+Building prints one harmless warning from the vendored crate (`unfulfilled_lint_expectations`
+for `#[expect(single_use_lifetimes)]` in `connection.rs`); registry builds cap lints, path
+builds do not. Do not edit the pristine files to silence it.
 
 ### Dropping the vendoring
 Once upstream (Devolutions/IronRDP) exposes the flag in a released `ironrdp-connector`:

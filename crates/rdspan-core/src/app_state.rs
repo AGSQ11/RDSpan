@@ -129,6 +129,21 @@ impl PersistencePolicy {
         !self.public
     }
 
+    /// Use a password saved by an earlier connection (public mode: never).
+    pub fn use_saved_credentials(&self) -> bool {
+        !self.public
+    }
+
+    /// Remember the `.rdp` path as the last used file (`last_settings_path`).
+    pub fn save_last_path(&self) -> bool {
+        !self.public
+    }
+
+    /// Keep a PNG copy of a screenshot under Pictures (the clipboard copy is always made).
+    pub fn save_screenshot_copy(&self) -> bool {
+        !self.public
+    }
+
     /// Store a typed password in the credential store ("Remember me").
     pub fn store_credentials(&self, requested: bool) -> bool {
         requested && !self.public
@@ -294,6 +309,10 @@ mod tests {
             "a required pin still applies"
         );
         assert!(!public.persist_winposstr(true));
+        assert!(!public.use_saved_credentials() && !public.save_last_path());
+        assert!(!public.save_screenshot_copy());
+        assert!(normal.use_saved_credentials() && normal.save_last_path());
+        assert!(normal.save_screenshot_copy());
     }
 
     #[test]

@@ -64,30 +64,34 @@ impl TransitionRule {
     /// 24:00 or outside 0..86400 (TZ v3 allows -167h..167h).
     ///
     /// 24:00 becomes 23:59:59.999 of the same day, which is how Windows writes
-    /// "midnight at the end of Saturday" (for example Pacific SA). Other overflows shift
-    /// the weekday; the week number is kept, exact for "last" rules.
-    fn from_posix(month: u8, week: u8, dow: u8, secs: i32) -> Self {
-        let (mut dow, mut secs) = (i32::from(dow), secs);
-        let (hour, minute, second, millisecond);
+    /// "midnight at the end of Saturday" (for example Pacific SA). A time before 00:00
+    /// moves the weekday back, which is exact only for "last" rules (week 5); every other
+    /// overflow (and a negative time with week 1..4, e.g. Greenland style `M3.2.0/-1`)
+    /// cannot be written as one SYSTEMTIME rule and gives `None`, so callers fall back
+    /// to the transition table of the current year.
+    fn from_posix(month: u8, week: u8, dow: u8, secs: i32) -> Option<Self> {
+        let mk = |dow: i32, h: i32, m: i32, s: i32, ms: u16| {
+            Some(Self {
+                month,
+                week,
+                day_of_week: u8::try_from(dow).ok()?,
+                hour: u8::try_from(h).ok()?,
+                minute: u8::try_from(m).ok()?,
+                second: u8::try_from(s).ok()?,
+                millisecond: ms,
+            })
+        };
+        let dow = i32::from(dow);
         if secs == 86_400 {
-            (hour, minute, second, millisecond) = (23, 59, 59, 999);
-        } else {
-            dow = (dow + secs.div_euclid(86_400)).rem_euclid(7);
-            secs = secs.rem_euclid(86_400);
-            hour = u8::try_from(secs / 3600).unwrap_or(0);
-            minute = u8::try_from(secs % 3600 / 60).unwrap_or(0);
-            second = u8::try_from(secs % 60).unwrap_or(0);
-            millisecond = 0;
+            return mk(dow, 23, 59, 59, 999);
         }
-        Self {
-            month,
-            week,
-            day_of_week: u8::try_from(dow).unwrap_or(0),
-            hour,
-            minute,
-            second,
-            millisecond,
+        let shift = secs.div_euclid(86_400);
+        if shift != 0 && !(shift < 0 && week == 5) {
+            return None;
         }
+        let dow = (dow + shift).rem_euclid(7);
+        let secs = secs.rem_euclid(86_400);
+        mk(dow, secs / 3600, secs % 3600 / 60, secs % 60, 0)
     }
 
     fn to_system_time(self) -> Option<SystemTime> {
@@ -142,6 +146,30 @@ pub struct ZoneRules {
     /// Standard (non-DST) offset, seconds east of UTC.
     pub std_offset: i32,
     pub dst: Option<DstRules>,
+}
+
+impl ZoneRules {
+    /// Negative DST (main-format tzdata: Europe/Dublin footer
+    /// `IST-1GMT0,M10.5.0,M3.5.0/1`, Africa/Casablanca +01 -> +00): Windows has no
+    /// negative save, so the entry with the smaller offset becomes the standard time and
+    /// the roles of the two rules swap (start <-> end, times unchanged: the start of
+    /// the Windows "daylight" period is the end of the tzdata one). Dublin then becomes
+    /// GMT Standard Time: bias 0, daylight bias -60, StandardDate last Sunday October
+    /// 02:00, DaylightDate last Sunday March 01:00. Windows tracks Morocco through
+    /// dynamic DST data, so for it only the current-year rule matters.
+    fn normalized(self) -> Self {
+        match self.dst {
+            Some(d) if d.dst_offset < self.std_offset => Self {
+                std_offset: d.dst_offset,
+                dst: Some(DstRules {
+                    dst_offset: self.std_offset,
+                    start: d.end,
+                    end: d.start,
+                }),
+            },
+            _ => self,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,24 +383,10 @@ impl Tzif {
     /// derived from the transition table, else a fixed offset.
     pub fn rules_for_year(&self, year: i64) -> ZoneRules {
         if let Some(p) = parse_posix_tz(&self.footer) {
-            match p.dst {
-                Some(d) => {
-                    return ZoneRules {
-                        std_offset: p.std_offset,
-                        dst: Some(DstRules {
-                            dst_offset: d.offset,
-                            start: d.start,
-                            end: d.end,
-                        }),
-                    };
-                }
-                None if self.table_dst_in_year(year).is_none() => {
-                    return ZoneRules {
-                        std_offset: p.std_offset,
-                        dst: None,
-                    };
-                }
-                None => {}
+            // A footer without DST is trusted only when the table has none in `year`
+            // (Morocco lists its yearly Ramadan shifts in the table, not in the footer).
+            if p.dst.is_some() || self.table_dst_in_year(year).is_none() {
+                return p.rules();
             }
         }
         self.rules_from_table(year)
@@ -402,7 +416,9 @@ impl Tzif {
                 self.types[self.transitions[i - 1].1]
             };
             let local = t + i64::from(prev_off);
-            let rule = Self::rule_of_local(local);
+            let Some(rule) = Self::rule_of_local(local) else {
+                continue;
+            };
             if new_dst && !prev_dst {
                 start = Some(rule);
                 std_off = Some(prev_off);
@@ -423,7 +439,8 @@ impl Tzif {
                     start,
                     end,
                 }),
-            };
+            }
+            .normalized();
         }
         // No (complete) DST pair: fixed offset in effect at the end of the year.
         let last = self
@@ -439,9 +456,16 @@ impl Tzif {
     }
 
     /// SYSTEMTIME rule for a local wall clock time (seconds since the epoch, local).
-    fn rule_of_local(local: i64) -> TransitionRule {
-        let days = local.div_euclid(86_400);
-        let secs = i32::try_from(local.rem_euclid(86_400)).unwrap_or(0);
+    ///
+    /// A transition at exactly 00:00 becomes 23:59:59.999 of the previous day, the same
+    /// form the footer path gives for `/24` rules (Santiago: first Saturday 24:00).
+    fn rule_of_local(local: i64) -> Option<TransitionRule> {
+        let mut days = local.div_euclid(86_400);
+        let mut secs = i32::try_from(local.rem_euclid(86_400)).ok()?;
+        if secs == 0 {
+            days -= 1;
+            secs = 86_400;
+        }
         let (y, m, d) = civil_from_days(days);
         let dow = u8::try_from((days + 4).rem_euclid(7)).unwrap_or(0);
         let week = if d + 7 > days_in_month(y, m) {
@@ -449,12 +473,7 @@ impl Tzif {
         } else {
             (d - 1) / 7 + 1
         };
-        TransitionRule::from_posix(
-            u8::try_from(m).unwrap_or(1),
-            u8::try_from(week).unwrap_or(5),
-            dow,
-            secs,
-        )
+        TransitionRule::from_posix(u8::try_from(m).ok()?, u8::try_from(week).ok()?, dow, secs)
     }
 }
 
@@ -465,6 +484,20 @@ impl Tzif {
 struct PosixTz {
     std_offset: i32,
     dst: Option<PosixDst>,
+}
+
+impl PosixTz {
+    fn rules(&self) -> ZoneRules {
+        ZoneRules {
+            std_offset: self.std_offset,
+            dst: self.dst.as_ref().map(|d| DstRules {
+                dst_offset: d.offset,
+                start: d.start,
+                end: d.end,
+            }),
+        }
+        .normalized()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -509,7 +542,8 @@ impl Cur<'_> {
         self.0 = &self.0[n..];
         Some(v)
     }
-    /// `[+-]hh[:mm[:ss]]` in seconds, sign as written.
+    /// `[+-]hh[:mm[:ss]]` in seconds, sign as written. Checked: hh up to 167 (TZ v3),
+    /// mm and ss up to 59; anything else is rejected.
     fn hms(&mut self) -> Option<i32> {
         let sign = match self.peek()? {
             b'-' => {
@@ -522,13 +556,25 @@ impl Cur<'_> {
             }
             _ => 1,
         };
-        let mut secs = self.num()? * 3600;
+        let h = self.num()?;
+        if h > 167 {
+            return None;
+        }
+        let mut secs = h * 3600;
         if self.peek() == Some(b':') {
             self.bump();
-            secs += self.num()? * 60;
+            let m = self.num()?;
+            if m > 59 {
+                return None;
+            }
+            secs += m * 60;
             if self.peek() == Some(b':') {
                 self.bump();
-                secs += self.num()?;
+                let sec = self.num()?;
+                if sec > 59 {
+                    return None;
+                }
+                secs += sec;
             }
         }
         Some(sign * secs)
@@ -553,12 +599,12 @@ impl Cur<'_> {
         if !(1..=12).contains(&m) || !(1..=5).contains(&w) || !(0..=6).contains(&d) {
             return None;
         }
-        Some(TransitionRule::from_posix(
+        TransitionRule::from_posix(
             u8::try_from(m).ok()?,
             u8::try_from(w).ok()?,
             u8::try_from(d).ok()?,
             secs,
-        ))
+        )
     }
 }
 
@@ -605,32 +651,128 @@ fn zoneinfo_dirs() -> Vec<PathBuf> {
         "/usr/share/zoneinfo",
         "/usr/lib/zoneinfo",
         "/usr/share/lib/zoneinfo",
+        "/etc/zoneinfo",
     ] {
         v.push(PathBuf::from(d));
     }
     v
 }
 
+/// Representative zones, in preference order, used to pick a Windows zone id for a TZif
+/// file or TZ string whose name has no CLDR mapping (`CET`, `EST5EDT`, `HST`, ...): the
+/// first zone whose computed offset and DST rules are identical wins (so `CET` becomes
+/// W. Europe and `EET` FLE, not Romance or GTB).
+const PREFERRED_ZONES: &[&str] = &[
+    "Pacific/Honolulu",
+    "America/Anchorage",
+    "America/Los_Angeles",
+    "America/Phoenix",
+    "America/Denver",
+    "America/Chicago",
+    "America/New_York",
+    "America/Bogota",
+    "America/Halifax",
+    "America/Sao_Paulo",
+    "Etc/UTC",
+    "Europe/London",
+    "Europe/Berlin",
+    "Europe/Helsinki",
+    "Africa/Johannesburg",
+    "Europe/Moscow",
+    "Asia/Dubai",
+    "Asia/Kolkata",
+    "Asia/Shanghai",
+    "Asia/Tokyo",
+    "Australia/Sydney",
+    "Pacific/Auckland",
+];
+
+/// First preferred zone below `dir` whose rules for `year` equal `rules`.
+fn guess_windows_id(rules: &ZoneRules, dir: &Path, year: i64) -> Option<&'static str> {
+    PREFERRED_ZONES.iter().find_map(|rep| {
+        let id = windows_zone_id(rep)?;
+        let tzif = Tzif::parse(&std::fs::read(dir.join(rep)).ok()?)?;
+        (tzif.rules_for_year(year) == *rules).then_some(id)
+    })
+}
+
 /// Compute the Windows time zone data for IANA zone `iana` at unix time `now`, reading
-/// the TZif file below `zoneinfo_dir`. `None` when the zone has no Windows mapping or
-/// its file is missing or malformed.
+/// the TZif file below `zoneinfo_dir`. A name without Windows mapping but with a TZif
+/// file (`CET`, `EST5EDT`) keeps its computed rules and gets the id of the first
+/// preferred zone with the same offset and DST shape. `None` when the file is missing
+/// or malformed or nothing matches.
 pub fn resolve_in(iana: &str, zoneinfo_dir: &Path, now: i64) -> Option<WindowsTimeZone> {
-    let id = windows_zone_id(iana)?;
     if iana.starts_with('/') || iana.split('/').any(|p| p == "..") {
         return None;
     }
     let data = std::fs::read(zoneinfo_dir.join(iana)).ok()?;
-    let tzif = Tzif::parse(&data)?;
-    Some(WindowsTimeZone::from_rules(
-        id,
-        &tzif.rules_for_year(year_of(now)),
-    ))
+    let year = year_of(now);
+    let rules = Tzif::parse(&data)?.rules_for_year(year);
+    let id = match windows_zone_id(iana) {
+        Some(id) => id,
+        None => guess_windows_id(&rules, zoneinfo_dir, year)?,
+    };
+    Some(WindowsTimeZone::from_rules(id, &rules))
 }
 
 fn resolve(iana: &str, now: i64) -> Option<WindowsTimeZone> {
     zoneinfo_dirs()
         .iter()
         .find_map(|d| resolve_in(iana, d, now))
+}
+
+/// `TZ` given as a POSIX string (`CET-1CEST,M3.5.0,M10.5.0/3`): rules come from the
+/// footer parser, the Windows id from the preferred zones with the same rules.
+pub fn resolve_posix_in(tz: &str, zoneinfo_dir: &Path, now: i64) -> Option<WindowsTimeZone> {
+    let rules = parse_posix_tz(tz)?.rules();
+    let id = guess_windows_id(&rules, zoneinfo_dir, year_of(now))?;
+    Some(WindowsTimeZone::from_rules(id, &rules))
+}
+
+/// Same for the bytes of a TZif file whose name is unknown.
+pub fn resolve_bytes_in(data: &[u8], zoneinfo_dir: &Path, now: i64) -> Option<WindowsTimeZone> {
+    let year = year_of(now);
+    let rules = Tzif::parse(data)?.rules_for_year(year);
+    let id = guess_windows_id(&rules, zoneinfo_dir, year)?;
+    Some(WindowsTimeZone::from_rules(id, &rules))
+}
+
+/// Zone names listed in `zone1970.tab` / `zone.tab` (canonical names, no aliases).
+fn canonical_names(dir: &Path) -> Vec<String> {
+    ["zone1970.tab", "zone.tab"]
+        .iter()
+        .find_map(|f| std::fs::read_to_string(dir.join(f)).ok())
+        .map(|t| {
+            t.lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| l.split('\t').nth(2))
+                .map(|n| n.trim().to_owned())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Identify the zone of a TZif file copied to `/etc/localtime` by comparing its bytes
+/// with the files of the mapped zones below `dir` (size first, then content). The first
+/// match that is a canonical name (listed in `zone1970.tab`) wins, otherwise the first
+/// match in table order.
+#[cfg_attr(not(unix), allow(dead_code))]
+pub fn identify_in(data: &[u8], dir: &Path) -> Option<String> {
+    let canonical = canonical_names(dir);
+    let mut first = None;
+    for &(name, _) in windows_zones::IANA_TO_WINDOWS {
+        let path = dir.join(name);
+        let same_len = std::fs::metadata(&path)
+            .is_ok_and(|m| usize::try_from(m.len()).is_ok_and(|l| l == data.len()));
+        if !same_len || std::fs::read(&path).ok().as_deref() != Some(data) {
+            continue;
+        }
+        if canonical.iter().any(|c| c == name) {
+            return Some(name.to_owned());
+        }
+        first.get_or_insert(name);
+    }
+    first.map(str::to_owned)
 }
 
 /// Normalise a `TZ` value: leading `:` and a zoneinfo path prefix are removed.
@@ -642,23 +784,33 @@ fn normalise_tz(tz: &str) -> Option<String> {
     (!t.is_empty()).then(|| t.to_owned())
 }
 
-/// IANA name of the local zone: `RDSPAN_TIMEZONE`, else `TZ`, else the `/etc/localtime`
-/// symlink target, else `/etc/timezone`.
-pub fn local_iana_name() -> Option<String> {
-    if let Some(v) = std::env::var("RDSPAN_TIMEZONE")
+/// The explicit setting: `RDSPAN_TIMEZONE`, else `TZ` (raw value).
+fn explicit_tz() -> Option<String> {
+    std::env::var("RDSPAN_TIMEZONE")
         .ok()
-        .and_then(|v| normalise_tz(&v))
-    {
-        return Some(v);
-    }
-    if let Ok(tz) = std::env::var("TZ") {
-        return normalise_tz(&tz);
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| std::env::var("TZ").ok())
+}
+
+/// IANA name of the local zone: `RDSPAN_TIMEZONE`, else `TZ`, else the `/etc/localtime`
+/// symlink target (any `.../zoneinfo/<name>` layout), else - when `/etc/localtime` is a
+/// regular file - the zone whose file has identical bytes, else `/etc/timezone`.
+pub fn local_iana_name() -> Option<String> {
+    if let Some(raw) = explicit_tz() {
+        return normalise_tz(&raw);
     }
     #[cfg(unix)]
     {
-        if let Some(n) = std::fs::read_link("/etc/localtime")
+        let lt = Path::new("/etc/localtime");
+        if let Some(n) = std::fs::read_link(lt)
             .ok()
             .and_then(|p| normalise_tz(&p.to_string_lossy()))
+        {
+            return Some(n);
+        }
+        if let Some(n) = std::fs::read(lt)
+            .ok()
+            .and_then(|data| zoneinfo_dirs().iter().find_map(|d| identify_in(&data, d)))
         {
             return Some(n);
         }
@@ -676,7 +828,23 @@ pub fn local_windows_timezone() -> Option<WindowsTimeZone> {
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|d| i64::try_from(d.as_secs()).ok())?;
-    resolve(&local_iana_name()?, now)
+    if let Some(raw) = explicit_tz() {
+        let name = normalise_tz(&raw)?;
+        return resolve(&name, now).or_else(|| {
+            let posix = raw.trim().trim_start_matches(':');
+            zoneinfo_dirs()
+                .iter()
+                .find_map(|d| resolve_posix_in(posix, d, now))
+        });
+    }
+    if let Some(z) = local_iana_name().and_then(|n| resolve(&n, now)) {
+        return Some(z);
+    }
+    // Unknown name: use the offsets and rules of /etc/localtime itself.
+    let data = std::fs::read("/etc/localtime").ok()?;
+    zoneinfo_dirs()
+        .iter()
+        .find_map(|d| resolve_bytes_in(&data, d, now))
 }
 
 #[cfg(test)]
@@ -906,5 +1074,147 @@ mod tests {
             )
         );
         assert_eq!(ti.daylight_bias, -60);
+    }
+
+    fn tzif_of(types: &[(i32, bool)], transitions: &[(i64, usize)], footer: &str) -> Tzif {
+        Tzif {
+            types: types.to_vec(),
+            transitions: transitions.to_vec(),
+            footer: footer.to_owned(),
+        }
+    }
+
+    fn utc(y: i64, m: i64, d: i64, h: i64) -> i64 {
+        days_from_civil(y, m, d) * 86_400 + h * 3600
+    }
+
+    #[test]
+    fn negative_dst_dublin_footer_becomes_gmt_standard() {
+        let t = tzif_of(&[(0, false)], &[], "IST-1GMT0,M10.5.0,M3.5.0/1");
+        let z = WindowsTimeZone::from_rules("GMT Standard Time", &t.rules_for_year(2026));
+        assert_eq!(z.bias, 0);
+        assert_eq!(z.daylight_bias, -60);
+        assert_eq!(z.standard_date, r(10, 5, 0, 2));
+        assert_eq!(z.daylight_date, r(3, 5, 0, 1));
+    }
+
+    #[test]
+    fn negative_dst_table_path_casablanca_style() {
+        // +01 standard, +00 flagged DST during Ramadan (2026-02-15 .. 2026-03-22).
+        let t = tzif_of(
+            &[(3600, false), (0, true)],
+            &[(utc(2026, 2, 15, 1), 1), (utc(2026, 3, 22, 2), 0)],
+            "<+01>-1",
+        );
+        let z = WindowsTimeZone::from_rules("Morocco Standard Time", &t.rules_for_year(2026));
+        assert_eq!(z.bias, 0);
+        assert_eq!(z.daylight_bias, -60);
+        assert_eq!(z.daylight_date, r(3, 4, 0, 2)); // +01 resumes: old "end" rule
+        assert_eq!(z.standard_date, r(2, 3, 0, 2));
+    }
+
+    #[test]
+    fn posix_parser_rejects_overflow_without_panicking() {
+        assert!(parse_posix_tz("EST5EDT,M3.2.0/9999999,M11.1.0").is_none());
+        assert!(parse_posix_tz("EST5EDT,M3.2.0/168,M11.1.0").is_none());
+        assert!(parse_posix_tz("EST99999999999999999999").is_none());
+        assert!(parse_posix_tz("EST5:60").is_none());
+        assert!(parse_posix_tz("EST5EDT,M3.2.0/167:59:59,M11.1.0").is_none()); // week 2 + overflow
+        assert!(parse_posix_tz("EST5EDT,M3.5.0/-167,M11.1.0").is_some());
+    }
+
+    #[test]
+    fn negative_rule_time_with_week_1_to_4_uses_table() {
+        assert!(parse_posix_tz("<-02>2<-01>,M3.2.0/-1,M10.5.0/0").is_none());
+        // such a footer falls back to the transition table
+        let t = tzif_of(
+            &[(-7200, false), (-3600, true)],
+            &[(utc(2026, 3, 8, 3), 1), (utc(2026, 10, 25, 2), 0)],
+            "<-02>2<-01>,M3.2.0/-1,M10.5.0/0",
+        );
+        let rules = t.rules_for_year(2026);
+        let d = rules.dst.unwrap();
+        assert_eq!(rules.std_offset, -7200);
+        assert_eq!(d.start, r(3, 2, 0, 1).unwrap()); // Sun Mar 8 01:00 local standard
+    }
+
+    #[test]
+    fn table_path_midnight_transitions_match_footer_form() {
+        // Santiago shaped, no footer: DST starts Sun 00:00 local standard (-04),
+        // ends Sun 00:00 local daylight (-03), i.e. Saturday 24:00 in POSIX terms.
+        let sat = |m| {
+            Some(TransitionRule {
+                month: m,
+                week: 1,
+                day_of_week: 6,
+                hour: 23,
+                minute: 59,
+                second: 59,
+                millisecond: 999,
+            })
+        };
+        let full = tzif_of(
+            &[(-14_400, false), (-10_800, true)],
+            &[
+                (utc(2026, 1, 1, 0), 1),
+                (utc(2026, 4, 5, 3), 0),
+                (utc(2026, 9, 6, 4), 1),
+            ],
+            "",
+        );
+        let z = WindowsTimeZone::from_rules("Pacific SA Standard Time", &full.rules_for_year(2026));
+        assert_eq!(z.standard_date, sat(4));
+        assert_eq!(z.daylight_date, sat(9));
+        assert_eq!(z.daylight_bias, -60);
+    }
+
+    fn temp_zoneinfo(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rdspan-tz-{tag}-{}", std::process::id()));
+        for (name, data) in [
+            ("Europe/Berlin", BERLIN),
+            ("Europe/Helsinki", BUCHAREST),
+            ("America/New_York", NEW_YORK),
+            ("CET", BERLIN),
+            ("EST5EDT", NEW_YORK),
+        ] {
+            let p = dir.join(name);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn unmapped_names_and_posix_strings_match_preferred_zones() {
+        let dir = temp_zoneinfo("guess");
+        let now = utc(2026, 6, 1, 0);
+        let cet = resolve_in("CET", &dir, now).unwrap();
+        assert_eq!(cet.standard_name, "W. Europe Standard Time");
+        assert_eq!(cet.standard_date, r(10, 5, 0, 3));
+        let est = resolve_in("EST5EDT", &dir, now).unwrap();
+        assert_eq!(est.standard_name, "Eastern Standard Time");
+        let p = resolve_posix_in("EST5EDT,M3.2.0,M11.1.0", &dir, now).unwrap();
+        assert_eq!(p, est);
+        let b = resolve_bytes_in(BERLIN, &dir, now).unwrap();
+        assert_eq!(b.standard_name, "W. Europe Standard Time");
+        assert!(resolve_posix_in("XYZ-3", &dir, now).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn regular_file_localtime_is_identified_by_content() {
+        let dir = temp_zoneinfo("ident");
+        std::fs::write(
+            dir.join("zone1970.tab"),
+            "# c\nDE\t+52+013\tEurope/Berlin\n",
+        )
+        .unwrap();
+        assert_eq!(identify_in(BERLIN, &dir).as_deref(), Some("Europe/Berlin"));
+        assert_eq!(
+            identify_in(NEW_YORK, &dir).as_deref(),
+            Some("America/New_York")
+        );
+        assert_eq!(identify_in(KOLKATA, &dir), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

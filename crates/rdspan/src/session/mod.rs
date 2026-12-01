@@ -28,6 +28,7 @@ use tokio::sync::mpsc::UnboundedSender;
 use canvas::{Canvas, ViewMode, ZOOM_LEVELS};
 use connection_bar::{BarActions, BarConfig, ConnectionBar};
 use monitors::{Plan, Slot};
+use rdspan_core::app_state::PersistencePolicy;
 use winpos::WinPos;
 
 /// Debounce for dynamic resolution requests.
@@ -190,11 +191,23 @@ fn apply_winpos(window: &gtk::ApplicationWindow, p: &WinPos) {
         window.maximize();
         return;
     }
-    // Keep at least a 64 px corner on the first monitor.
-    let visible = mon.is_none_or(|(mw, mh)| {
-        p.left + w > 64 && p.top + h > 64 && p.left < mw - 64 && p.top < mh - 64
-    });
-    if visible {
+    // The saved rectangle must keep 64x64 px on some monitor.
+    let monitors: Vec<(i32, i32, i32, i32)> = WidgetExt::display(window)
+        .monitors()
+        .iter::<gtk::gdk::Monitor>()
+        .filter_map(Result::ok)
+        .map(|m| {
+            let g = m.geometry();
+            (g.x(), g.y(), g.width(), g.height())
+        })
+        .collect();
+    if (WinPos {
+        right: p.left + w,
+        bottom: p.top + h,
+        ..*p
+    })
+    .visible_on(&monitors)
+    {
         let (x, y) = (p.left, p.top);
         let once = Cell::new(true);
         window.connect_map(move |win| {
@@ -703,7 +716,8 @@ impl Inner {
             return;
         };
         let display = WidgetExt::display(&self.window);
-        if screenshot::copy(&display, self.settings.host(), w, h, &rgba) {
+        let save = PersistencePolicy::new(self.settings.public_mode).save_screenshot_copy();
+        if screenshot::copy(&display, self.settings.host(), w, h, rgba, save) {
             self.show_banner_for("Screenshot copied", SHOT_BANNER_TIME);
         }
     }

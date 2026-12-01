@@ -19,13 +19,18 @@ use super::screenshot::Kind as ShotKind;
 
 /// Local interval between pointer moves sent to the engine (about 60 per second).
 const MOVE_INTERVAL: Duration = Duration::from_millis(16);
+/// How long after Ctrl+Alt was broken a press-less numpad release still counts as part of
+/// the chord (XKB turns Ctrl+Alt+KP_Add/Subtract into keysyms GDK reports only as releases).
+const CHORD_GRACE: Duration = Duration::from_millis(500);
 /// Distance from the viewport edge that triggers auto-scroll, in logical pixels.
 const EDGE_MARGIN: f64 = 2.0;
 /// Auto-scroll step per 16 ms tick, in logical pixels.
 const EDGE_STEP: f64 = 12.0;
 
 /// Alt plus one of these keys sends the mstsc equivalent of a Windows key combination
-/// (documented in the Remote Desktop keyboard shortcut list).
+/// (documented in the Remote Desktop keyboard shortcut list). They are honoured in every
+/// `keyboardhook` mode: Microsoft documents them as always available, also when the real
+/// combination would reach the remote computer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AltKey {
     /// Alt+Page Up: Alt+Tab (switch programs left to right).
@@ -97,9 +102,14 @@ pub fn local_shortcut(
 }
 
 /// Commands for an Alt+Page Up/Page Down/Insert/Home press. Alt is already down on the
-/// remote, so only the substitute keys are sent (Tab, Shift+Tab, Esc). Ctrl+Esc needs Alt
-/// up, so `alt_release` (the release of the held Alt keys) leads that sequence.
-pub fn alt_equivalent_commands(key: AltKey, alt_release: &[EngineCommand]) -> Vec<EngineCommand> {
+/// remote, so only the substitute keys are sent (Tab, Shift+Tab, Esc). Shift+Tab does not
+/// press Shift again when `shift_held`. Ctrl+Esc needs Alt up, so `alt_release` (the release
+/// of the held Alt keys) is sent after Ctrl goes down.
+pub fn alt_equivalent_commands(
+    key: AltKey,
+    alt_release: &[EngineCommand],
+    shift_held: bool,
+) -> Vec<EngineCommand> {
     let k = |scancode: u16, pressed: bool| EngineCommand::Key {
         scancode,
         extended: false,
@@ -111,11 +121,15 @@ pub fn alt_equivalent_commands(key: AltKey, alt_release: &[EngineCommand]) -> Ve
     const CTRL: u16 = 0x1D;
     match key {
         AltKey::PageUp => vec![k(TAB, true), k(TAB, false)],
+        AltKey::PageDown if shift_held => vec![k(TAB, true), k(TAB, false)],
         AltKey::PageDown => vec![k(SHIFT, true), k(TAB, true), k(TAB, false), k(SHIFT, false)],
         AltKey::Insert => vec![k(ESC, true), k(ESC, false)],
         AltKey::Home => {
-            let mut v = alt_release.to_vec();
-            v.extend([k(CTRL, true), k(ESC, true), k(ESC, false), k(CTRL, false)]);
+            // Alt goes up only after Ctrl is down: a lone Alt tap would open the menu mode,
+            // and a key between Alt down and up cancels it.
+            let mut v = vec![k(CTRL, true)];
+            v.extend_from_slice(alt_release);
+            v.extend([k(ESC, true), k(ESC, false), k(CTRL, false)]);
             v
         }
     }
@@ -156,21 +170,29 @@ pub fn release_of(cmd: &EngineCommand) -> Option<EngineCommand> {
 struct KeyState {
     /// Keycodes whose press was consumed locally; their release is not forwarded.
     consumed: RefCell<HashSet<u32>>,
+    /// When Ctrl or Alt was last released while both were held.
+    chord_released: Cell<Option<Instant>>,
     /// Press command sent per keycode (XKB turns Ctrl+Alt+KP_Add/Subtract into XF86
     /// keysyms GDK never reports as presses, so a release without a press is dropped).
     sent: RefCell<HashMap<u32, EngineCommand>>,
 }
 
 impl KeyState {
-    /// Releases for the pressed commands with this scancode (either extended flavour).
-    fn release_all(&self, scancode: u16) -> Vec<EngineCommand> {
-        self.sent
-            .borrow()
-            .values()
-            .filter(|c| {
+    /// Releases for the pressed keys with this scancode (either extended flavour), and
+    /// forget those keys so their physical release is not
+    /// forwarded a second time.
+    fn take_release_all(&self, scancode: u16) -> Vec<EngineCommand> {
+        let mut sent = self.sent.borrow_mut();
+        let keys: Vec<u32> = sent
+            .iter()
+            .filter(|(_, c)| {
                 matches!(c, EngineCommand::Key { scancode: s, pressed: true, .. } if *s == scancode)
             })
-            .filter_map(release_of)
+            .map(|(k, _)| *k)
+            .collect();
+        keys.iter()
+            .filter_map(|k| sent.remove(k))
+            .filter_map(|c| release_of(&c))
             .collect()
     }
 
@@ -474,7 +496,8 @@ fn install_keyboard(
         let shot = cfg.screenshot.clone();
         key.connect_key_pressed(move |_, keyval, keycode, state| {
             if let Some(sc) = local_shortcut(keyval, keycode, state) {
-                ks.consumed.borrow_mut().insert(keycode);
+                // `false` for an auto-repeat of a key whose press was already consumed.
+                let first = ks.consumed.borrow_mut().insert(keycode);
                 match sc {
                     LocalShortcut::ToggleFullscreen => toggle(),
                     LocalShortcut::CtrlAltDel => {
@@ -482,10 +505,17 @@ fn install_keyboard(
                             send(&cmds, c);
                         }
                     }
-                    LocalShortcut::ScreenshotDesktop => shot(ShotKind::Desktop),
-                    LocalShortcut::ScreenshotWindow => shot(ShotKind::Viewport),
+                    LocalShortcut::ScreenshotDesktop if first => shot(ShotKind::Desktop),
+                    LocalShortcut::ScreenshotWindow if first => shot(ShotKind::Viewport),
+                    LocalShortcut::ScreenshotDesktop | LocalShortcut::ScreenshotWindow => {}
                     LocalShortcut::AltEquivalent(k) => {
-                        for c in alt_equivalent_commands(k, &ks.release_all(0x38)) {
+                        let alt_up = if k == AltKey::Home {
+                            ks.take_release_all(0x38)
+                        } else {
+                            Vec::new()
+                        };
+                        let shift = ks.held(0x2A) || ks.held(0x36);
+                        for c in alt_equivalent_commands(k, &alt_up, shift) {
                             send(&cmds, c);
                         }
                     }
@@ -502,9 +532,15 @@ fn install_keyboard(
     {
         let ks = state_rc.clone();
         let shot = cfg.screenshot.clone();
-        key.connect_key_released(move |_, _keyval, keycode, _| {
+        key.connect_key_released(move |_, _keyval, keycode, state| {
             if ks.consumed.borrow_mut().remove(&keycode) {
                 return;
+            }
+            let chord = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+            // On X11 the modifiers may be released before the numpad key's own release
+            // arrives, so remember when a Ctrl or Alt was released out of the chord.
+            if matches!(keycode, 37 | 105 | 64 | 108) && state.contains(chord) {
+                ks.chord_released.set(Some(Instant::now()));
             }
             let pressed = ks.sent.borrow_mut().remove(&keycode);
             match pressed {
@@ -515,11 +551,20 @@ fn install_keyboard(
                     }
                 }
                 // Press-less release: Ctrl+Alt+KP_Add / KP_Subtract; go by keycode.
-                None => match keycode {
-                    86 => shot(ShotKind::Desktop),
-                    82 => shot(ShotKind::Viewport),
-                    _ => {}
-                },
+                None if state.contains(chord)
+                    || ks
+                        .chord_released
+                        .get()
+                        .is_some_and(|t| t.elapsed() < CHORD_GRACE) =>
+                {
+                    ks.chord_released.set(None);
+                    match keycode {
+                        86 => shot(ShotKind::Desktop),
+                        82 => shot(ShotKind::Viewport),
+                        _ => {}
+                    }
+                }
+                None => {}
             }
         });
     }
@@ -916,28 +961,33 @@ mod tests {
                 .collect()
         }
         assert_eq!(
-            seq(alt_equivalent_commands(AltKey::PageUp, &[])),
+            seq(alt_equivalent_commands(AltKey::PageUp, &[], false)),
             [(0x0F, true), (0x0F, false)]
         );
         assert_eq!(
-            seq(alt_equivalent_commands(AltKey::PageDown, &[])),
+            seq(alt_equivalent_commands(AltKey::PageDown, &[], false)),
             [(0x2A, true), (0x0F, true), (0x0F, false), (0x2A, false)]
         );
+        // Shift already held: no synthetic Shift.
         assert_eq!(
-            seq(alt_equivalent_commands(AltKey::Insert, &[])),
+            seq(alt_equivalent_commands(AltKey::PageDown, &[], true)),
+            [(0x0F, true), (0x0F, false)]
+        );
+        assert_eq!(
+            seq(alt_equivalent_commands(AltKey::Insert, &[], false)),
             [(0x01, true), (0x01, false)]
         );
-        // Ctrl+Esc: Alt is released first, then Ctrl and Esc go down and up.
+        // Ctrl+Esc: Ctrl down, Alt up, Esc down and up, Ctrl up (never a lone Alt tap).
         let alt_up = [EngineCommand::Key {
             scancode: 0x38,
             extended: false,
             pressed: false,
         }];
         assert_eq!(
-            seq(alt_equivalent_commands(AltKey::Home, &alt_up)),
+            seq(alt_equivalent_commands(AltKey::Home, &alt_up, false)),
             [
-                (0x38, false),
                 (0x1D, true),
+                (0x38, false),
                 (0x01, true),
                 (0x01, false),
                 (0x1D, false)

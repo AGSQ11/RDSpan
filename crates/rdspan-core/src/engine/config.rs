@@ -816,6 +816,24 @@ mod tests {
             let c = build_config(&s, &creds(), &opts()).unwrap();
             (c.enable_audio_playback, c.remote_console_audio)
         };
+        use ironrdp_connector::client_info_flags;
+        use ironrdp_pdu::rdp::client_info::ClientInfoFlags as F;
+        let wire = |mode| {
+            let s = ConnectionSettings {
+                audio_mode: mode,
+                ..ConnectionSettings::default()
+            };
+            let c = build_config(&s, &creds(), &opts()).unwrap();
+            client_info_flags(&c)
+        };
+        let (m0, m1, m2) = (
+            wire(AudioMode::PlayLocal),
+            wire(AudioMode::PlayRemote),
+            wire(AudioMode::DoNotPlay),
+        );
+        assert!(!m0.contains(F::REMOTE_CONSOLE_AUDIO) && !m0.contains(F::NO_AUDIO_PLAYBACK));
+        assert!(m1.contains(F::REMOTE_CONSOLE_AUDIO) && !m1.contains(F::NO_AUDIO_PLAYBACK));
+        assert!(!m2.contains(F::REMOTE_CONSOLE_AUDIO) && m2.contains(F::NO_AUDIO_PLAYBACK));
         assert_eq!(flags(AudioMode::PlayLocal), (true, false));
         assert_eq!(flags(AudioMode::PlayRemote), (true, true));
         assert_eq!(flags(AudioMode::DoNotPlay), (false, false));
