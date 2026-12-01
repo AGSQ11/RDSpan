@@ -4,6 +4,8 @@
 //! session stays connected for 12 s, and checks the audio channels were attached (negotiation is logged when the server
 //! starts it; plain xrdp without PulseAudio does not).
 
+#![cfg(unix)]
+
 mod common;
 
 use std::io::Write;

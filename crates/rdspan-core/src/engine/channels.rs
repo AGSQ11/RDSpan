@@ -1,11 +1,13 @@
 //! Virtual channel wiring and the shared [`EngineContext`].
 //!
-//! Later workers (clipboard, drive/printer redirection, audio) add their channels
-//! at the two clearly named hook points:
+//! Every channel is attached from two functions, called in this order by
+//! [`attach_all`]:
 //!
-//! * [`attach_static_channels`] - static virtual channels (cliprdr, rdpdr, rdpsnd).
-//! * [`attach_dynamic_channels`] - dynamic channels carried by drdynvc (display
-//!   control, EGFX, rdpsnd DVC, ...).
+//! * [`attach_dynamic_channels`] - dynamic channels carried by drdynvc: display
+//!   control, EGFX, the audio DVCs (playback, lossy playback, input), then USB
+//!   redirection (`usb` feature).
+//! * [`attach_static_channels`] - static virtual channels, in this order: rdpsnd,
+//!   rdpdr (only when something is redirected), cliprdr, RAIL (RemoteApp mode only).
 //!
 //! Channel backends talk back to the session loop through
 //! [`EngineContext::session_tx`] using [`InternalCommand`].
@@ -111,7 +113,7 @@ pub fn attach_dynamic_channels(drdynvc: &mut DrdynvcClient, ctx: &EngineContext)
     super::usb::attach(drdynvc, ctx); // URBDRC (USB redirection)
 }
 
-/// Hook point: add static virtual channels (cliprdr, rdpdr, rdpsnd) to `connector`.
+/// Add the static virtual channels (rdpsnd, rdpdr, cliprdr, RAIL) to `connector`.
 ///
 /// Called after drdynvc has been attached.
 pub fn attach_static_channels(connector: &mut ClientConnector, ctx: &EngineContext) {
@@ -122,7 +124,6 @@ pub fn attach_static_channels(connector: &mut ClientConnector, ctx: &EngineConte
     }
     super::clipboard::attach(connector, ctx);
     super::rail::attach(connector, ctx); // RAIL (RemoteApp), only in remote_application_mode
-    // Later workers: rdpdr, rdpsnd ... go here.
 }
 
 /// Build the drdynvc channel with all dynamic channels and attach it plus the static

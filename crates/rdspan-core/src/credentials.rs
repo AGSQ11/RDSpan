@@ -177,6 +177,7 @@ impl FileCredentialStore {
 
 impl CredentialStore for FileCredentialStore {
     fn get(&self, host: &str, user: &str) -> Result<Option<String>, CredentialError> {
+        let _guard = crate::fsutil::lock_stores();
         let data = self.read()?;
         match data
             .entries
@@ -356,6 +357,7 @@ pub fn default_store() -> Box<dyn CredentialStore> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     fn temp_path(tag: &str) -> PathBuf {
@@ -388,6 +390,19 @@ mod tests {
         cleanup(&path);
     }
 
+    #[test]
+    fn file_store_get_quarantines_corrupt_file_under_lock() {
+        let path = temp_path("corruptget");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "not json").unwrap();
+        let st = FileCredentialStore::new(&path);
+        let _ = st.get("h", "u");
+        st.set("h", "u", "p").unwrap();
+        assert_eq!(st.get("h", "u").unwrap().as_deref(), Some("p"));
+        cleanup(&path);
+    }
+
+    #[cfg(unix)]
     #[test]
     fn file_store_permissions_and_obfuscation() {
         let path = temp_path("perm");

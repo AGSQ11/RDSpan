@@ -7,6 +7,8 @@
 //! server never sends a handshake and this test fails by design. Use a window-manager-free
 //! session (`~/.xsession` without a WM) for the test user.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::time::Duration;

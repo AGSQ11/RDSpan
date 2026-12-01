@@ -2,6 +2,8 @@
 //! Runs only with `RDSPAN_TEST_XRDP=1`; otherwise every test prints "skipped" and passes.
 //! Tests serialize through `common::xrdp_guard()` (cross-process lock).
 
+#![cfg(unix)]
+
 mod common;
 
 use std::time::{Duration, Instant};

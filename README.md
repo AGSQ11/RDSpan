@@ -279,8 +279,9 @@ Lint: `make check` (fmt, clippy with `-D warnings`, tests).
    replaces the assets of its release.
 5. The Rust toolchain is pinned so CI results do not change when a new stable release
    adds lints. When bumping it, change `channel` in `rust-toolchain.toml` and the
-   `toolchain:` input of every `dtolnay/rust-toolchain@master` step in
-   `.github/workflows/ci.yml` and `release.yml` together (the Windows MSYS2 job uses the
+   `rustup toolchain install` / `rustup default` lines of every "Install Rust toolchain"
+   step in `.github/workflows/ci.yml` and `release.yml` together (no third-party toolchain
+   action is used; the Windows MSYS2 job uses the
    msys2 `rust` package and is not covered by the pin).
 
 Before the first tag, run the workflow manually with the `snapshot` input to exercise the

@@ -472,6 +472,7 @@ mod tests {
         assert_eq!(dest_path(root, None, "a/b"), Some(PathBuf::from("/r/a_b")));
     }
 
+    #[cfg(unix)]
     #[test]
     fn local_files_to_descriptors() {
         let base = std::env::temp_dir().join(format!("rdspan-clip-test-{}", std::process::id()));

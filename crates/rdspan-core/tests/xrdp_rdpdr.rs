@@ -6,6 +6,8 @@
 //! user, so the checks run through `su rdptest -c ...`. When FUSE is not usable the test
 //! falls back to the chansrv log and says so on stderr.
 
+#![cfg(unix)]
+
 mod common;
 
 use std::fs;

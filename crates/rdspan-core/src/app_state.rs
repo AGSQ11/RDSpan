@@ -26,6 +26,7 @@ pub enum StateError {
 
 /// Window position and size.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WindowGeometry {
     /// Left edge in pixels (may be negative on multi-monitor setups).
     pub x: i32,
@@ -36,8 +37,15 @@ pub struct WindowGeometry {
     /// Height in pixels.
     pub height: u32,
     /// Whether the window was maximized.
-    #[serde(default)]
     pub maximized: bool,
+}
+
+fn lenient_window<'de, D>(d: D) -> Result<Option<WindowGeometry>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(v).unwrap_or(None))
 }
 
 /// Persisted state. Unknown JSON fields are ignored and missing ones default,
@@ -47,7 +55,9 @@ pub struct WindowGeometry {
 pub struct AppState {
     /// Recently used computers, most recent first (at most [`MAX_MRU`]).
     pub mru: Vec<String>,
-    /// Geometry of the main window when last closed.
+    /// Geometry of the main window when last closed. A malformed value is dropped
+    /// instead of discarding the rest of the state.
+    #[serde(deserialize_with = "lenient_window")]
     pub window: Option<WindowGeometry>,
     /// Last `.rdp` file opened or saved.
     pub last_settings_path: Option<PathBuf>,
@@ -186,6 +196,25 @@ mod tests {
     }
 
     #[test]
+    fn bad_or_partial_window_keeps_other_fields() {
+        let json = r#"{"mru":["a.example.com"],"trusted_rdp_hosts":["a.example.com"],"window":{"x":1,"y":2}}"#;
+        let p = tmp("partialwin");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, json).unwrap();
+        let s = AppState::load_from(&p);
+        assert_eq!(s.mru, vec!["a.example.com"]);
+        assert_eq!(s.trusted_rdp_hosts, vec!["a.example.com"]);
+        let w = s.window.unwrap();
+        assert_eq!((w.x, w.y, w.width, w.height), (1, 2, 0, 0));
+        let json = r#"{"mru":["b.example.com"],"window":"junk"}"#;
+        fs::write(&p, json).unwrap();
+        let s = AppState::load_from(&p);
+        assert_eq!(s.mru, vec!["b.example.com"]);
+        assert!(s.window.is_none());
+        fs::remove_dir_all(p.parent().unwrap().parent().unwrap()).ok();
+    }
+
+    #[test]
     fn trusted_hosts() {
         let mut s = AppState::default();
         s.trust_rdp_host(" Srv.Example ");
@@ -269,6 +298,7 @@ mod tests {
         assert!(p.ends_with("Default.rdp"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn preexisting_directory_mode_is_untouched() {
         use std::os::unix::fs::PermissionsExt;

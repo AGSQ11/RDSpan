@@ -313,6 +313,7 @@ impl TrustStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
 
     const FP1: &str = "aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11aa11";
@@ -361,12 +362,15 @@ mod tests {
             text,
             format!("[2001:db8::1]:3390 sha256:{FP1}\nhost sha256:{FP2}\n")
         );
-        let mode = fs::metadata(st.path().unwrap())
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(mode, 0o600);
+        #[cfg(unix)]
+        {
+            let mode = fs::metadata(st.path().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+        }
         fs::remove_dir_all(root).ok();
     }
 

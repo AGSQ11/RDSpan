@@ -17,8 +17,10 @@ on:
 permissions:
   contents: read
 
-# Third-party actions are pinned to major tags (v4, v2, stable), not commit SHAs, because
-# the SHAs could not be verified when this file was written. Every tool the jobs download
+# Third-party actions are pinned to major tags (v4, v2), not commit SHAs, because the SHAs
+# could not be verified when this file was written. The Rust toolchain is not installed by
+# any third-party action: the jobs run the runner's preinstalled rustup with an exact
+# version (keep it equal to rust-toolchain.toml). Every tool the jobs download
 # is pinned by version or commit and checked by SHA-256 (scripts/package-linux.sh).
 env:
   CARGO_TERM_COLOR: always
@@ -113,9 +115,10 @@ jobs:
             xvfb xauth
           # libfuse2 on 22.04; t64 name on newer images
           sudo apt-get install -y libfuse2 || sudo apt-get install -y libfuse2t64
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.97.0
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          rustup default 1.97.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-x86_64
@@ -167,9 +170,10 @@ jobs:
             xvfb xauth
           # libfuse2 on 22.04; t64 name on newer images
           sudo apt-get install -y libfuse2 || sudo apt-get install -y libfuse2t64
-      - uses: dtolnay/rust-toolchain@master
-        with:
-          toolchain: 1.97.0
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          rustup default 1.97.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-aarch64
@@ -296,6 +300,9 @@ jobs:
             # Rolling pre-release: replace it (and its tag) with the current commit.
             if gh release view snapshot --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
               gh release delete snapshot --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+            else
+              # No release, but a leftover tag would make `release create` reuse its old commit.
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/snapshot" >/dev/null 2>&1 || true
             fi
             gh release create snapshot --repo "$GITHUB_REPOSITORY" --target "$SHA" \
               --title "Snapshot ${SHA::7}" --prerelease \
