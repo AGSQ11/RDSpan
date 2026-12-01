@@ -251,6 +251,9 @@ pub enum EngineEvent {
     CredentialsRequest { request_id: u64, reason: String },
     /// Message shown by the server during logon.
     LogonMessage(String),
+    /// Security warning about this connection (for example Network Level
+    /// Authentication not in use). The UI shows a transient banner.
+    Warning(String),
     /// Automatic reconnection in progress.
     Reconnecting { attempt: u32, max: u32 },
     /// Session ended; no further events follow.

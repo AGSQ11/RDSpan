@@ -5,10 +5,38 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
+use rdspan_core::credentials::{StoreKind, default_store};
 use rdspan_core::settings::Credentials;
 
 use crate::dialog::mapping::split_user;
 use crate::ui_util::{Sender, close_on_escape, mnemonic_label, oneshot};
+
+thread_local! {
+    static STORE_KIND: std::cell::Cell<Option<StoreKind>> = const { std::cell::Cell::new(None) };
+}
+
+/// Text under "Remember me" for the backend that will hold the password.
+pub fn store_label(kind: StoreKind) -> &'static str {
+    match kind {
+        StoreKind::SecretService => "Stored in the system keyring",
+        StoreKind::File => {
+            "Stored base64-obfuscated in ~/.config/rdspan/credentials.json (no keyring found)"
+        }
+    }
+}
+
+/// The credential backend, probed once per app start off the main thread and cached.
+/// (`default_store()` itself also caches its probe for the process.)
+pub async fn store_kind() -> StoreKind {
+    if let Some(k) = STORE_KIND.with(|c| c.get()) {
+        return k;
+    }
+    let kind = gtk::gio::spawn_blocking(|| default_store().kind())
+        .await
+        .unwrap_or(StoreKind::File);
+    STORE_KIND.with(|c| c.set(Some(kind)));
+    kind
+}
 
 type SharedSender = Rc<RefCell<Option<Sender<(Credentials, bool)>>>>;
 
@@ -80,6 +108,17 @@ pub async fn prompt_titled(
     vbox.append(&grid);
     let remember = gtk::CheckButton::with_mnemonic("_Remember me");
     vbox.append(&remember);
+    let store_note = gtk::Label::new(Some("Checking where passwords are stored..."));
+    store_note.add_css_class("dim-label");
+    store_note.set_xalign(0.0);
+    store_note.set_wrap(true);
+    store_note.set_max_width_chars(48);
+    store_note.set_margin_start(24);
+    vbox.append(&store_note);
+    gtk::glib::spawn_future_local(async move {
+        let kind = store_kind().await;
+        store_note.set_text(store_label(kind));
+    });
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
     buttons.set_halign(gtk::Align::End);

@@ -9,7 +9,8 @@ Choose **Show Options** to see the tabs. **Hide Options** collapses them.
   last 10 computers.
 - **User name**: `user`, `DOMAIN\user` or `user@domain`.
 - **Allow me to save credentials**: after you connect, the password goes to the
-  Secret Service (or a private file).
+  Secret Service, or without one a 0600 file with base64-encoded (not encrypted) passwords.
+  The credentials prompt shows which.
 - **Save**, **Save As**, **Open**: standard `.rdp` files. The default file is
   `~/.config/rdspan/Default.rdp`.
 
@@ -44,7 +45,7 @@ credentials prompt.
 
 - **Connection speed**: presets (modem to LAN, or detect automatically). They set the
   wallpaper, font smoothing, composition, drag, animation and theme options.
-- **Persistent bitmap caching**, **Reconnect if the connection is dropped**.
+- **Persistent bitmap caching** (saved, not used yet), **Reconnect if the connection is dropped**.
 
 ## Advanced
 
@@ -60,12 +61,13 @@ credentials prompt.
 `rdspan file.rdp` and `rdspan rdp://...` connect without showing the dialog.
 Because the source may not be yours, RDSpan shows the mstsc "unknown publisher" dialog
 when the connection redirects drives, clipboard, printers, smart cards, ports, USB
-devices or the microphone.
+devices or the microphone, or names an RD Gateway, authentication level 0 or a shell
+or RemoteApp program. Drives, USB, microphone and camera start unticked.
 
 1. Read the remote computer name.
 2. Untick the resources you do not want to share. This applies to this connection only.
 3. Tick **Don't ask me again for connections to this computer** to skip the dialog
-   for that host. The host is kept in `~/.config/rdspan/state.json`
+   for that `host:port`. It is kept in `~/.config/rdspan/state.json`
    (`trusted_rdp_hosts`). Remove it there to ask again.
 4. Choose **Connect** or **Cancel**.
 

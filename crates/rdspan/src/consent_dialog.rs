@@ -8,7 +8,9 @@ use std::rc::Rc;
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
 use rdspan_core::app_state::AppState;
-use rdspan_core::settings::{AudioCaptureMode, ConnectionSettings, RedirectDrives};
+use rdspan_core::settings::{
+    AudioCaptureMode, AuthenticationLevel, ConnectionSettings, RedirectDrives,
+};
 
 use crate::ui_util::{close_on_escape, hint_label, oneshot, section};
 
@@ -59,6 +61,12 @@ impl Resource {
         Self::VideoCapture,
     ];
 
+    /// Whether the box starts ticked. Like mstsc: clipboard, printers and smart
+    /// cards yes; drives, USB, microphone and camera no.
+    pub fn default_on(self) -> bool {
+        matches!(self, Self::Clipboard | Self::Printers | Self::SmartCards)
+    }
+
     fn enabled(self, s: &ConnectionSettings) -> bool {
         match self {
             Self::Drives => s.drives_to_redirect != RedirectDrives::None,
@@ -101,9 +109,60 @@ pub fn apply_denied(settings: &mut ConnectionSettings, denied: &[Resource]) {
     }
 }
 
+/// Where the connection settings came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// A `.rdp` file.
+    File,
+    /// An `rdp://` URI.
+    Uri,
+}
+
+/// Program the server is asked to start (alternate shell or RemoteApp), if any.
+pub fn program(s: &ConnectionSettings) -> Option<String> {
+    if s.remote_application_mode && !s.remote_application_program.trim().is_empty() {
+        return Some(format!(
+            "RemoteApp: {}",
+            s.remote_application_program.trim()
+        ));
+    }
+    let sh = s.alternate_shell.trim();
+    (!sh.is_empty()).then(|| format!("Shell: {sh}"))
+}
+
+/// RD Gateway host, if one is configured and used.
+pub fn gateway(s: &ConnectionSettings) -> Option<&str> {
+    let g = s.gateway_hostname.trim();
+    (!g.is_empty()).then_some(g)
+}
+
+/// Whether the settings carry something the user should see before connecting
+/// (a gateway, no server authentication, a program to start).
+fn has_notable_target(s: &ConnectionSettings) -> bool {
+    gateway(s).is_some()
+        || s.authentication_level == AuthenticationLevel::ConnectWithoutWarning
+        || program(s).is_some()
+}
+
+/// The `.rdp` file warning for authentication level 0, if it applies.
+pub fn file_level0_warning(s: &ConnectionSettings, source: Source) -> Option<&'static str> {
+    (source == Source::File && s.authentication_level == AuthenticationLevel::ConnectWithoutWarning)
+        .then_some(
+            "Warning: this file turns off server authentication (authentication level 0); \
+             the computer's identity will not be checked.",
+        )
+}
+
+/// "Don't ask again" key: `host:port`, so a trusted host on one port does not
+/// cover another service on the same name.
+pub fn trust_key(s: &ConnectionSettings) -> String {
+    s.host_port()
+}
+
 /// Whether the dialog must be shown for `settings`.
 pub fn needs_consent(settings: &ConnectionSettings, state: &AppState) -> bool {
-    !enabled_resources(settings).is_empty() && !state.is_trusted_rdp_host(settings.host())
+    (!enabled_resources(settings).is_empty() || has_notable_target(settings))
+        && !state.is_trusted_rdp_host(&trust_key(settings))
 }
 
 /// Run the consent flow. Returns the (possibly reduced) settings, or `None`
@@ -112,13 +171,14 @@ pub fn needs_consent(settings: &ConnectionSettings, state: &AppState) -> bool {
 pub async fn review(
     app: &gtk::Application,
     settings: ConnectionSettings,
+    source: Source,
     state: &Rc<RefCell<AppState>>,
 ) -> Option<ConnectionSettings> {
     if !needs_consent(&settings, &state.borrow()) {
         return Some(settings);
     }
     let _hold = app.hold();
-    let host = settings.host().to_string();
+    let host = settings.host_port();
     let resources = enabled_resources(&settings);
     let (tx, rx) = oneshot::<(Vec<Resource>, bool)>();
     let tx = Rc::new(RefCell::new(Some(tx)));
@@ -149,27 +209,45 @@ pub async fn review(
     let info = gtk::Grid::new();
     info.set_row_spacing(4);
     info.set_column_spacing(12);
-    let host_label = gtk::Label::new(Some(&host));
-    for (i, (k, v)) in [
-        ("Publisher:", None),
-        ("Type:", None),
-        ("Remote computer:", Some(&host_label)),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    let mut rows: Vec<(&str, String)> = vec![
+        ("Publisher:", "Unknown publisher".into()),
+        ("Type:", "Remote Desktop Connection".into()),
+        ("Remote computer:", host.clone()),
+    ];
+    if let Some(g) = gateway(&settings) {
+        rows.push(("RD Gateway:", g.to_string()));
+    }
+    if settings.authentication_level == AuthenticationLevel::ConnectWithoutWarning {
+        rows.push((
+            "Authentication:",
+            "level 0, no server authentication".into(),
+        ));
+    }
+    if let Some(p) = program(&settings) {
+        let (k, v) = p.split_once(": ").unwrap_or(("Program", &p));
+        rows.push((
+            if k == "Shell" { "Shell:" } else { "RemoteApp:" },
+            v.to_string(),
+        ));
+    }
+    for (i, (k, v)) in rows.iter().enumerate() {
         let key = gtk::Label::new(Some(k));
         key.set_xalign(0.0);
+        key.set_yalign(0.0);
         info.attach(&key, 0, i as i32, 1, 1);
-        let val = match (v, i) {
-            (Some(l), _) => l.clone(),
-            (None, 0) => gtk::Label::new(Some("Unknown publisher")),
-            _ => gtk::Label::new(Some("Remote Desktop Connection")),
-        };
+        let val = gtk::Label::new(Some(v));
         val.set_xalign(0.0);
+        val.set_wrap(true);
+        val.set_max_width_chars(44);
+        val.set_selectable(true);
         info.attach(&val, 1, i as i32, 1, 1);
     }
     vbox.append(&info);
+    if let Some(w) = file_level0_warning(&settings, source) {
+        let l = hint_label(w);
+        l.add_css_class("error");
+        vbox.append(&l);
+    }
 
     let (frame, body) =
         section("Allow the remote computer to access the following resources on my computer:");
@@ -184,14 +262,16 @@ pub async fn review(
         .iter()
         .map(|r| {
             let c = gtk::CheckButton::with_label(r.label());
-            c.set_active(true);
+            c.set_active(r.default_on());
             body.append(&c);
             (*r, c)
         })
         .collect();
     vbox.append(&frame);
 
-    let again = gtk::CheckButton::with_label("Don't ask me again for connections to this computer");
+    let again = gtk::CheckButton::with_label(
+        "Don't ask me again for connections to this computer and port",
+    );
     vbox.append(&again);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -298,7 +378,47 @@ mod tests {
         s.redirect_comports = true;
         let mut st = AppState::default();
         assert!(needs_consent(&s, &st));
-        st.trust_rdp_host("srv");
+        st.trust_rdp_host(&trust_key(&s));
+        assert_eq!(trust_key(&s), "Srv:3389");
         assert!(!needs_consent(&s, &st));
+        // Another port is a different service.
+        s.server_port = 3390;
+        assert!(needs_consent(&s, &st));
+    }
+
+    #[test]
+    fn defaults_follow_mstsc() {
+        let on: Vec<_> = Resource::ALL
+            .into_iter()
+            .filter(|r| r.default_on())
+            .collect();
+        assert_eq!(
+            on,
+            [
+                Resource::Clipboard,
+                Resource::Printers,
+                Resource::SmartCards
+            ]
+        );
+    }
+
+    #[test]
+    fn notable_targets_need_consent_and_are_described() {
+        let mut s = quiet();
+        s.full_address = "srv".into();
+        let st = AppState::default();
+        assert!(!needs_consent(&s, &st));
+        s.gateway_hostname = "gw.example".into();
+        assert!(needs_consent(&s, &st));
+        assert_eq!(gateway(&s), Some("gw.example"));
+        s.gateway_hostname.clear();
+        s.alternate_shell = "cmd.exe".into();
+        assert!(needs_consent(&s, &st));
+        assert_eq!(program(&s).as_deref(), Some("Shell: cmd.exe"));
+        s.alternate_shell.clear();
+        s.authentication_level = AuthenticationLevel::ConnectWithoutWarning;
+        assert!(needs_consent(&s, &st));
+        assert!(file_level0_warning(&s, Source::File).is_some());
+        assert!(file_level0_warning(&s, Source::Uri).is_none());
     }
 }

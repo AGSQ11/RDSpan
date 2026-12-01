@@ -788,8 +788,18 @@ impl RailWin {
     }
 
     /// Raise without taking focus (z-order sync); no-op without X11.
+    ///
+    /// `XRaiseWindow` puts the window above every window on the screen, including local
+    /// non-RDSpan ones, and there is no cheap way to restrict it to "above RDSpan windows
+    /// only". So the server's z-order is applied only while one of this application's
+    /// windows is active (the user is working in RDSpan); otherwise a server could keep
+    /// drawing its windows over local applications.
     pub fn raise(&self) {
-        if self.window.is_visible() {
+        let app_active = self
+            .window
+            .application()
+            .is_some_and(|a| a.active_window().is_some());
+        if self.window.is_visible() && app_active {
             x11::raise(&self.window);
         }
     }
@@ -989,6 +999,22 @@ fn update_region(sh: &Shared, window: &gtk::Window, area: &gtk::DrawingArea) {
     surface.set_input_region(Some(&cairo::Region::create_rectangles(&rects)));
 }
 
+/// Geometry of every monitor in logical pixels (the area windows may be placed in; GTK 4
+/// exposes no work area, so panels are not subtracted).
+fn monitor_rects() -> Vec<(i32, i32, i32, i32)> {
+    let Some(display) = gdk::Display::default() else {
+        return Vec::new();
+    };
+    let list = display.monitors();
+    (0..list.n_items())
+        .filter_map(|i| list.item(i).and_downcast::<gdk::Monitor>())
+        .map(|m| {
+            let g = m.geometry();
+            (g.x(), g.y(), g.width(), g.height())
+        })
+        .collect()
+}
+
 /// Apply content geometry: exact on X11, size only elsewhere.
 fn place(w: &gtk::Window, local_frame: bool, chrome_h: i32, x: i32, y: i32, cw: i32, ch: i32) {
     if cw > 0 && ch > 0 {
@@ -1001,6 +1027,13 @@ fn place(w: &gtk::Window, local_frame: bool, chrome_h: i32, x: i32, y: i32, cw: 
         // For framed windows the X window origin is the frame origin, one title bar above
         // the content.
         let y = if local_frame { y - chrome_h } else { y };
+        // The server is not trusted with placement: keep at least 32x32 px of the window
+        // on a monitor so it can neither hide off-screen nor be parked out of reach.
+        let (fw, fh) = (
+            cw.max(1),
+            (ch + if local_frame { chrome_h } else { 0 }).max(1),
+        );
+        let (x, y) = geom::clamp_visible(x, y, fw, fh, &monitor_rects());
         x11::move_resize(w, x, y, size);
     } else {
         tracing::trace!("window placement unavailable (not X11)");

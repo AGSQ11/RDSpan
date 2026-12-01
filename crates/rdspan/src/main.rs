@@ -152,8 +152,10 @@ fn main() -> glib::ExitCode {
     // Parse before touching GTK so --help/--version work headless.
     let mut raw = std::env::args();
     let argv0 = raw.next().unwrap_or_else(|| "rdspan".into());
-    let translated = translate_mstsc_args(raw);
-    let cli = CliArgs::parse_from(std::iter::once(argv0).chain(translated));
+    let args: Vec<String> = std::iter::once(argv0)
+        .chain(translate_mstsc_args(raw))
+        .collect();
+    let cli = CliArgs::parse_from(&args);
     if cli.dump_args {
         println!("{cli:#?}");
     }
@@ -167,7 +169,7 @@ fn main() -> glib::ExitCode {
         return glib::ExitCode::from(code);
     }
 
-    app::run(cli)
+    app::run(args)
 }
 
 #[cfg(test)]

@@ -104,8 +104,19 @@ pub fn show_trust_dialog(
         l.set_max_width_chars(60);
         content.append(&l);
     }
-    let remember =
-        gtk::CheckButton::with_label("Don't ask me again for connections to this computer");
+    // Authentication level 1, never pinned: the engine proceeds only on Yes + remember.
+    let pin = prompt
+        .reason
+        .starts_with(rdspan_core::trust::PIN_REASON_PREFIX);
+    let remember = gtk::CheckButton::with_label(if pin {
+        "Pin this certificate for this computer (required to connect)"
+    } else {
+        "Don't ask me again for connections to this computer"
+    });
+    if pin {
+        remember.set_active(true);
+        remember.set_sensitive(false);
+    }
     content.append(&remember);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 8);

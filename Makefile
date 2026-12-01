@@ -3,7 +3,12 @@ PREFIX   ?= /usr/local
 DESTDIR  ?=
 FEATURES ?=
 APPID    := io.github.agsq11.rdspan
-BIN      := target/release/rdspan
+# Cargo's real target directory: `cargo metadata` (needs jq), else CARGO_TARGET_DIR, else ./target.
+TARGET_DIR := $(shell if command -v jq >/dev/null 2>&1; then cargo metadata --format-version 1 --no-deps 2>/dev/null | jq -r .target_directory; fi)
+ifeq ($(strip $(TARGET_DIR)),)
+TARGET_DIR := $(if $(CARGO_TARGET_DIR),$(CARGO_TARGET_DIR),target)
+endif
+BIN      := $(TARGET_DIR)/release/rdspan
 CARGOFLAGS := $(if $(FEATURES),--features $(FEATURES),)
 
 .PHONY: all build install uninstall check

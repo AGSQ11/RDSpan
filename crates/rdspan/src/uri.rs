@@ -3,8 +3,9 @@
 //! `rdp://full%20address=s:srv:3390&username=s:bob&audiomode=i:2`.
 //!
 //! Only a subset of keys is honoured (display, redirection, credentials
-//! prompt, gateway, experience). Others are reported and ignored, so a link
-//! cannot set an alternate shell or similar.
+//! prompt, experience). Others are reported and ignored, so a link cannot set
+//! an alternate shell, the authentication level, an RD Gateway, a second
+//! target (`alternate full address`) or the CredSSP/security-layer policy.
 
 use rdspan_core::rdpfile::parse_rdp;
 use rdspan_core::settings::ConnectionSettings;
@@ -16,7 +17,6 @@ const ALLOWED: &[&str] = &[
     "username",
     "domain",
     "prompt for credentials",
-    "authentication level",
     "administrative session",
     "connect to console",
     "screen mode id",
@@ -56,10 +56,6 @@ const ALLOWED: &[&str] = &[
     "disable menu anims",
     "disable themes",
     "autoreconnection enabled",
-    "gatewayhostname",
-    "gatewayusagemethod",
-    "gatewaycredentialssource",
-    "alternate full address",
 ];
 
 /// Whether `arg` looks like an `rdp:` URI.
@@ -166,6 +162,40 @@ mod tests {
         assert_eq!(s.drives_to_redirect.to_rdp_value(), "*");
         assert_eq!(ig, ["alternate shell"]);
         assert!(s.alternate_shell.is_empty());
+    }
+
+    #[test]
+    fn security_keys_are_not_settable_from_a_uri() {
+        let (s, ig) = parse_uri(
+            "rdp://full%20address=s:real&authentication%20level=i:0\
+             &gatewayhostname=s:evil.example&gatewayusagemethod=i:1\
+             &gatewaycredentialssource=i:4&gatewayprofileusagemethod=i:1\
+             &promptcredentialonce=i:1&enablecredsspsupport=i:0\
+             &negotiate%20security%20layer=i:0&alternate%20full%20address=s:other\
+             &remoteapplicationprogram=s:calc",
+        )
+        .unwrap();
+        assert_eq!(s.host(), "real");
+        assert_eq!(s.gateway_hostname, "");
+        assert_eq!(
+            s.authentication_level,
+            rdspan_core::settings::AuthenticationLevel::Warn
+        );
+        for k in [
+            "authentication level",
+            "gatewayhostname",
+            "gatewayusagemethod",
+            "gatewaycredentialssource",
+            "gatewayprofileusagemethod",
+            "promptcredentialonce",
+            "enablecredsspsupport",
+            "negotiate security layer",
+            "alternate full address",
+            "remoteapplicationprogram",
+        ] {
+            assert!(ig.iter().any(|i| i == k), "{k} must be ignored");
+            assert!(!ALLOWED.contains(&k));
+        }
     }
 
     #[test]

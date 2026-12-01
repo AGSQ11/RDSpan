@@ -37,6 +37,9 @@
 //! * GTK4 offers no per-window icon or skip-taskbar API: icons appear only in local title
 //!   bars; transient (owned) windows are the only ones hinted as secondary.
 //! * Notification icons, the language bar and taskbar tabs are logged and ignored.
+//! * Hostile servers: placement is clamped so at least 32x32 px of each window stays on a
+//!   monitor (`geom::clamp_visible`), at most [`MAX_WINDOWS`] windows are kept, and the
+//!   server's z-order is applied only while an RDSpan window is active (`RailWin::raise`).
 
 pub mod fb;
 pub mod geom;
@@ -62,6 +65,9 @@ pub use geom::Decorations;
 use window::{Pixels, RailWin};
 
 /// How long the window set must stay empty before the session is considered finished.
+/// Most RemoteApp windows kept at once; a hostile server cannot flood the desktop with more.
+pub const MAX_WINDOWS: usize = 256;
+
 const EMPTY_GRACE: Duration = Duration::from_millis(1500);
 
 struct Inner {
@@ -264,6 +270,11 @@ impl RailManager {
             }
             RailEvent::WindowDeleted(id) => self.remove(id),
             RailEvent::WindowSurface(u) => {
+                if !self.inner.windows.borrow().contains_key(&u.window_id)
+                    && self.inner.pixels.borrow().len() >= MAX_WINDOWS
+                {
+                    return;
+                }
                 let pixels = self
                     .inner
                     .pixels
@@ -342,6 +353,13 @@ impl RailManager {
     fn upsert(&self, w: &RailWindow) {
         if let Some(win) = self.get(w.id) {
             win.update(w, self.owner_window(w.owner).as_ref());
+            return;
+        }
+        if self.inner.windows.borrow().len() >= MAX_WINDOWS {
+            tracing::warn!(
+                id = w.id,
+                "too many RemoteApp windows ({MAX_WINDOWS}); ignoring"
+            );
             return;
         }
         // Hidden or empty windows (IME helpers, message windows) get no local window until

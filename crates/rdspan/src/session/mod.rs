@@ -775,6 +775,10 @@ impl Inner {
             // RemoteApp windows are not shown by the session window yet.
             EngineEvent::Rail(_) => {}
             EngineEvent::LogonMessage(m) => self.show_banner(&m),
+            EngineEvent::Warning(m) => {
+                tracing::warn!(warning = %m, "engine warning");
+                self.show_banner(&m);
+            }
             EngineEvent::Reconnecting { attempt, max } => {
                 // Blank canvas under the status overlay; the next Connected asks for a
                 // full redraw.

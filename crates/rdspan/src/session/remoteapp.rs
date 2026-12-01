@@ -268,6 +268,7 @@ impl Inner {
                 }
             }
             EngineEvent::LogonMessage(m) => tracing::info!(message = %m, "logon message"),
+            EngineEvent::Warning(m) => tracing::warn!(warning = %m, "engine warning"),
             EngineEvent::Reconnecting { attempt, max } => {
                 self.show_status(&format!("Attempting to reconnect ({attempt} of {max})"));
             }

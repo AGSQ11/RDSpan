@@ -22,7 +22,8 @@ Rust 1.94 or newer, GTK 4.12 or newer.
 Ubuntu / Debian:
 
     sudo apt install build-essential pkg-config cmake nasm clang libgtk-4-dev \
-        libasound2-dev libpcsclite-dev libsecret-1-dev libssl-dev
+        libasound2-dev libpcsclite-dev libsecret-1-dev libssl-dev \
+        libudev-dev   # libudev-dev is only needed for the `usb` feature
 
 Fedora:
 
@@ -64,7 +65,7 @@ Example: `make FEATURES=usb,h264-bundled`.
 | `pcscd` (`pcsc-lite`) | Smart card redirection. Socket activation is enough. Without it nothing is redirected. |
 | `libopenh264` | H.264 video. Download Cisco's official 2.6.0 or 2.7.0 binary (checked by SHA-256). Set `RDSPAN_OPENH264_PATH`, or build with `h264-bundled`. |
 | `cups` | Printer redirection (`lpstat`, `lp`). No cupsd, no printers. |
-| A Secret Service (gnome-keyring, KWallet) | Saved passwords. Without it they go to a 0600 file. |
+| A Secret Service (gnome-keyring, KWallet) | Saved passwords. Without it they go to a 0600 file, base64-encoded, NOT encrypted (see Security). |
 | PipeWire or PulseAudio (ALSA) | Sound in and microphone out |
 
 ## Command line
@@ -95,11 +96,21 @@ mstsc uses `/h:` for height, so help is `/?` or `--help`.
 URI examples: `rdspan rdp://srv:3390` and
 `rdspan "rdp://full%20address=s:srv&username=s:bob&audiomode=i:2&drivestoredirect=s:*"`.
 Keys follow the [Microsoft URI scheme](https://learn.microsoft.com/en-us/windows-server/remote/remote-desktop-services/clients/remote-desktop-uri).
-Only display, redirection, credential prompt, gateway and experience keys are honoured.
+Only display, redirection, credential prompt and experience keys are honoured. A link
+cannot set `authentication level`, an RD Gateway (`gatewayhostname`, `gatewayusagemethod`,
+`gatewaycredentialssource`, `gatewayprofileusagemethod`, `promptcredentialonce`),
+`alternate full address`, `enablecredsspsupport`, `negotiate security layer` or a shell;
+these are logged and ignored.
 
 Connections from a file or a link that turn on drive, clipboard, printer, smart card,
 port, USB or microphone redirection show the "unknown publisher" dialog first,
-like mstsc.
+like mstsc. The dialog also shows the RD Gateway, authentication level 0 and the
+shell or RemoteApp program when a `.rdp` file sets them (a file with level 0 gets a
+warning line), and ticks only Clipboard, Printers and Smart cards by default (drives,
+USB, microphone and camera start unticked). "Don't ask again" is kept per `host:port`.
+
+A second `rdspan file.rdp` or `rdspan rdp://...` while RDSpan is running opens a new
+connection window in the running instance.
 
 ## Feature parity with mstsc
 
@@ -109,9 +120,9 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | mstsc option | Status | Notes |
 |---|---|---|
 | General: computer, user, domain, save and open `.rdp` | Done | MRU list, saved credentials |
-| Remember me, prompt for credentials | Done | libsecret, file fallback |
-| NLA (CredSSP), TLS, certificate prompt | Done | Server authentication levels 0 to 3 |
-| Server authentication level | Done | Level 1 refuses untrusted certificates without asking |
+| Remember me, prompt for credentials | Done | libsecret, else a base64 file (not encrypted); the prompt says which |
+| NLA (CredSSP), TLS, certificate prompt | Partial | TLS and the certificate prompt verified; CredSSP is untested against a live server (xrdp has no NLA). Authentication levels 0 to 3. If the server falls back to TLS only, a warning banner appears. |
+| Server authentication level | Done | Level 1 connects only to pinned certificates: an unknown one gets a "Pin it now?" prompt (Yes plus remember is the only way on); a changed one is refused |
 | Display: size, full screen, colour depth, connection bar | Done | Ctrl+Alt+Break toggles full screen |
 | Dynamic resolution, smart sizing | Done | |
 | Multiple monitors, span, selected monitors | Partial | One window per monitor; Wayland cannot place windows itself |
@@ -119,7 +130,7 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | Audio "play on remote computer" | Partial | Sent as "do not play"; the connector lacks the console audio flag |
 | Microphone | Done | |
 | Keyboard: Windows key and shortcuts | Partial | Wayland needs compositor support for shortcut inhibit |
-| Clipboard: text, images | Done | Files are not copied |
+| Clipboard: text, images, files | Done | Files both ways (`text/uri-list` and FileGroupDescriptorW); received files go to a private cache dir; caps: 2 GiB and 10 000 entries per paste, 30 s stall timeout. No live file paste test. |
 | Drives | Done | `*`, lists, hot plug of `/media`, `/run/media`, `/mnt`. Symlinks not followed. |
 | Printers | Partial | CUPS, PostScript queue only. No raw drivers. |
 | Smart cards (redirection) | Partial | PC/SC. Never tried with a physical reader or a Windows server. |
@@ -129,19 +140,43 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | USB devices | Partial | Feature `usb`. Not tried with a Windows server. Needs `/dev/bus/usb` access. |
 | WebAuthn, location | Not possible | Not implemented |
 | Experience: connection type, wallpaper, themes, fonts, compression | Done | |
-| H.264 / AVC444 | Partial | Needs OpenH264; only EGFX hosts (Windows 10+, Server 2016+). xrdp never uses it. |
+| Persistent bitmap caching, network and bandwidth autodetect | Not wired | Parsed and saved in the `.rdp` file; the engine ignores them |
+| H.264 / AVC444 | Partial | Needs OpenH264; only EGFX hosts (Windows 10+, Server 2016+). xrdp never uses it. Verified only with the bundled decoder in a unit test; never against a live server. |
 | RemoteFX, planar, ClearCodec | Done | |
 | Auto-reconnect | Done | |
 | Gateway (RD Gateway, KDC proxy) | Partial | Tested only against an in-process mock. No live gateway. No consent notice screen. |
-| RemoteApp (RAIL) | Partial | Wired into the app: `remoteapplicationmode:i:1` opens no desktop window, each remote program window becomes a local window (`rail/`, `session/remoteapp.rs`); the session ends when the last window closes. Tested only against xrdp (connects, attaches, waits for the program; xrdp sends no RAIL handshake while a WM runs). Not tried live on Windows. |
+| RemoteApp (RAIL) | Partial | Wired into the app: `remoteapplicationmode:i:1` opens no desktop window, each remote program window becomes a local window (`rail/`, `session/remoteapp.rs`); the session ends when the last window closes. Unit and demo tested; no live server handshake observed (the xrdp test does not pass). Window placement is clamped to the monitors (32 px stay visible), at most 256 windows, z-order applied only while an RDSpan window is active. |
 | Entra ID sign-in | Not possible | Not implemented |
 | Load balance info, redirection | Done | |
-| Administrative session, public mode | Done | |
+| Administrative session | Done | |
+| Public mode (`/public`) | Partial | Parsed and saved only; it does not change credential or cache behaviour |
 | Restricted admin, remote guard | Partial | Settings kept in the `.rdp` file; the connector ignores them (warning) |
 | Shadowing (`/shadow`, `/control`) | Not possible | Prints a message, exit 2 |
 
 Wayland notes: window placement, capturing the Windows key and some key combinations
 depend on the compositor. Use `RDSPAN_KEYBOARD_LAYOUT` if the keyboard layout is wrong.
+
+## Security
+
+- **Links and files are untrusted.** See the consent dialog above. Drives, USB, microphone
+  and camera start unticked.
+- **Certificates.** Normal validation first; anything else goes through the authentication
+  level. Level 0 accepts everything without a prompt and ignores pins. Level 1 connects
+  only to pinned certificates: a host never seen before gets "Authentication level 1: the
+  certificate is not pinned. Pin it now?" and only Yes plus remembering lets it through
+  (the remember box is forced on); a pinned host whose certificate changed is refused.
+  Levels 2 and 3 ask. A pin never tightens trust for a certificate that chains to a
+  system CA.
+- **NLA.** CredSSP is offered unless disabled; if the server answers with TLS only, RDSpan
+  connects and shows "Network Level Authentication is not in use; the password will be sent
+  inside TLS". Set `negotiate security layer:i:0` to refuse such servers.
+- **Saved passwords.** With a Secret Service they are in the system keyring. Without one
+  they are in `~/.config/rdspan/credentials.json`: mode 0600, but only **base64-encoded,
+  not encrypted**; anyone who can read your home directory can read them. The credentials
+  prompt shows which of the two will be used. Do not share `*` drives with servers you
+  do not trust: that exposes this file too.
+- **RemoteApp** windows come from the server: they are kept on the monitors, capped at
+  256, and raised only while RDSpan is active, but treat their contents as untrusted.
 
 ## Keyboard shortcuts
 
@@ -160,9 +195,11 @@ depend on the compositor. Use `RDSPAN_KEYBOARD_LAYOUT` if the keyboard layout is
 | Your `.rdp` files | Anywhere. The dialog opens in `~/Documents`. |
 | App state (recent computers, window size, trusted hosts) | `~/.config/rdspan/state.json` |
 | Trusted certificates (like ssh `known_hosts`) | `~/.local/share/rdspan/known_hosts` |
-| Saved passwords | Secret Service; else `~/.config/rdspan/credentials.json` (mode 0600) |
+| Saved passwords | Secret Service; else `~/.config/rdspan/credentials.json` (mode 0600, passwords only base64-encoded, not encrypted) |
+| Clipboard files received from the server | `~/.cache/rdspan/clipboard/<pid>-<n>/` (mode 0700; stale ones are purged after a day) |
+| OpenH264 (user install) | `~/.local/share/rdspan/libopenh264.so` |
 
-Paths follow `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
+Paths follow `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME`.
 
 ## Environment variables
 
@@ -174,6 +211,7 @@ Paths follow `XDG_CONFIG_HOME` and `XDG_DATA_HOME`.
 | `RDSPAN_KEYBOARD_LAYOUT` | Keyboard layout to announce to the server |
 | `RDSPAN_ALLOW_ROOT_SHARE=1` | Allow sharing `/` as a drive |
 | `RDSPAN_USB` | Extra USB redirection rules (feature `usb`) |
+| `RDSPAN_PCSCD`, `RDSPAN_PCSCD_ARGS` | Test only: `pcscd` binary and arguments for the live smart card test |
 | `RUST_LOG` | Log level, for example `RUST_LOG=rdspan=debug,rdspan_core=debug` |
 
 ## Testing
@@ -189,7 +227,7 @@ variable:
     RDSPAN_TEST_XRDP_RAIL=1 cargo test -p rdspan-core --test xrdp_rail
     RDSPAN_TEST_PCSC=1 cargo test -p rdspan-core --features smartcard --test scard_live
 
-They expect the xrdp test setup in `/home/user/testinfra` (see `tests/common/mod.rs`).
+They expect the xrdp test setup in `/home/user/testinfra` (outside the repository; see `crates/rdspan-core/tests/common/mod.rs`).
 Lint: `make check` (fmt, clippy with `-D warnings`, tests).
 
 ## License

@@ -55,6 +55,10 @@ pub enum TrustDecisionKind {
     Accept,
     /// Refuse the connection.
     Reject,
+    /// Authentication level 1 and the host was never pinned: ask the user to
+    /// pin the certificate. Accepting **without** remembering is refused; the
+    /// only way to proceed is accept plus remember.
+    PinRequired,
     /// Ask the user; `warn_mismatch` is true when a different fingerprint is
     /// on file (show the stronger "identity changed" warning).
     AskUser {
@@ -63,14 +67,22 @@ pub enum TrustDecisionKind {
     },
 }
 
+/// Start of the trust-request `reason` for the level 1 pin prompt; the UI
+/// recognises it to show a mandatory "remember" choice.
+pub const PIN_REASON_PREFIX: &str =
+    "Authentication level 1: the certificate is not pinned. Pin it now?";
+
 /// mstsc server authentication policy (`authentication level:i`).
 ///
 /// - 0 (connect without warning): accept always.
-/// - 1 (do not connect): accept only when the fingerprint matches, otherwise
-///   [`Reject`](TrustDecisionKind::Reject). A host that was never seen
-///   (`Trust::Unknown`) is therefore rejected **by design**; the UI must offer
-///   a way to pin a host out of band (for example showing the fingerprint and
-///   calling [`TrustStore::remember`] after the user verified it elsewhere).
+/// - 1 (do not connect): accept only when the fingerprint matches. A changed
+///   certificate (`Trust::Mismatch`) is [`Reject`](TrustDecisionKind::Reject).
+///   A host that was never seen (`Trust::Unknown`) gives
+///   [`PinRequired`](TrustDecisionKind::PinRequired): the engine asks "Pin it
+///   now?" with [`PIN_REASON_PREFIX`] and treats accept **plus** remember as
+///   the only way to proceed (accept without remember is refused, as is a
+///   failed save). So level 1 never connects to a certificate that is not
+///   stored in `known_hosts` afterwards.
 /// - 2 (warn) and 3 (no requirement specified): accept when it matches,
 ///   otherwise ask the user.
 ///
@@ -82,7 +94,8 @@ pub fn decide(level: AuthenticationLevel, trust: &Trust) -> TrustDecisionKind {
     match (level, trust) {
         (ConnectWithoutWarning, _) => TrustDecisionKind::Accept,
         (_, Trust::Matches) => TrustDecisionKind::Accept,
-        (DoNotConnect, _) => TrustDecisionKind::Reject,
+        (DoNotConnect, Trust::Unknown) => TrustDecisionKind::PinRequired,
+        (DoNotConnect, Trust::Mismatch { .. }) => TrustDecisionKind::Reject,
         (Warn | NoRequirement, Trust::Unknown) => TrustDecisionKind::AskUser {
             warn_mismatch: false,
         },
@@ -429,7 +442,7 @@ mod tests {
             }
         );
         assert_eq!(decide(DoNotConnect, &Trust::Matches), Accept);
-        assert_eq!(decide(DoNotConnect, &Trust::Unknown), Reject);
+        assert_eq!(decide(DoNotConnect, &Trust::Unknown), PinRequired);
         assert_eq!(decide(DoNotConnect, &mm), Reject);
         assert_eq!(decide(Warn, &Trust::Matches), Accept);
         assert_eq!(

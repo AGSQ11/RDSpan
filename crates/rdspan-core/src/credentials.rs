@@ -343,16 +343,19 @@ impl CredentialStore for UnavailableStore {
     }
 }
 
-/// Chooses the backend once: with feature `keyring` the Secret Service if a
-/// probe lookup succeeds (this call blocks briefly), otherwise the `0600` file
-/// store. The choice is fixed for the lifetime of the returned store; there is
-/// no per-call silent downgrade. Check [`CredentialStore::kind`] to tell the
-/// user.
+/// Chooses the backend once per process: with feature `keyring` the Secret Service if a
+/// probe lookup succeeds (the first call blocks briefly), otherwise the `0600` file
+/// store. The probe result is cached in a `OnceLock`, so later calls neither block nor
+/// change their mind; there is no per-call silent downgrade. Check
+/// [`CredentialStore::kind`] to tell the user.
 pub fn default_store() -> Box<dyn CredentialStore> {
+    static USE_SECRET_SERVICE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     #[cfg(feature = "keyring")]
-    if SecretServiceStore::probe() {
+    if *USE_SECRET_SERVICE.get_or_init(SecretServiceStore::probe) {
         return Box::new(SecretServiceStore);
     }
+    #[cfg(not(feature = "keyring"))]
+    let _ = &USE_SECRET_SERVICE;
     match FileCredentialStore::at_default_path() {
         Some(f) => Box::new(f),
         None => Box::new(UnavailableStore),

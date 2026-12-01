@@ -35,7 +35,7 @@ use super::gateway::{self, Transport};
 use super::router::Pending;
 use super::{DisconnectReason, EngineEvent};
 use crate::settings::{AuthenticationLevel, ConnectionSettings, Credentials};
-use crate::trust::{Trust, TrustDecisionKind, TrustStore, decide};
+use crate::trust::{PIN_REASON_PREFIX, Trust, TrustDecisionKind, TrustStore, decide};
 
 /// Overall TCP connect budget (all addresses).
 pub const TCP_TIMEOUT: Duration = Duration::from_secs(20);
@@ -233,6 +233,17 @@ pub fn strict_nla_message(connector_error: &str) -> Option<String> {
         })
 }
 
+/// Status and warning text when CredSSP was offered but the server chose TLS only.
+pub const NLA_DOWNGRADE_STATUS: &str =
+    "Network Level Authentication is not in use; the password will be sent inside TLS";
+
+/// True when CredSSP/NLA was offered (loose mode) and the server selected SSL only, so
+/// the connector will not run CredSSP. Call right after the TLS upgrade is marked done.
+fn nla_downgraded(settings: &ConnectionSettings, connector: &ClientConnector) -> bool {
+    let (_, offered_credssp) = config::security_policy(settings);
+    offered_credssp && !connector.should_perform_credssp() && !connector.should_perform_entra_auth()
+}
+
 enum Outcome {
     Connected(Box<Established>),
     Redirected(Box<ServerRedirectionPdu>),
@@ -384,8 +395,14 @@ pub async fn with_prompt_pause<T>(
 pub enum TrustOutcome {
     /// Connect.
     Accept,
-    /// Refuse without asking (authentication level 1, certificate not pinned).
+    /// Refuse without asking (authentication level 1, pinned certificate changed).
     Reject,
+    /// Authentication level 1, host not pinned: ask, and proceed only when the
+    /// answer is accept plus remember (see [`decide`]).
+    Pin {
+        /// Text for `TrustRequest::reason`, starting with [`PIN_REASON_PREFIX`].
+        reason: String,
+    },
     /// Ask the user, with this reason text.
     Ask {
         /// Text for `TrustRequest::reason`.
@@ -424,6 +441,9 @@ pub fn trust_outcome(
     match decide(level, &trust) {
         TrustDecisionKind::Accept => TrustOutcome::Accept,
         TrustDecisionKind::Reject => TrustOutcome::Reject,
+        TrustDecisionKind::PinRequired => TrustOutcome::Pin {
+            reason: format!("{PIN_REASON_PREFIX} {validation_error}"),
+        },
         TrustDecisionKind::AskUser { warn_mismatch } => {
             let reason = match (&trust, warn_mismatch) {
                 (Trust::Mismatch { stored }, true) => format!(
@@ -554,6 +574,13 @@ async fn handshake(
     let n = ironrdp_tls::negotiated(&tls);
     info!(version = ?n.version, cipher = ?n.cipher_suite, "TLS established");
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    if nla_downgraded(&ctx.settings, &connector) {
+        status(ctx, NLA_DOWNGRADE_STATUS).await;
+        let _ = ctx
+            .events
+            .send(EngineEvent::Warning(NLA_DOWNGRADE_STATUS.to_owned()))
+            .await;
+    }
     let mut framed = TokioFramed::new_with_leftover(tls, leftover);
     let server_public_key = ironrdp_tls::extract_tls_server_public_key(&cert)
         .ok_or_else(|| ConnectError::Other("cannot extract the server public key".into()))?
@@ -633,9 +660,12 @@ mod tests {
             trust_outcome(ConnectWithoutWarning, &store, &hp, FP, "e"),
             TrustOutcome::Accept
         );
-        assert_eq!(
-            trust_outcome(DoNotConnect, &store, &hp, FP, "e"),
-            TrustOutcome::Reject
+        let TrustOutcome::Pin { reason } = trust_outcome(DoNotConnect, &store, &hp, FP, "e") else {
+            panic!("level 1, unknown host: expected Pin")
+        };
+        assert!(
+            reason.starts_with(PIN_REASON_PREFIX) && reason.ends_with(" e"),
+            "{reason}"
         );
         assert_eq!(
             trust_outcome(Warn, &store, &hp, FP, "e"),

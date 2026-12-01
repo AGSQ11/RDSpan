@@ -540,6 +540,29 @@ pub(super) fn make_trust_callback(
                 on_reject(true);
                 false
             }
+            TrustOutcome::Pin { reason } => {
+                info!(%fp, %key, "asking the user to pin the server certificate (authentication level 1)");
+                let answer = tokio::task::block_in_place(|| {
+                    pending.request_trust_blocking(&events, &host, der, &reason)
+                });
+                // Accept without remember is refused: level 1 connects only to pinned certificates.
+                if answer.accept && answer.remember {
+                    match store.remember(&key, &fp) {
+                        Ok(()) => true,
+                        Err(e) => {
+                            warn!("cannot pin the certificate, refusing: {e}");
+                            on_reject(false);
+                            false
+                        }
+                    }
+                } else {
+                    if answer.accept {
+                        warn!(%key, "level 1: accepted without remembering; refusing");
+                    }
+                    on_reject(false);
+                    false
+                }
+            }
             TrustOutcome::Ask { reason } => {
                 info!(%fp, %key, "asking the user to trust the server certificate");
                 let answer = tokio::task::block_in_place(|| {
@@ -1285,11 +1308,27 @@ mod tests {
         assert!(rx.try_recv().is_err());
         let _ = std::fs::remove_file(path);
 
-        // level 1: refused without a prompt
-        let (cb, _p, mut rx, rejected, path) = cb_fixture(AuthenticationLevel::DoNotConnect, "l1");
+        // level 1, unpinned: accept without remember is refused
+        let (cb, pending, rx, rejected, path) = cb_fixture(AuthenticationLevel::DoNotConnect, "l1");
+        let h = answer_next(pending, rx, true, false);
         assert!(!call(&cb, b"z").await);
-        assert!(rx.try_recv().is_err());
+        let (_rx, reason) = h.await.unwrap();
+        assert!(
+            reason.starts_with(crate::trust::PIN_REASON_PREFIX),
+            "{reason}"
+        );
         assert!(rejected.load(Ordering::SeqCst));
+        let _ = std::fs::remove_file(path);
+
+        // level 1, unpinned: accept plus remember pins and connects, later without a prompt
+        let (cb, pending, rx, rejected, path) =
+            cb_fixture(AuthenticationLevel::DoNotConnect, "l1b");
+        let h = answer_next(pending, rx, true, true);
+        assert!(call(&cb, b"z").await);
+        let (mut rx, _) = h.await.unwrap();
+        assert!(!rejected.load(Ordering::SeqCst));
+        assert!(call(&cb, b"z").await);
+        assert!(rx.try_recv().is_err());
         let _ = std::fs::remove_file(path);
     }
 }

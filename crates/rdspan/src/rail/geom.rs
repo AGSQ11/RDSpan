@@ -137,6 +137,63 @@ pub fn has_caption(w: &RailWindow) -> bool {
     w.style & style::CAPTION == style::CAPTION
 }
 
+/// Smallest part of a window (per axis) that must stay on a monitor.
+pub const MIN_VISIBLE: i32 = 32;
+
+/// Keep a server-placed window reachable: when fewer than `MIN_VISIBLE` x `MIN_VISIBLE`
+/// pixels (or the whole window if smaller) of the `w` x `h` rectangle at `(x, y)` lie inside
+/// the union of `monitors` (`(x, y, w, h)` each), move it to the monitor it overlaps most
+/// (else the nearest one) just far enough that exactly that much is visible. A window that
+/// already shows enough on any monitor, or an empty monitor list, is left alone.
+pub fn clamp_visible(
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    monitors: &[(i32, i32, i32, i32)],
+) -> (i32, i32) {
+    if monitors.is_empty() {
+        return (x, y);
+    }
+    let (w, h) = (w.max(1), h.max(1));
+    let need_w = w.min(MIN_VISIBLE);
+    let need_h = h.min(MIN_VISIBLE);
+    let overlap = |m: &(i32, i32, i32, i32)| {
+        let ow = (x + w).min(m.0 + m.2) as i64 - x.max(m.0) as i64;
+        let oh = (y + h).min(m.1 + m.3) as i64 - y.max(m.1) as i64;
+        (ow, oh)
+    };
+    if monitors.iter().any(|m| {
+        let (ow, oh) = overlap(m);
+        ow >= need_w as i64 && oh >= need_h as i64
+    }) {
+        return (x, y);
+    }
+    // Best monitor: largest overlap area, else the closest centre.
+    let centre =
+        |m: &(i32, i32, i32, i32)| (m.0 as i64 + m.2 as i64 / 2, m.1 as i64 + m.3 as i64 / 2);
+    let (wx, wy) = (x as i64 + w as i64 / 2, y as i64 + h as i64 / 2);
+    let best = monitors
+        .iter()
+        .max_by_key(|m| {
+            let (ow, oh) = overlap(m);
+            let area = if ow > 0 && oh > 0 { ow * oh } else { 0 };
+            let (cx, cy) = centre(m);
+            (area, -((cx - wx).pow(2) + (cy - wy).pow(2)))
+        })
+        .copied()
+        .unwrap_or(monitors[0]);
+    let nx = x.clamp(
+        best.0 - w + need_w,
+        (best.0 + best.2 - need_w).max(best.0 - w + need_w),
+    );
+    let ny = y.clamp(
+        best.1 - h + need_h,
+        (best.1 + best.3 - need_h).max(best.1 - h + need_h),
+    );
+    (nx, ny)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -233,5 +290,27 @@ mod tests {
             Some(gdk::SurfaceEdge::NorthWest)
         );
         assert_eq!(surface_edge(RailMoveType::Move), None);
+    }
+
+    #[test]
+    fn clamp_keeps_windows_reachable() {
+        let mons = [(0, 0, 1920, 1080), (1920, 0, 1280, 1024)];
+        // Fully visible: untouched, also across the seam.
+        assert_eq!(clamp_visible(100, 100, 800, 600, &mons), (100, 100));
+        assert_eq!(clamp_visible(1800, 100, 800, 600, &mons), (1800, 100));
+        // Far off to the right/bottom/left/top: 32 px stay on the nearest monitor.
+        assert_eq!(clamp_visible(9000, 100, 800, 600, &mons), (3200 - 32, 100));
+        assert_eq!(clamp_visible(100, 9000, 800, 600, &mons), (100, 1080 - 32));
+        assert_eq!(clamp_visible(-5000, 100, 800, 600, &mons), (-800 + 32, 100));
+        assert_eq!(
+            clamp_visible(100, -30000, 800, 600, &mons),
+            (100, -600 + 32)
+        );
+        // Sliver of 10 px visible is not enough.
+        assert_eq!(clamp_visible(-790, 10, 800, 600, &mons), (-768, 10));
+        // Tiny window: only its own size must stay inside.
+        assert_eq!(clamp_visible(5000, 5000, 10, 10, &mons[..1]), (1910, 1070));
+        // No monitors known: unchanged.
+        assert_eq!(clamp_visible(-9, -9, 10, 10, &[]), (-9, -9));
     }
 }
