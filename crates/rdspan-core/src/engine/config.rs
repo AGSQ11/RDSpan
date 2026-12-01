@@ -108,7 +108,7 @@ pub fn wants_monitors(settings: &ConnectionSettings) -> bool {
 /// The primary monitor (or the first) is moved to 0,0 and the others keep their relative
 /// positions. Returns `None` for no monitors. A layout of more than 16 is cut to the
 /// primary and its 15 nearest neighbours, and one wider or taller than [`MAX_DESKTOP`] is
-/// clipped to it (see [`fit_layout`]), so the monitors always lie inside the returned size.
+/// clipped to it (see `fit_layout`), so the monitors always lie inside the returned size.
 pub fn initial_monitor_layout(
     specs: &[MonitorSpec],
 ) -> Option<(ironrdp_pdu::gcc::ClientMonitorData, (u16, u16))> {

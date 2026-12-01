@@ -739,6 +739,101 @@ impl Active<'_> {
         }
     }
 
+    /// Map a graceful-disconnect `Terminate` to the [`SessionEnd`] the session finishes with.
+    async fn terminate_end(&mut self, reason: &GracefulDisconnectReason) -> SessionEnd {
+        let (reason, text) = map_terminate(reason);
+        if let Some(t) = text {
+            self.emit(EngineEvent::Error(t)).await;
+        }
+        // A bare "user requested" MCS disconnect that we did not ask for carries
+        // no error info. Windows servers always hand out an auto-reconnect
+        // cookie, so with a cookie this is a dropped session and auto-reconnect
+        // applies; without one the server ended the session on purpose.
+        // Real network loss (EOF / read error) always reconnects, see `run`.
+        match reason {
+            DisconnectReason::UserInitiated if self.state.cookie.is_some() => {
+                SessionEnd::Lost("the server closed the connection".into())
+            }
+            DisconnectReason::UserInitiated => {
+                SessionEnd::Server(DisconnectReason::ServerInitiated)
+            }
+            other => SessionEnd::Server(other),
+        }
+    }
+
+    /// Outputs that need no graphics bookkeeping; shared by the main loop and the
+    /// reactivation sequence. Returns the session end for outputs that end the session.
+    async fn handle_passive_output(&mut self, out: ActiveStageOutput) -> Option<SessionEnd> {
+        match out {
+            ActiveStageOutput::ResponseFrame(_)
+            | ActiveStageOutput::GraphicsUpdate(_)
+            | ActiveStageOutput::Terminate(_)
+            | ActiveStageOutput::DeactivateAll => {
+                warn!("output not routed through handle_passive_output");
+            }
+            ActiveStageOutput::PointerDefault => {
+                self.emit(EngineEvent::Pointer(PointerEvent::Default)).await
+            }
+            ActiveStageOutput::PointerHidden => {
+                self.emit(EngineEvent::Pointer(PointerEvent::Hidden)).await
+            }
+            ActiveStageOutput::PointerPosition { x, y } => {
+                self.emit(EngineEvent::Pointer(PointerEvent::Position { x, y }))
+                    .await;
+            }
+            ActiveStageOutput::PointerBitmap(p) => {
+                self.emit(EngineEvent::Pointer(PointerEvent::Bitmap {
+                    width: p.width,
+                    height: p.height,
+                    hotspot_x: p.hotspot_x,
+                    hotspot_y: p.hotspot_y,
+                    rgba: p.bitmap_data.clone(),
+                }))
+                .await
+            }
+            ActiveStageOutput::SessionId(id) => {
+                debug!(id, "session id");
+                self.state.session_id = Some(id);
+            }
+            ActiveStageOutput::SaveSessionInfo { logon_complete } => {
+                debug!(logon_complete, "save session info");
+            }
+            ActiveStageOutput::LogonErrors(info) => {
+                let msg = logon_message(&info);
+                info!(%msg, "logon notification");
+                self.emit(EngineEvent::LogonMessage(msg)).await;
+            }
+            ActiveStageOutput::AutoReconnectCookie(c) => {
+                debug!("auto-reconnect cookie updated");
+                self.state.cookie = Some(c);
+            }
+            ActiveStageOutput::AutoReconnectFailed => {
+                warn!("server rejected the auto-reconnect cookie");
+                self.state.cookie = None;
+            }
+            ActiveStageOutput::ServerRedirection(pdu) => {
+                return Some(SessionEnd::Redirect(pdu));
+            }
+            ActiveStageOutput::MonitorLayout(m) => {
+                debug!(monitors = m.len(), "server monitor layout (ignored)")
+            }
+            ActiveStageOutput::WindowingOrders(o) => {
+                super::rail::forward_windowing_orders(&mut self.stage, o)
+            }
+            ActiveStageOutput::WindowSurfaceUpdates(u) => {
+                super::rail::forward_window_surfaces(&mut self.stage, u)
+            }
+            ActiveStageOutput::MultitransportRequest(p) => {
+                debug!(
+                    request_id = p.request_id,
+                    "multitransport request (UDP not implemented)"
+                );
+            }
+            ActiveStageOutput::AutoDetect(r) => debug!(?r, "auto-detect"),
+        }
+        None
+    }
+
     async fn handle_outputs(
         &mut self,
         reader: &mut Reader,
@@ -750,92 +845,21 @@ impl Active<'_> {
             match out {
                 ActiveStageOutput::ResponseFrame(f) => self.write(&f).await?,
                 ActiveStageOutput::GraphicsUpdate(r) => rects.push(r),
-                ActiveStageOutput::PointerDefault => {
-                    self.emit(EngineEvent::Pointer(PointerEvent::Default)).await
-                }
-                ActiveStageOutput::PointerHidden => {
-                    self.emit(EngineEvent::Pointer(PointerEvent::Hidden)).await
-                }
-                ActiveStageOutput::PointerPosition { x, y } => {
-                    self.emit(EngineEvent::Pointer(PointerEvent::Position { x, y }))
-                        .await;
-                }
-                ActiveStageOutput::PointerBitmap(p) => {
-                    self.emit(EngineEvent::Pointer(PointerEvent::Bitmap {
-                        width: p.width,
-                        height: p.height,
-                        hotspot_x: p.hotspot_x,
-                        hotspot_y: p.hotspot_y,
-                        rgba: p.bitmap_data.clone(),
-                    }))
-                    .await
-                }
                 ActiveStageOutput::Terminate(reason) => {
                     self.flush_damage(&std::mem::take(&mut rects)).await;
-                    let (reason, text) = map_terminate(&reason);
-                    if let Some(t) = text {
-                        self.emit(EngineEvent::Error(t)).await;
-                    }
-                    // A bare "user requested" MCS disconnect that we did not ask for carries
-                    // no error info. Windows servers always hand out an auto-reconnect
-                    // cookie, so with a cookie this is a dropped session and auto-reconnect
-                    // applies; without one the server ended the session on purpose.
-                    // Real network loss (EOF / read error) always reconnects, see `run`.
-                    return Ok(Some(match reason {
-                        DisconnectReason::UserInitiated if self.state.cookie.is_some() => {
-                            SessionEnd::Lost("the server closed the connection".into())
-                        }
-                        DisconnectReason::UserInitiated => {
-                            SessionEnd::Server(DisconnectReason::ServerInitiated)
-                        }
-                        other => SessionEnd::Server(other),
-                    }));
+                    return Ok(Some(self.terminate_end(&reason).await));
                 }
                 ActiveStageOutput::DeactivateAll => {
                     self.flush_damage(&std::mem::take(&mut rects)).await;
-                    if !self.reactivate(reader, rx).await? {
-                        return Ok(Some(SessionEnd::User));
+                    if let Some(end) = self.reactivate(reader, rx).await? {
+                        return Ok(Some(end));
                     }
                 }
-                ActiveStageOutput::SessionId(id) => {
-                    debug!(id, "session id");
-                    self.state.session_id = Some(id);
+                other => {
+                    if let Some(end) = self.handle_passive_output(other).await {
+                        return Ok(Some(end));
+                    }
                 }
-                ActiveStageOutput::SaveSessionInfo { logon_complete } => {
-                    debug!(logon_complete, "save session info");
-                }
-                ActiveStageOutput::LogonErrors(info) => {
-                    let msg = logon_message(&info);
-                    info!(%msg, "logon notification");
-                    self.emit(EngineEvent::LogonMessage(msg)).await;
-                }
-                ActiveStageOutput::AutoReconnectCookie(c) => {
-                    debug!("auto-reconnect cookie updated");
-                    self.state.cookie = Some(c);
-                }
-                ActiveStageOutput::AutoReconnectFailed => {
-                    warn!("server rejected the auto-reconnect cookie");
-                    self.state.cookie = None;
-                }
-                ActiveStageOutput::ServerRedirection(pdu) => {
-                    return Ok(Some(SessionEnd::Redirect(pdu)));
-                }
-                ActiveStageOutput::MonitorLayout(m) => {
-                    debug!(monitors = m.len(), "server monitor layout (ignored)")
-                }
-                ActiveStageOutput::WindowingOrders(o) => {
-                    super::rail::forward_windowing_orders(&mut self.stage, o)
-                }
-                ActiveStageOutput::WindowSurfaceUpdates(u) => {
-                    super::rail::forward_window_surfaces(&mut self.stage, u)
-                }
-                ActiveStageOutput::MultitransportRequest(p) => {
-                    debug!(
-                        request_id = p.request_id,
-                        "multitransport request (UDP not implemented)"
-                    );
-                }
-                ActiveStageOutput::AutoDetect(r) => debug!(?r, "auto-detect"),
             }
         }
         self.flush_damage(&rects).await;
@@ -853,11 +877,11 @@ impl Active<'_> {
         &mut self,
         reader: &mut Reader,
         rx: &mut UnboundedReceiver<SessionInput>,
-    ) -> Result<bool, String> {
+    ) -> Result<Option<SessionEnd>, String> {
         debug!("deactivation-reactivation");
         let tx = self.ctx.session_tx.clone();
         let mut requeue = Vec::new();
-        let outcome = {
+        let ended = {
             let work = tokio::time::timeout(REACTIVATION_TIMEOUT, self.reactivate_steps(reader));
             tokio::pin!(work);
             loop {
@@ -865,7 +889,7 @@ impl Active<'_> {
                     r = &mut work => break r.unwrap_or_else(|_| Err("reactivation timed out".into())),
                     item = rx.recv() => match item {
                         Some(SessionInput::Command(EngineCommand::Disconnect)) | None => {
-                            return Ok(false);
+                            return Ok(Some(SessionEnd::User));
                         }
                         Some(other) => requeue.push(other),
                     },
@@ -875,7 +899,9 @@ impl Active<'_> {
         for i in requeue {
             let _ = tx.send(i);
         }
-        outcome?;
+        if let Some(end) = ended? {
+            return Ok(Some(end));
+        }
         let (w, h) = (self.image.width(), self.image.height());
         if (w, h) != self.announced {
             self.announced = (w, h);
@@ -892,10 +918,13 @@ impl Active<'_> {
         }
         self.request_redraw().await?;
         self.catch_up();
-        Ok(true)
+        Ok(None)
     }
 
-    async fn reactivate_steps(&mut self, reader: &mut Reader) -> Result<(), String> {
+    async fn reactivate_steps(
+        &mut self,
+        reader: &mut Reader,
+    ) -> Result<Option<SessionEnd>, String> {
         let mut seq = self.factory.create();
         let mut buf = WriteBuf::new();
         loop {
@@ -916,9 +945,27 @@ impl Active<'_> {
                         .process(&mut self.image, Action::X224, &pdu, reader.last_read_at())
                         .map_err(|e| format!("reactivation: {}", e.report()))?;
                     for o in outs {
-                        if let ActiveStageOutput::ResponseFrame(f) = o {
-                            self.write(&f).await?;
+                        match o {
+                            ActiveStageOutput::ResponseFrame(f) => self.write(&f).await?,
+                            // Pixels are already composited into `self.image`, which is kept
+                            // when the size matches; the full refresh after reactivation (or
+                            // the next damage) repaints, so per-rect updates are dropped here.
+                            ActiveStageOutput::GraphicsUpdate(_) => {}
+                            ActiveStageOutput::Terminate(reason) => {
+                                return Ok(Some(self.terminate_end(&reason).await));
+                            }
+                            ActiveStageOutput::DeactivateAll => {
+                                warn!("DeactivateAll during reactivation ignored");
+                            }
+                            other => {
+                                if let Some(end) = self.handle_passive_output(other).await {
+                                    return Ok(Some(end));
+                                }
+                            }
                         }
+                    }
+                    for ev in super::rail::drain_events(&mut self.stage) {
+                        self.emit(ev).await;
                     }
                     continue;
                 }
@@ -955,11 +1002,19 @@ impl Active<'_> {
                     ) {
                         return Err("reactivation: invalid static channel chunk size".into());
                     }
-                    self.image = DecodedImage::new(
-                        PixelFormat::BgrX32,
-                        desktop_size.width,
-                        desktop_size.height,
-                    );
+                    // Frames composited during reactivation (e.g. the first EGFX frame after
+                    // ResetGraphics) already live in `self.image`; keep it when it has the
+                    // new size and only allocate a blank one otherwise.
+                    if !reuse_image(
+                        (self.image.width(), self.image.height()),
+                        (desktop_size.width, desktop_size.height),
+                    ) {
+                        self.image = DecodedImage::new(
+                            PixelFormat::BgrX32,
+                            desktop_size.width,
+                            desktop_size.height,
+                        );
+                    }
                     self.fastpath = input_flags
                         .intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2);
                     self.refresh_rect = refresh_rect_support;
@@ -969,7 +1024,7 @@ impl Active<'_> {
                         h = desktop_size.height,
                         "reactivated"
                     );
-                    return Ok(());
+                    return Ok(None);
                 }
                 ConnectionActivationState::Redirected { .. } => {
                     return Err("server redirected during reactivation".into());
@@ -1033,14 +1088,23 @@ impl Active<'_> {
     }
 }
 
+/// True when the existing image can be kept across reactivation (same desktop size).
+fn reuse_image(old: (u16, u16), new: (u16, u16)) -> bool {
+    old == new
+}
+
 /// True when `pdu` is an MCS Send Data Indication on a channel other than the I/O
-/// channel (a static or dynamic virtual channel), which the connector cannot consume.
+/// channel (a static or dynamic virtual channel), or a Disconnect Provider Ultimatum;
+/// the connector cannot consume either, the active stage turns them into data / `Terminate`.
 fn is_other_channel_pdu(pdu: &[u8], io_channel_id: u16) -> bool {
     use ironrdp_pdu::mcs::McsMessage;
     use ironrdp_pdu::x224::X224;
     matches!(
         ironrdp_core::decode::<X224<McsMessage<'_>>>(pdu),
         Ok(X224(McsMessage::SendDataIndication(m))) if m.channel_id != io_channel_id
+    ) || matches!(
+        ironrdp_core::decode::<X224<McsMessage<'_>>>(pdu),
+        Ok(X224(McsMessage::DisconnectProviderUltimatum(_)))
     )
 }
 
@@ -1055,6 +1119,23 @@ mod tests {
             right: r,
             bottom: b,
         }
+    }
+
+    #[test]
+    fn image_reuse_only_on_equal_size() {
+        assert!(reuse_image((1920, 1080), (1920, 1080)));
+        assert!(!reuse_image((1920, 1080), (1280, 720)));
+        assert!(!reuse_image((1280, 1080), (1920, 1080)));
+    }
+
+    #[test]
+    fn dpu_is_routed_to_the_active_stage() {
+        use ironrdp_pdu::mcs::{DisconnectProviderUltimatum, DisconnectReason};
+        let b = ironrdp_core::encode_vec(&ironrdp_pdu::x224::X224(
+            DisconnectProviderUltimatum::from_reason(DisconnectReason::ProviderInitiated),
+        ))
+        .unwrap();
+        assert!(is_other_channel_pdu(&b, 1003));
     }
 
     #[test]

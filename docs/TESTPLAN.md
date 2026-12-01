@@ -1,10 +1,11 @@
 # RDSpan test plan for Windows hosts
 Run top to bottom, about two hours. Sections are in risk order.
 If section 1 fails, stop and report: most later items depend on it.
-Expected results follow the README parity matrix and docs/REVIEW.md sections 4 and 5.
+Expected results follow the README parity matrix and docs/REVIEW.md sections 4 and 5 and the 1.1.0 status section.
+Serial ports are item 5.4 and the time zone check is section 9.
 Hosts: W = Windows 10 or 11 Pro with RDP on. S = Server 2019 or 2022 (repeat sections 1 and 2 only).
 ```bash
-APP=./rdspan-1.0.0-x86_64.AppImage   # adjust
+APP=./rdspan-1.1.0-x86_64.AppImage   # adjust
 HOST=win11.example.lan
 LOG_CONN=rdspan=debug,rdspan_core=debug,ironrdp_connector=debug
 LOG_GFX=rdspan_core=debug,ironrdp_egfx=debug,ironrdp_session=debug
@@ -25,7 +26,7 @@ systemctl status pcscd | head -3        # smart cards
 lpstat -e                               # CUPS queues
 ls ~/.local/share/rdspan/libopenh264.so # Cisco 2.6.0 or 2.7.0, or set RDSPAN_OPENH264_PATH
 ```
-Without libopenh264 only planar, RFX and ClearCodec run. That is expected.
+Without libopenh264 only planar, RFX, Progressive and ClearCodec run. That is expected.
 State paths (follow XDG_*):
 
 | What | Path |
@@ -53,7 +54,7 @@ sed -E -e "s/$HOST/HOST/g" -e 's/[A-Za-z0-9._-]+@[A-Za-z0-9.-]+/USER@DOMAIN/g' \
 ```
 
 ## 1 First connection and NLA
-CredSSP has never run against a real server. Start from a clean state.
+NTLM CredSSP is verified against the FreeRDP 3.32 shadow server only (strict and loose, wrong password, trust prompt). It has never run against Windows, and Kerberos never ran live. Start from a clean state.
 1.1 Password, local account, NLA on, default level.
 ```bash
 RUST_LOG=$LOG_CONN $APP /v:$HOST 2> rdspan.log

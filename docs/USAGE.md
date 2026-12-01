@@ -34,6 +34,8 @@ credentials prompt.
 - **Remote audio recording**: use the microphone.
 - **Keyboard**: where to send Windows key and Alt+Tab. On Wayland this needs the
   compositor to allow shortcut inhibition.
+- **Time zone**: the remote session uses this computer's time zone (set `RDSPAN_TIMEZONE`
+  to announce another one). The server must allow time zone redirection.
 - **Local devices and resources**: Printers, Clipboard. **More** opens:
   - Smart cards (needs `pcscd`)
   - Ports (serial only): local `/dev/ttyS*` (real UARTs), `ttyUSB*` and `ttyACM*` appear on the remote as `COM1`.. (`ttyS0` is `COM1`). Your user needs access to the device nodes: the `dialout` group (`uucp` on Arch/Fedora), then log in again. ModemManager probes USB serial adapters and can hold them open: stop it or add a udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` for the adapter. To choose ports yourself add `rdspan serialports:s:/dev/ttyUSB0=COM3;/dev/ttyS1=COM1` to the `.rdp` file (an RDSpan key; mstsc has none). Parallel ports are not supported.
@@ -104,4 +106,6 @@ When the session ends or drops, a dialog offers **Reconnect**.
 
 - Wrong keys: set `RDSPAN_KEYBOARD_LAYOUT`.
 - No H.264: install Cisco OpenH264 and set `RDSPAN_OPENH264_PATH`.
+- Black screen or corrupt picture: try `RDSPAN_EGFX=0` (classic bitmap path), then `RDSPAN_H264=0`.
+- Wrong time on the remote: check `timedatectl`, or set `RDSPAN_TIMEZONE`.
 - Logs: `RUST_LOG=debug rdspan ...`.

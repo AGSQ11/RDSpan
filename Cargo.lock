@@ -3628,7 +3628,7 @@ dependencies = [
 
 [[package]]
 name = "rdspan"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "clap",
  "gtk4",
@@ -3641,7 +3641,7 @@ dependencies = [
 
 [[package]]
 name = "rdspan-core"
-version = "1.0.0"
+version = "1.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",

@@ -97,9 +97,18 @@ impl EngineContext {
 struct GfxLogHandler {
     codecs: std::collections::BTreeMap<&'static str, u64>,
     frames: u64,
+    summarized: bool,
 }
 
 impl GfxLogHandler {
+    /// Log the codec summary once, whether the channel was closed by the server or dropped.
+    fn log_summary(&mut self) {
+        if !self.summarized {
+            self.summarized = true;
+            info!(frames = self.frames, codecs = ?self.codecs, "EGFX channel closed");
+        }
+    }
+
     /// Count one update decoded with `codec`; logs the first one.
     fn note_codec(&mut self, codec: &'static str) {
         let n = self.codecs.entry(codec).or_insert(0);
@@ -127,7 +136,13 @@ impl GraphicsPipelineHandler for GfxLogHandler {
     }
 
     fn on_close(&mut self) {
-        info!(frames = self.frames, codecs = ?self.codecs, "EGFX channel closed");
+        self.log_summary();
+    }
+}
+
+impl Drop for GfxLogHandler {
+    fn drop(&mut self) {
+        self.log_summary();
     }
 }
 
@@ -209,6 +224,8 @@ mod tests {
         assert_eq!(h.codecs["Planar"], 2);
         assert_eq!(h.codecs["Progressive"], 1);
         assert_eq!(h.frames, 1);
+        h.on_close();
+        assert!(h.summarized);
         assert_eq!(codec_name(Codec1Type::RemoteFx), "RemoteFX");
         assert_eq!(codec_name(Codec1Type::Avc420), "AVC420");
     }
