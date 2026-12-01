@@ -82,7 +82,7 @@ const SERIAL_ID_BASE: u32 = 0x0003_0000;
 const WATCH_PERIOD: Duration = Duration::from_secs(2);
 /// Upper bound for one `lpstat` call.
 const LPSTAT_TIMEOUT: Duration = Duration::from_secs(4);
-/// Overall deadline of [`prepare`] (drive resolution, CUPS, PC/SC probe).
+/// Overall deadline of [`prepare`] (drive resolution, CUPS, PC/SC probe, serial discovery).
 const PREPARE_DEADLINE: Duration = Duration::from_secs(5);
 /// Most drives announced at once (each share holds descriptors and server-side state).
 const MAX_DRIVES: usize = 16;
@@ -1383,8 +1383,10 @@ fn prepare_blocking(
     }
 }
 
-/// Resolve drives, enumerate CUPS printers and probe PC/SC on a blocking thread, with an
-/// overall 5 s deadline (on expiry nothing is redirected). The runner calls this right
+/// Resolve drives, enumerate CUPS printers, probe PC/SC and discover serial ports on a
+/// blocking thread, with an overall 5 s deadline (on expiry nothing is redirected).
+/// Serial discovery reads sysfs and, only when sysfs lacks the `type` attribute, opens the
+/// node with `O_NONBLOCK | O_NOCTTY`, so it does not hang on modem lines. The runner calls this right
 /// before building the connector and hands the result over in [`EngineContext`].
 pub async fn prepare(settings: &crate::settings::ConnectionSettings) -> RdpdrPlan {
     let drives = settings.drives_to_redirect.clone();
@@ -1414,7 +1416,7 @@ pub async fn prepare(settings: &crate::settings::ConnectionSettings) -> RdpdrPla
 }
 
 /// Build the RDPDR channel for the session from the prepared plan, or `None` when
-/// neither drives, printers nor smart cards are to be redirected. Starts the hot-plug
+/// none of drives, printers, smart cards or serial ports are to be redirected. Starts the hot-plug
 /// watcher when requested. Does no blocking discovery itself.
 pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
     let plan = &ctx.rdpdr;
