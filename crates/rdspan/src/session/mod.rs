@@ -654,6 +654,9 @@ impl Inner {
         if previous == CloseState::Open {
             self.send(EngineCommand::Disconnect);
         }
+        if let Some(c) = &self.clipboard {
+            c.detach();
+        }
         self.window.destroy();
         (self.on_close)();
         // Break the self reference; everything is freed once GTK drops the window.
