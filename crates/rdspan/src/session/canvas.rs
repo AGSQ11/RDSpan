@@ -84,6 +84,7 @@ pub fn compute_transform(
 
 /// Map widget coordinates to remote desktop pixels, clamped to the desktop.
 /// This is the single mapping used for every view mode.
+#[cfg(test)]
 pub fn widget_to_remote(t: &Transform, x: f64, y: f64, desk_w: u32, desk_h: u32) -> (u16, u16) {
     let conv = |v: f64, off: f64, max: u32| -> u16 {
         if t.scale <= 0.0 {
@@ -96,7 +97,7 @@ pub fn widget_to_remote(t: &Transform, x: f64, y: f64, desk_w: u32, desk_h: u32)
     (conv(x, t.off_x, desk_w), conv(y, t.off_y, desk_h))
 }
 
-/// Like [`widget_to_remote`] for a window that shows only `view` of the desktop `desk`:
+/// Like `widget_to_remote` for a window that shows only `view` of the desktop `desk`:
 /// the result is in desktop coordinates, clamped to the whole desktop (not the view), so a
 /// drag that started in this window keeps reporting positions beyond its edge.
 pub fn widget_to_remote_in_view(
@@ -404,12 +405,6 @@ impl Canvas {
         (fb.desk_w, fb.desk_h)
     }
 
-    /// Size in pixels of the part of the desktop this canvas shows.
-    pub fn view_size(&self) -> (u32, u32) {
-        let v = self.state.borrow().view_rect();
-        (v.w, v.h)
-    }
-
     /// Show only `view` of the desktop (`None`: all of it) and relayout.
     pub fn set_view(&self, view: Option<Rect>) {
         self.state.borrow_mut().view = view;
@@ -434,7 +429,8 @@ impl Canvas {
         self.area.queue_draw();
     }
 
-    /// Number of draw callbacks executed so far.
+    /// Number of draw callbacks executed so far (used by rdspan-session-demo).
+    #[allow(dead_code)]
     pub fn frames_drawn(&self) -> u64 {
         self.drawn.get()
     }

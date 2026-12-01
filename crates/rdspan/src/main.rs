@@ -11,8 +11,7 @@ mod connect;
 mod consent_dialog;
 mod credentials_dialog;
 mod dialog;
-// The demo binary and tests use the parts of the session API the app does not.
-#[allow(dead_code)]
+mod rail;
 mod session;
 mod ui_util;
 mod uri;

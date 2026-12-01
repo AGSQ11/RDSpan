@@ -300,7 +300,7 @@ impl MoveThrottle {
     }
 }
 
-/// Behaviour options for [`install`].
+/// Behaviour options for `Input`.
 pub struct InputConfig {
     /// `keyboardhook:i` mode.
     pub keyboard_hook: KeyboardHook,
@@ -381,16 +381,6 @@ impl Input {
             self.timer_armed.clone(),
         );
     }
-}
-
-/// Install keyboard and mouse controllers on the window and canvas.
-pub fn install(
-    window: &gtk::ApplicationWindow,
-    canvas: &Canvas,
-    cmds: UnboundedSender<EngineCommand>,
-    cfg: InputConfig,
-) {
-    Input::new(cmds, cfg).install_window(window, canvas);
 }
 
 fn install_keyboard(

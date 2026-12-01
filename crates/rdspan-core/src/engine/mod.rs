@@ -6,7 +6,7 @@
 //! | module | role |
 //! |---|---|
 //! | `config` | [`ConnectionSettings`] to `ironrdp_connector::Config` |
-//! | `connect` | TCP, X.224, TLS + trust callback, CredSSP, redirection, NLA fallback |
+//! | `connect` | TCP, X.224, TLS + trust callback, CredSSP, redirection, strict NLA mode |
 //! | `session` | active stage loop, frames, pointer, reactivation, resize debounce |
 //! | `input` | [`EngineCommand`] to fast-path/slow-path input events |
 //! | `channels` | [`channels::EngineContext`] and the channel hook points |
@@ -338,6 +338,8 @@ pub fn spawn_with_monitors(
                         .await;
                 }
             });
+            // Do not wait for blocking tasks (getaddrinfo, device probes) that may hang.
+            rt.shutdown_background();
         });
     if let Err(e) = started {
         let _ = event_tx.try_send(EngineEvent::Disconnected(DisconnectReason::Error(format!(

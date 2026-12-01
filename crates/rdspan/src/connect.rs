@@ -55,6 +55,10 @@ impl Controller {
         creds: Option<Credentials>,
     ) {
         let snapshot = settings.borrow().clone();
+        if snapshot.remote_application_mode {
+            self.start_remote_app(snapshot, creds, settings);
+            return;
+        }
         // One monitor plan for the engine (initial layout) and the session windows.
         let plan = session::monitors::discover(&snapshot);
         let handle = rdspan_core::engine::spawn_with_monitors(
@@ -104,6 +108,37 @@ impl Controller {
         }
         session.present();
         *slot.borrow_mut() = Some(session);
+    }
+
+    /// RemoteApp: no desktop window, one local window per remote program window.
+    fn start_remote_app(
+        self: &Rc<Self>,
+        snapshot: ConnectionSettings,
+        creds: Option<Credentials>,
+        settings: Rc<RefCell<ConnectionSettings>>,
+    ) {
+        let handle = rdspan_core::engine::spawn(snapshot.clone(), creds.clone());
+        let guard = RefCell::new(Some(self.app.hold()));
+        let reconnecting = Rc::new(Cell::new(false));
+        let on_close: Box<dyn Fn()> = {
+            let (this, reconnecting) = (self.clone(), reconnecting.clone());
+            Box::new(move || {
+                if !reconnecting.get() {
+                    this.session_ended();
+                }
+                drop(guard.borrow_mut().take());
+            })
+        };
+        let session = session::remoteapp::open(&self.app, &snapshot, handle, on_close);
+        {
+            let this = self.clone();
+            session.set_reconnect_handler(Box::new(move || {
+                tracing::info!("reconnecting RemoteApp with the same settings");
+                reconnecting.set(true);
+                this.start(settings.clone(), creds.clone());
+            }));
+        }
+        session.present();
     }
 
     fn session_ended(&self) {

@@ -1,4 +1,4 @@
-//! Connection establishment: TCP (20 s timeout), X.224 negotiation, TLS with a trust
+//! Connection establishment: name resolution and TCP, X.224 negotiation, TLS with a trust
 //! policy, CredSSP, connection finalization and redirection.
 //!
 //! Certificate validation uses rustls with the system root store (`CertificateValidation::Strict`).
@@ -211,6 +211,9 @@ fn classify(e: &ConnectorError, flags: &TlsFlags) -> ConnectError {
         return ConnectError::CertificateRejected;
     }
     let msg = e.report().to_string();
+    if let Some(m) = strict_nla_message(&msg) {
+        return ConnectError::Other(m);
+    }
     match e.kind() {
         ConnectorErrorKind::Credssp(_) | ConnectorErrorKind::AccessDenied => {
             ConnectError::Auth(msg)
@@ -218,6 +221,16 @@ fn classify(e: &ConnectorError, flags: &TlsFlags) -> ConnectError {
         ConnectorErrorKind::Negotiation(_) => ConnectError::Negotiation(msg),
         _ => ConnectError::Other(msg),
     }
+}
+
+/// Clear message for the connector's "client advertised HYBRID ..., but server selected SSL"
+/// failure, which only happens in strict mode (NLA required, TLS not offered).
+pub fn strict_nla_message(connector_error: &str) -> Option<String> {
+    (connector_error.contains("client advertised") && connector_error.contains("server selected SSL"))
+        .then(|| {
+            "The server does not support Network Level Authentication and negotiation is disabled (strict mode)."
+                .to_owned()
+        })
 }
 
 enum Outcome {
@@ -307,6 +320,8 @@ fn tune_socket(stream: &TcpStream) {
     }
 }
 
+/// Resolve and connect. Worst case before giving up: 20 s for name resolution plus 20 s
+/// of sequential TCP attempts (5 s per address), i.e. 40 s, then the 60 s handshake limit.
 async fn tcp_connect(host: &str, port: u16) -> Result<TcpStream, ConnectError> {
     let net = |m: String| ConnectError::Network(m);
     let addrs: Vec<SocketAddr> =
@@ -347,13 +362,16 @@ pub async fn with_prompt_pause<T>(
     fut: impl Future<Output = T>,
 ) -> Option<T> {
     let start = Instant::now();
+    // Prompt time already accumulated before this call must not extend this budget.
+    let base = pending.prompt_time();
+    let extra = || pending.prompt_time().saturating_sub(base);
     tokio::pin!(fut);
     loop {
-        let deadline = start + limit + pending.prompt_time();
+        let deadline = start + limit + extra();
         tokio::select! {
             r = &mut fut => return Some(r),
             () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                if Instant::now() >= start + limit + pending.prompt_time() {
+                if Instant::now() >= start + limit + extra() {
                     return None;
                 }
             }
@@ -398,6 +416,11 @@ pub fn trust_outcome(
         return TrustOutcome::Accept;
     }
     let trust = store.lookup(host_port, fingerprint);
+    // Show both fingerprints in the store's format (`sha256:` + lowercase hex).
+    let fingerprint = &format!(
+        "sha256:{}",
+        fingerprint.replace(':', "").to_ascii_lowercase()
+    );
     match decide(level, &trust) {
         TrustDecisionKind::Accept => TrustOutcome::Accept,
         TrustDecisionKind::Reject => TrustOutcome::Reject,
@@ -729,6 +752,43 @@ mod tests {
         let out = interleave(vec![a("1.1.1.1:1"), a("[::1]:1")]);
         assert!(out[0].is_ipv4() && out[1].is_ipv6());
         assert!(interleave(vec![]).is_empty());
+    }
+
+    #[test]
+    fn strict_nla_error_is_explained() {
+        let raw =
+            "[Initiation] reason: client advertised HYBRID | HYBRID_EX, but server selected SSL";
+        let m = strict_nla_message(raw).unwrap();
+        assert!(m.contains("does not support Network Level Authentication"));
+        assert!(strict_nla_message("something else").is_none());
+    }
+
+    #[tokio::test]
+    async fn earlier_prompts_do_not_extend_the_budget() {
+        let p = Pending::default();
+        // a finished prompt of ~60 ms before the handshake starts
+        let (etx, mut erx) = tokio::sync::mpsc::channel(4);
+        let p = std::sync::Arc::new(p);
+        let p2 = std::sync::Arc::clone(&p);
+        let t = std::thread::spawn(move || p2.request_trust_blocking(&etx, "h", b"d", "r"));
+        let Some(EngineEvent::TrustRequest { request_id, .. }) = erx.recv().await else {
+            panic!()
+        };
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        p.resolve_trust(request_id, crate::engine::router::TrustAnswer::REJECT);
+        t.join().unwrap();
+        assert!(p.prompt_time() >= Duration::from_millis(50));
+        let start = Instant::now();
+        let r = with_prompt_pause(&p, Duration::from_millis(50), async {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        })
+        .await;
+        assert!(r.is_none());
+        assert!(
+            start.elapsed() < Duration::from_millis(200),
+            "old prompt time must not count: {:?}",
+            start.elapsed()
+        );
     }
 
     #[tokio::test]

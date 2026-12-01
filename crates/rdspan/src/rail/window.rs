@@ -281,16 +281,6 @@ impl RailWin {
         &self.window
     }
 
-    /// Last snapshot from the server.
-    pub fn info(&self) -> RailWindow {
-        self.shared.info.borrow().clone()
-    }
-
-    /// Whether the local window has a local frame.
-    pub fn has_local_frame(&self) -> bool {
-        self.shared.local_frame
-    }
-
     fn install_draw(&self) {
         let sh = self.shared.clone();
         self.area.set_draw_func(move |_, cr, w, h| {

@@ -1,6 +1,6 @@
 //! The remote session window: canvas, input, connection bar, status and dialogs.
 //!
-//! Entry point: [`open_session`]. The window owns the [`EngineHandle`]: it pumps
+//! Entry point: [`open_session_with_monitors`]. The window owns the [`EngineHandle`]: it pumps
 //! engine events on the GLib main loop and sends input commands back.
 
 pub mod canvas;
@@ -8,6 +8,7 @@ pub mod connection_bar;
 pub mod dialogs;
 pub mod input;
 pub mod monitors;
+pub mod remoteapp;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -159,23 +160,6 @@ fn status_label(css: &str, valign: gtk::Align) -> gtk::Label {
     l
 }
 
-/// Create and show the session window for `handle`.
-///
-/// `on_close` runs once when the window has closed (after the engine confirmed the
-/// disconnect or after at most two seconds).
-pub fn open_session(
-    app: &gtk::Application,
-    settings: &ConnectionSettings,
-    handle: EngineHandle,
-    on_close: Box<dyn Fn()>,
-) -> SessionWindow {
-    let multi = monitors::discover(settings).map(|plan| MultiOptions {
-        plan,
-        fullscreen: true,
-    });
-    open_session_with_monitors(app, settings, handle, on_close, multi)
-}
-
 /// Fullscreen `window` on the monitor of `slot`: its stored object while valid, else the
 /// monitor with the same connector name, else the current monitor.
 fn fullscreen_on(window: &gtk::ApplicationWindow, slot: &Slot) {
@@ -190,7 +174,7 @@ fn fullscreen_on(window: &gtk::ApplicationWindow, slot: &Slot) {
     }
 }
 
-/// Like [`open_session`] with an explicit multi monitor plan (`None`: one window, the
+/// Create and show the session window for `handle`, with an explicit multi monitor plan (`None`: one window, the
 /// behaviour of a single monitor session).
 pub fn open_session_with_monitors(
     app: &gtk::Application,
@@ -565,24 +549,6 @@ pub fn open_session_with_monitors(
 }
 
 impl SessionWindow {
-    /// The underlying window.
-    pub fn window(&self) -> &gtk::Window {
-        self.inner.window.upcast_ref()
-    }
-
-    /// Every window of the session, primary first (one per monitor in multi monitor mode).
-    pub fn windows(&self) -> Vec<gtk::Window> {
-        let mut v = vec![self.inner.window.clone().upcast::<gtk::Window>()];
-        if let Some(m) = &self.inner.multi {
-            v.extend(
-                m.others
-                    .iter()
-                    .map(|o| o.window.clone().upcast::<gtk::Window>()),
-            );
-        }
-        v
-    }
-
     /// Show the window and focus the canvas.
     pub fn present(&self) {
         if let Some(m) = &self.inner.multi {
@@ -596,11 +562,6 @@ impl SessionWindow {
         self.inner.canvas.area().grab_focus();
     }
 
-    /// Ask the engine to disconnect and close the window (waits at most two seconds).
-    pub fn disconnect(&self) {
-        self.inner.begin_close();
-    }
-
     /// Install the handler run when the user picks Reconnect in the disconnect dialog.
     pub fn set_reconnect_handler(&self, handler: Box<dyn Fn()>) {
         *self.inner.reconnect.borrow_mut() = Some(Rc::from(handler));
@@ -611,11 +572,15 @@ impl SessionWindow {
         self.inner.bar.is_pinned()
     }
 
+    // Used by rdspan-session-demo.
+    #[allow(dead_code)]
     /// Number of frame updates applied to the framebuffer so far.
     pub fn frames_applied(&self) -> u64 {
         self.inner.frames_applied.get()
     }
 
+    // Used by rdspan-session-demo.
+    #[allow(dead_code)]
     /// Number of canvas draw callbacks so far.
     pub fn frames_drawn(&self) -> u64 {
         self.inner.canvas.frames_drawn()

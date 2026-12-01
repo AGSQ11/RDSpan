@@ -147,8 +147,8 @@ pub fn initial_monitor_layout(
             Monitor {
                 left: l,
                 top: t,
-                right: l.saturating_add(edge(m.width.max(1)) - 1),
-                bottom: t.saturating_add(edge(m.height.max(1)) - 1),
+                right: l.saturating_add(edge(m.width.max(1)).saturating_sub(1)),
+                bottom: t.saturating_add(edge(m.height.max(1)).saturating_sub(1)),
                 flags: if i == pi {
                     MonitorFlags::PRIMARY
                 } else {
@@ -163,8 +163,8 @@ pub fn initial_monitor_layout(
     let miny = monitors.iter().map(|m| m.top).min()?;
     let maxx = monitors.iter().map(|m| m.right).max()?;
     let maxy = monitors.iter().map(|m| m.bottom).max()?;
-    let w = u32::try_from(maxx - minx + 1).ok()?;
-    let h = u32::try_from(maxy - miny + 1).ok()?;
+    let w = u32::try_from(maxx.saturating_sub(minx).saturating_add(1)).ok()?;
+    let h = u32::try_from(maxy.saturating_sub(miny).saturating_add(1)).ok()?;
     Some((ClientMonitorData { monitors }, clamp_desktop(w, h)))
 }
 

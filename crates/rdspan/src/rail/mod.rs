@@ -141,12 +141,8 @@ pub fn attach(
 }
 
 impl RailManager {
-    /// The shared desktop bitmap.
-    pub fn framebuffer(&self) -> &Framebuffer {
-        &self.inner.fb
-    }
-
     /// Choose when windows get local title bars (applies to windows created afterwards).
+    #[allow(dead_code)] // API knob, not used by the app yet
     pub fn set_decorations(&self, d: Decorations) {
         self.inner.decorations.set(d);
     }
@@ -162,19 +158,11 @@ impl RailManager {
     }
 
     /// Ids of the open windows.
+    #[allow(dead_code)] // used by rail_probe
     pub fn window_ids(&self) -> Vec<u32> {
         let mut v: Vec<u32> = self.inner.windows.borrow().keys().copied().collect();
         v.sort_unstable();
         v
-    }
-
-    /// The local GTK window of remote window `id`.
-    pub fn gtk_window(&self, id: u32) -> Option<gtk::Window> {
-        self.inner
-            .windows
-            .borrow()
-            .get(&id)
-            .map(|w| w.gtk().clone())
     }
 
     /// Apply a frame update to the desktop bitmap and redraw the windows it touches.

@@ -5,6 +5,9 @@
 #[path = "../clipboard/mod.rs"]
 mod clipboard;
 #[allow(dead_code)]
+#[path = "../rail/mod.rs"]
+mod rail;
+#[allow(dead_code)]
 #[path = "../session/mod.rs"]
 mod session;
 // Modules the session dialogs reach through `crate::`.

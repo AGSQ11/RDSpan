@@ -228,7 +228,7 @@ pub fn build_layout(specs: &[MonitorSpec]) -> Option<DisplayControlMonitorLayout
         } else {
             MonitorLayoutEntry::new_secondary(w, h)
                 .ok()?
-                .with_position(m.x - ox, m.y - oy)
+                .with_position(m.x.saturating_sub(ox), m.y.saturating_sub(oy))
                 .ok()?
         };
         if (100..=500).contains(&m.scale_percent) {
@@ -259,6 +259,31 @@ fn coalesce(batch: Vec<SessionInput>) -> Vec<SessionInput> {
     out
 }
 
+/// Frames the UI may have queued but not yet taken, bounded by bytes (not just count).
+const MAX_INFLIGHT_BYTES: usize = 64 * 1024 * 1024;
+
+/// Sizes of the most recently queued frames. The channel is FIFO and its in-flight
+/// count is observable (`max_capacity - capacity`), so the sizes of the newest
+/// `inflight` entries are exactly the bytes still queued; older entries are dropped.
+#[derive(Default)]
+struct Backlog {
+    sizes: std::collections::VecDeque<usize>,
+}
+
+impl Backlog {
+    fn push(&mut self, bytes: usize) {
+        self.sizes.push_back(bytes);
+    }
+
+    /// Bytes still queued given the number of events currently in the channel.
+    fn bytes(&mut self, inflight: usize) -> usize {
+        while self.sizes.len() > inflight {
+            self.sizes.pop_front();
+        }
+        self.sizes.iter().sum()
+    }
+}
+
 struct Active<'a> {
     ctx: &'a EngineContext,
     state: &'a mut SessionState,
@@ -276,6 +301,7 @@ struct Active<'a> {
     /// A frame was dropped because the UI channel was full; one full frame is owed.
     pending_full_refresh: bool,
     refresh_deadline: Option<Instant>,
+    backlog: Backlog,
 }
 
 /// Run the session until it ends. `reconnected` requests a full redraw at start.
@@ -328,6 +354,7 @@ pub async fn run_session(
         display_deadline: None,
         pending_full_refresh: false,
         refresh_deadline: None,
+        backlog: Backlog::default(),
     };
     // Re-apply the last requested display geometry when it differs from what we got.
     if let Some(req) = a.state.wanted_display.clone() {
@@ -369,8 +396,19 @@ impl Active<'_> {
     /// Send a frame without waiting. When the UI channel is full the frame is dropped
     /// and a full-desktop frame is scheduled for when there is room again.
     fn try_frame(&mut self, f: FrameUpdate) -> bool {
+        let size = f.pixels.len();
+        let inflight = self.ctx.events.max_capacity() - self.ctx.events.capacity();
+        let over_budget = self.backlog.bytes(inflight).saturating_add(size) > MAX_INFLIGHT_BYTES;
+        if over_budget {
+            self.pending_full_refresh = true;
+            self.refresh_deadline = Some(Instant::now() + REFRESH_RETRY);
+            return false;
+        }
         match self.ctx.events.try_send(EngineEvent::Frame(f)) {
-            Ok(()) => true,
+            Ok(()) => {
+                self.backlog.push(size);
+                true
+            }
             Err(mpsc::error::TrySendError::Full(_)) => {
                 if !self.pending_full_refresh {
                     debug!("event channel full; dropping frames until it drains");
@@ -386,6 +424,12 @@ impl Active<'_> {
     /// If frames were dropped, try to send one full-desktop frame from the current image.
     fn catch_up(&mut self) {
         if !self.pending_full_refresh {
+            return;
+        }
+        // No room (by count or by bytes): do not even copy the image, retry later.
+        let inflight = self.ctx.events.max_capacity() - self.ctx.events.capacity();
+        if self.ctx.events.capacity() == 0 || self.backlog.bytes(inflight) >= MAX_INFLIGHT_BYTES {
+            self.refresh_deadline = Some(Instant::now() + REFRESH_RETRY);
             return;
         }
         let (w, h) = (self.image.width(), self.image.height());
@@ -730,13 +774,17 @@ impl Active<'_> {
                     if let Some(t) = text {
                         self.emit(EngineEvent::Error(t)).await;
                     }
-                    // A bare "user requested" MCS disconnect that we did not ask for
-                    // (the server process was stopped, a gateway dropped us) carries no
-                    // error info; treat it as a lost connection so auto-reconnect applies.
-                    // Real logoffs and admin disconnects arrive as error info (`Other`).
+                    // A bare "user requested" MCS disconnect that we did not ask for carries
+                    // no error info. Windows servers always hand out an auto-reconnect
+                    // cookie, so with a cookie this is a dropped session and auto-reconnect
+                    // applies; without one the server ended the session on purpose.
+                    // Real network loss (EOF / read error) always reconnects, see `run`.
                     return Ok(Some(match reason {
-                        DisconnectReason::UserInitiated => {
+                        DisconnectReason::UserInitiated if self.state.cookie.is_some() => {
                             SessionEnd::Lost("the server closed the connection".into())
+                        }
+                        DisconnectReason::UserInitiated => {
+                            SessionEnd::Server(DisconnectReason::ServerInitiated)
                         }
                         other => SessionEnd::Server(other),
                     }));
@@ -841,6 +889,7 @@ impl Active<'_> {
             self.pending_full_refresh = true;
         }
         self.request_redraw().await?;
+        self.catch_up();
         Ok(true)
     }
 
@@ -995,6 +1044,22 @@ mod tests {
         let b = bounding(&[rect(5, 5, 6, 6), rect(1, 8, 3, 9)]).unwrap();
         assert_eq!((b.left, b.top, b.right, b.bottom), (1, 5, 6, 9));
         assert!(bounding(&[]).is_none());
+    }
+
+    #[test]
+    fn backlog_tracks_queued_bytes() {
+        let mut b = Backlog::default();
+        for sz in [10, 20, 30] {
+            b.push(sz);
+        }
+        assert_eq!(b.bytes(3), 60);
+        assert_eq!(b.bytes(2), 50, "oldest frame was consumed");
+        assert_eq!(b.bytes(0), 0);
+        let (w, h) = (3840usize, 2160usize);
+        assert!(
+            w * h * 4 * 3 > MAX_INFLIGHT_BYTES,
+            "three 4K frames exceed the byte budget"
+        );
     }
 
     #[test]

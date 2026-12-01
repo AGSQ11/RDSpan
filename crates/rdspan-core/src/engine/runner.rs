@@ -1,6 +1,8 @@
 //! Engine orchestration: credentials, connect, session, redirection, auto-reconnect.
 
+use std::future::Future;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
@@ -72,6 +74,19 @@ fn drain_stale(ctx: &EngineContext, rx: &mut mpsc::UnboundedReceiver<SessionInpu
     disconnect
 }
 
+/// Limit for each piece of pre-connect work.
+const PRECONNECT_LIMIT: Duration = Duration::from_secs(5);
+
+/// Run `fut` for at most [`PRECONNECT_LIMIT`], giving up early when the cancel flag is
+/// raised. `None` on timeout or cancellation.
+async fn bounded<T>(cancel: &watch::Receiver<bool>, fut: impl Future<Output = T>) -> Option<T> {
+    let mut c = cancel.clone();
+    tokio::select! {
+        r = tokio::time::timeout(PRECONNECT_LIMIT, fut) => r.ok(),
+        _ = c.wait_for(|v| *v) => None,
+    }
+}
+
 /// Entry point of the engine task. Emits exactly one final `Disconnected`.
 pub async fn run(
     settings: ConnectionSettings,
@@ -82,9 +97,19 @@ pub async fn run(
 ) {
     let (session_tx, mut session_rx) = mpsc::unbounded_channel();
     let (pending, cancel) = router::start(cmd_rx, session_tx.clone());
-    // Blocking device discovery (stat, lpstat, PC/SC) off the async threads, 5 s at most.
-    let rdpdr = Arc::new(super::rdpdr::prepare(&settings).await);
-    super::audio::warm_probe(&settings).await;
+    // Pre-connect work (device discovery, audio probe, keyboard layout helpers) runs off
+    // the async threads, is bounded to 5 s each and ends early on Disconnect.
+    let rdpdr = Arc::new(
+        bounded(&cancel, super::rdpdr::prepare(&settings))
+            .await
+            .unwrap_or_default(),
+    );
+    let _ = bounded(&cancel, super::audio::warm_probe(&settings)).await;
+    // Fills the process-wide cache so the later `ConfigOptions::detect` is instant.
+    let _ = bounded(&cancel, async {
+        let _ = tokio::task::spawn_blocking(crate::keymap::detect_keyboard_layout).await;
+    })
+    .await;
     let ctx = EngineContext {
         egfx: EngineContext::egfx_allowed(&settings),
         rdpdr,
@@ -157,10 +182,32 @@ async fn drive(
             let delay = reconnect::backoff_delay(attempt);
             info!(attempt, max, ?delay, "reconnecting");
             let mut c = cancel.clone();
-            tokio::select! {
-                () = tokio::time::sleep(delay) => {}
-                _ = c.wait_for(|v| *v) => return DisconnectReason::UserInitiated,
+            let sleep = tokio::time::sleep(delay);
+            tokio::pin!(sleep);
+            let mut held = Vec::new();
+            loop {
+                tokio::select! {
+                    () = &mut sleep => break,
+                    _ = c.wait_for(|v| *v) => return DisconnectReason::UserInitiated,
+                    item = rx.recv() => match item {
+                        Some(i) => held.extend(filter_stale(vec![i])),
+                        None => return DisconnectReason::UserInitiated,
+                    },
+                }
             }
+            if held
+                .iter()
+                .any(|i| matches!(i, SessionInput::Command(EngineCommand::Disconnect)))
+            {
+                return DisconnectReason::UserInitiated;
+            }
+            for i in held {
+                let _ = ctx.session_tx.send(i);
+            }
+        }
+        // Input that piled up while connecting or backing off is dropped.
+        if drain_stale(ctx, rx) {
+            return DisconnectReason::UserInitiated;
         }
 
         let desktop = match &state.wanted_display {
@@ -202,6 +249,10 @@ async fn drive(
         // A redirect (or consumed password cookie) applies to one connection only.
         target = original_target.clone();
         creds = base_creds.clone();
+        if drain_stale(ctx, rx) {
+            return DisconnectReason::UserInitiated;
+        }
+        let connected_at = Instant::now();
         let _ = ctx
             .events
             .send(EngineEvent::Connected {
@@ -211,14 +262,14 @@ async fn drive(
                 server_name: est.host.clone(),
             })
             .await;
-        if drain_stale(ctx, rx) {
-            return DisconnectReason::UserInitiated;
-        }
 
         match run_session(est, ctx, rx, &mut state, was_reconnect).await {
             SessionEnd::User => return DisconnectReason::UserInitiated,
             SessionEnd::Server(r) => return r,
             SessionEnd::Redirect(pdu) => {
+                if connected_at.elapsed() >= Duration::from_secs(30) {
+                    redirects = 0; // a long-lived session earns a fresh redirect budget
+                }
                 redirects += 1;
                 if redirects > 3 {
                     return DisconnectReason::Error("too many server redirections".into());

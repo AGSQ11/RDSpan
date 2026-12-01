@@ -5,6 +5,8 @@ use rdspan_core::engine::rail::{RailMoveType, RailRect, RailWindow, style};
 
 /// When RemoteApp windows get local (client-side) title bars.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+// `Always`/`Never` are selectable through `RailManager::set_decorations` (probes, tests).
+#[allow(dead_code)]
 pub enum Decorations {
     /// Decorate locally when the server draws no frame around the window.
     #[default]

@@ -93,6 +93,7 @@ impl Framebuffer {
     }
 
     /// Desktop size in pixels.
+    #[cfg(test)]
     pub fn size(&self) -> (u32, u32) {
         let s = self.state.borrow();
         (s.width, s.height)
@@ -137,6 +138,7 @@ impl Framebuffer {
     }
 
     /// BGRX bytes of one pixel (for tests and diagnostics); `None` outside the desktop.
+    #[cfg(test)]
     pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
         let mut s = self.state.borrow_mut();
         if x >= s.width || y >= s.height {

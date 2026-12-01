@@ -429,11 +429,6 @@ pub fn resolve_monitor(display: &gdk::Display, slot: &Slot) -> Option<gdk::Monit
         .find(|m| m.connector().as_deref() == Some(name))
 }
 
-/// The monitor layout to give to `engine::spawn_with_monitors` (empty for one monitor mode).
-pub fn engine_monitors(settings: &ConnectionSettings) -> Vec<MonitorSpec> {
-    discover(settings).map(|p| p.specs).unwrap_or_default()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
