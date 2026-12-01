@@ -1,0 +1,322 @@
+name: Release
+
+# Tag vX.Y.Z (on main) -> GitHub release with Linux and Windows artifacts.
+# Manual run: tag "snapshot" (default) publishes a rolling `snapshot` pre-release from the
+# selected branch; an existing tag (vX.Y.Z) rebuilds and updates that tag's release.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to release (vX.Y.Z) or "snapshot" for a rolling pre-release'
+        required: false
+        default: snapshot
+        type: string
+
+permissions:
+  contents: read
+
+# Third-party actions are pinned to major tags (v4, v2), not commit SHAs, because the SHAs
+# could not be verified when this file was written. The Rust toolchain is not installed by
+# any third-party action: the jobs run the runner's preinstalled rustup with an exact
+# version (keep it equal to rust-toolchain.toml). Every tool the jobs download
+# is pinned by version or commit and checked by SHA-256 (scripts/package-linux.sh).
+env:
+  CARGO_TERM_COLOR: always
+
+concurrency:
+  group: release-${{ github.event_name == 'push' && github.ref_name || inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  meta:
+    name: Resolve version
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    outputs:
+      tag: ${{ steps.v.outputs.tag }}
+      ref: ${{ steps.v.outputs.ref }}
+      version: ${{ steps.cargo.outputs.version }}
+      snapshot: ${{ steps.v.outputs.snapshot }}
+      prerelease: ${{ steps.v.outputs.prerelease }}
+    steps:
+      - name: Resolve tag and version
+        id: v
+        env:
+          EVENT: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = push ]; then tag=$REF_NAME; else tag=${INPUT_TAG:-snapshot}; fi
+          if [ "$tag" = snapshot ]; then
+            snapshot=true
+            ref=$SHA
+            pre=true
+          else
+            if ! [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]]; then
+              echo "::error::tag '$tag' must look like v1.2.3 or v1.2.3-rc.1 (or be 'snapshot')"
+              exit 1
+            fi
+            snapshot=false
+            ref=refs/tags/$tag
+            # v1.2.3-rc.1, -beta.2, -alpha ... : anything with a pre-release suffix.
+            if [[ $tag == *-* ]]; then pre=true; else pre=false; fi
+          fi
+          {
+            echo "tag=$tag"
+            echo "ref=$ref"
+            echo "snapshot=$snapshot"
+            echo "prerelease=$pre"
+          } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.v.outputs.ref }}
+      - name: Check Cargo.toml version against the tag
+        id: cargo
+        env:
+          TAG: ${{ steps.v.outputs.tag }}
+        run: |
+          set -euo pipefail
+          cargo_version=$(cargo metadata --no-deps --format-version 1 --locked \
+            | jq -r '.packages[] | select(.name == "rdspan") | .version')
+          echo "Cargo.toml version: $cargo_version, tag: $TAG"
+          if [ "$TAG" = snapshot ]; then
+            version="$cargo_version-snapshot"
+          else
+            version=${TAG#v}
+            if [ "$version" != "$cargo_version" ]; then
+              echo "::error::tag $TAG does not match the workspace version $cargo_version in Cargo.toml"
+              exit 1
+            fi
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  linux-x86_64:
+    name: Linux x86_64
+    needs: meta
+    # ubuntu-22.04 on purpose (glibc 2.35 floor): never ubuntu-latest.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake nasm clang \
+            libgtk-4-dev libasound2-dev libpcsclite-dev libsecret-1-dev libudev-dev \
+            file curl dpkg-dev libglib2.0-bin librsvg2-common adwaita-icon-theme \
+            xvfb xauth
+          # libfuse2 on 22.04; t64 name on newer images
+          sudo apt-get install -y libfuse2 || sudo apt-get install -y libfuse2t64
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          rustup default 1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-x86_64
+      - name: Build
+        run: cargo build --release -p rdspan --bin rdspan --locked
+      - name: Package (AppImage and tar.gz, glibc floor check)
+        run: scripts/package-linux.sh "$VERSION" x86_64 target/release/rdspan dist
+      - name: Smoke test
+        run: |
+          set -x
+          app=./dist/rdspan-"$VERSION"-x86_64.AppImage
+          "$app" --appimage-extract-and-run --version
+          # Start the GUI under Xvfb so GTK initialises with the bundled schemas and
+          # loaders; it must still be running (timeout, exit 124) after 15 s.
+          rc=0
+          timeout -k 5 15 xvfb-run -a "$app" --appimage-extract-and-run || rc=$?
+          test "$rc" -eq 124
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rdspan-linux-x86_64
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  linux-aarch64:
+    name: Linux aarch64
+    needs: meta
+    # Best-effort until verified: the arm64 runner, aarch64 linuxdeploy and the aarch64
+    # AppImage have not been exercised yet. A failure here does not block the release.
+    continue-on-error: true
+    # Hosted arm64 runners exist only for public repositories; skip instead of queueing
+    # forever in a private one.
+    if: ${{ github.repository_visibility == 'public' }}
+    runs-on: ubuntu-22.04-arm
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+      - name: Install system packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential pkg-config cmake nasm clang \
+            libgtk-4-dev libasound2-dev libpcsclite-dev libsecret-1-dev libudev-dev \
+            file curl dpkg-dev libglib2.0-bin librsvg2-common adwaita-icon-theme \
+            xvfb xauth
+          # libfuse2 on 22.04; t64 name on newer images
+          sudo apt-get install -y libfuse2 || sudo apt-get install -y libfuse2t64
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal
+          rustup default 1.97.0
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-aarch64
+      - name: Build
+        run: cargo build --release -p rdspan --bin rdspan --locked
+      - name: Package (AppImage and tar.gz, glibc floor check)
+        run: scripts/package-linux.sh "$VERSION" aarch64 target/release/rdspan dist
+      - name: Smoke test
+        run: |
+          set -x
+          app=./dist/rdspan-"$VERSION"-aarch64.AppImage
+          "$app" --appimage-extract-and-run --version
+          # Start the GUI under Xvfb so GTK initialises with the bundled schemas and
+          # loaders; it must still be running (timeout, exit 124) after 15 s.
+          rc=0
+          timeout -k 5 15 xvfb-run -a "$app" --appimage-extract-and-run || rc=$?
+          test "$rc" -eq 124
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rdspan-linux-aarch64
+          path: |
+            dist/*.AppImage
+            dist/*.tar.gz
+          if-no-files-found: error
+
+  windows-x86_64:
+    name: Windows x86_64
+    needs: meta
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      VERSION: ${{ needs.meta.outputs.version }}
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.meta.outputs.ref }}
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-toolchain
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-nasm
+            mingw-w64-ucrt-x86_64-rust
+            mingw-w64-ucrt-x86_64-gtk4
+            mingw-w64-ucrt-x86_64-librsvg
+            mingw-w64-ucrt-x86_64-adwaita-icon-theme
+            mingw-w64-ucrt-x86_64-hicolor-icon-theme
+            mingw-w64-ucrt-x86_64-ntldd
+            mingw-w64-ucrt-x86_64-libwinpthread
+            mingw-w64-ucrt-x86_64-opus
+            mingw-w64-ucrt-x86_64-ninja
+            zip
+      - name: Build
+        env:
+          CMAKE_GENERATOR: Ninja
+        # No `keyring` (libsecret is Linux only); smartcard (winscard) and h264
+        # (libloading) stay on. Only the `rdspan` binary: the probe bins are Linux tools.
+        run: |
+          cargo --version
+          cargo build --release -p rdspan --bin rdspan --locked --no-default-features --features h264,smartcard
+      - name: Bundle
+        run: scripts/package-windows.sh "$VERSION" target/release/rdspan.exe dist
+      - name: Smoke test
+        # Runs from the unpacked folder with a minimal PATH, so a DLL missing from the
+        # bundle (not just present in /ucrt64/bin) fails the job.
+        run: |
+          cd "dist/rdspan-$VERSION-windows-x86_64/bin"
+          : "${SYSTEMROOT:?}"
+          : "${WINDIR:?}"
+          env -i SYSTEMROOT="$SYSTEMROOT" WINDIR="$WINDIR" PATH="/c/Windows/System32:/c/Windows" ./rdspan.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rdspan-windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: [meta, linux-x86_64, linux-aarch64, windows-x86_64]
+    # aarch64 is allowed to fail or be skipped; the other two are required.
+    if: ${{ !cancelled() && needs.meta.result == 'success' && needs.linux-x86_64.result == 'success' && needs.windows-x86_64.result == 'success' }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.meta.outputs.tag }}
+      SNAPSHOT: ${{ needs.meta.outputs.snapshot }}
+      PRERELEASE: ${{ needs.meta.outputs.prerelease }}
+      VERSION: ${{ needs.meta.outputs.version }}
+      SHA: ${{ needs.meta.outputs.ref }}
+      AARCH64_RESULT: ${{ needs.linux-aarch64.result }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          pattern: rdspan-*
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          cd artifacts
+          ls -l
+          for f in "rdspan-$VERSION-x86_64.AppImage" "rdspan-$VERSION-linux-x86_64.tar.gz" "rdspan-$VERSION-windows-x86_64.zip"; do
+            test -s "$f" || { echo "::error::missing $f"; exit 1; }
+          done
+          ls rdspan-*-aarch64* || echo "::warning::no aarch64 artifacts (linux-aarch64: $AARCH64_RESULT)"
+          sha256sum rdspan-* > SHA256SUMS
+          cat SHA256SUMS
+      - name: Create or update the release
+        run: |
+          set -euo pipefail
+          cd artifacts
+          pre=()
+          if [ "$PRERELEASE" = true ]; then pre=(--prerelease); fi
+          if [ "$SNAPSHOT" = true ]; then
+            # Rolling pre-release: replace it (and its tag) with the current commit.
+            if gh release view snapshot --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+              gh release delete snapshot --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes
+            else
+              # No release, but a leftover tag would make `release create` reuse its old commit.
+              gh api -X DELETE "repos/$GITHUB_REPOSITORY/git/refs/tags/snapshot" >/dev/null 2>&1 || true
+            fi
+            gh release create snapshot --repo "$GITHUB_REPOSITORY" --target "$SHA" \
+              --title "Snapshot ${SHA::7}" --prerelease \
+              --notes "Automatic snapshot build of commit $SHA. Not a stable release." \
+              rdspan-* SHA256SUMS
+            tag_sha=$(gh api "repos/$GITHUB_REPOSITORY/commits/snapshot" --jq .sha)
+            if [ "$tag_sha" != "$SHA" ]; then
+              echo "::error::tag snapshot points at $tag_sha, expected $SHA"
+              exit 1
+            fi
+          elif gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" --repo "$GITHUB_REPOSITORY" --clobber rdspan-* SHA256SUMS
+            gh release edit "$TAG" --repo "$GITHUB_REPOSITORY" --prerelease="$PRERELEASE"
+          else
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+              --title "RDSpan ${TAG#v}" "${pre[@]}" rdspan-* SHA256SUMS
+          fi
