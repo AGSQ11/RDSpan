@@ -60,6 +60,10 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 clap = { version = "4", features = ["derive"] }
 gtk4 = { version = "0.11", features = ["v4_6"] }
 
+# RDSpan local patch: adds Config::remote_console_audio (INFO_REMOTECONSOLEAUDIO). See vendor/README.md.
+[patch.crates-io]
+ironrdp-connector = { path = "vendor/ironrdp-connector" }
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

@@ -1,0 +1,62 @@
+diff -ru a/ironrdp-connector/src/connection.rs b/ironrdp-connector/src/connection.rs
+--- a/ironrdp-connector/src/connection.rs
++++ b/ironrdp-connector/src/connection.rs
+@@ -2040,6 +2040,10 @@
+         flags |= ClientInfoFlags::AUDIO_CAPTURE;
+     }
+ 
++    if config.remote_console_audio {
++        flags |= ClientInfoFlags::REMOTE_CONSOLE_AUDIO;
++    }
++
+     if config.remote_application_mode {
+         flags |= ClientInfoFlags::RAIL;
+     }
+@@ -2163,6 +2167,7 @@
+             autologon: false,
+             enable_audio_playback: false,
+             enable_audio_capture: false,
++            remote_console_audio: false,
+             performance_flags: Default::default(),
+             license_cache: None,
+             timezone_info: Default::default(),
+@@ -2225,6 +2230,7 @@
+             autologon: false,
+             enable_audio_playback: true,
+             enable_audio_capture: true,
++            remote_console_audio: false,
+             performance_flags: Default::default(),
+             license_cache: None,
+             timezone_info: Default::default(),
+@@ -2297,6 +2303,7 @@
+             autologon: false,
+             enable_audio_playback: false,
+             enable_audio_capture: false,
++            remote_console_audio: false,
+             performance_flags: Default::default(),
+             license_cache: None,
+             timezone_info: Default::default(),
+diff -ru a/ironrdp-connector/src/connection_activation.rs b/ironrdp-connector/src/connection_activation.rs
+--- a/ironrdp-connector/src/connection_activation.rs
++++ b/ironrdp-connector/src/connection_activation.rs
+@@ -948,6 +948,7 @@
+             autologon: false,
+             enable_audio_playback: false,
+             enable_audio_capture: false,
++            remote_console_audio: false,
+             license_cache: None,
+             compression_type: None,
+             enable_server_pointer: false,
+diff -ru a/ironrdp-connector/src/lib.rs b/ironrdp-connector/src/lib.rs
+--- a/ironrdp-connector/src/lib.rs
++++ b/ironrdp-connector/src/lib.rs
+@@ -298,6 +298,9 @@
+     /// If true, client microphone capture is enabled and `INFO_AUDIOCAPTURE` is set
+     /// in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu).
+     pub enable_audio_capture: bool,
++    /// If true, `INFO_REMOTECONSOLEAUDIO` is set in the [`ClientInfoPdu`](ironrdp_pdu::rdp::ClientInfoPdu)
++    /// ("play on the remote computer"). RDSpan local patch, not in upstream 0.12.0.
++    pub remote_console_audio: bool,
+     pub performance_flags: PerformanceFlags,
+ 
+     pub license_cache: Option<Arc<dyn LicenseCache>>,

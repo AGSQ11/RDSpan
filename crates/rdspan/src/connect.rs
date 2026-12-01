@@ -5,10 +5,25 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
+use rdspan_core::app_state::{PersistencePolicy, default_rdp_path};
+use rdspan_core::rdpfile::{load_rdp, save_rdp};
 use rdspan_core::settings::{ConnectionSettings, Credentials};
 
 use crate::dialog::{ConnectFn, ConnectionDialog};
 use crate::session::{self, SessionWindow};
+
+/// Write `winposstr` into an existing `Default.rdp` (the rest of the file is kept).
+fn save_default_winposstr(pos: &str) {
+    let path = default_rdp_path();
+    let Ok(mut s) = load_rdp(&path) else {
+        tracing::debug!(path = %path.display(), "no Default.rdp to update with winposstr");
+        return;
+    };
+    s.winposstr = pos.to_owned();
+    if let Err(e) = save_rdp(&s, &path) {
+        tracing::warn!("cannot update winposstr in Default.rdp: {e}");
+    }
+}
 
 /// What to do with the dialog while a session runs and after it ends.
 pub struct Controller {
@@ -81,6 +96,15 @@ impl Controller {
                 // Taking the window out of the slot also breaks the reference cycle.
                 if let Some(w) = slot.borrow_mut().take() {
                     settings.borrow_mut().pin_connection_bar = w.bar_pinned();
+                    if let Some(pos) = w.winposstr() {
+                        let public = settings.borrow().public_mode;
+                        settings.borrow_mut().winposstr.clone_from(&pos);
+                        // mstsc updates Default.rdp only for sessions started from its
+                        // dialog (not from a .rdp file or URI), and never in public mode.
+                        if PersistencePolicy::new(public).persist_winposstr(!this.quit_on_close) {
+                            save_default_winposstr(&pos);
+                        }
+                    }
                 }
                 if !reconnecting.get() {
                     this.session_ended();

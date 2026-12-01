@@ -77,9 +77,26 @@ Opening a file with `/edit file.rdp` shows the normal dialog instead.
 
 | Keys | Action |
 |---|---|
-| Ctrl+Alt+Break | Full screen on or off |
+| Ctrl+Alt+Break (or Pause) | Full screen on or off |
 | Ctrl+Alt+End | Ctrl+Alt+Del |
-| Ctrl+Alt+numpad Plus / Minus | Copy window / desktop image |
+| Alt+Page Up / Alt+Page Down | Alt+Tab / Alt+Shift+Tab on the remote computer |
+| Alt+Insert | Alt+Esc (cycle programs in the order they were started) |
+| Alt+Home | Ctrl+Esc (Start menu) |
+| Ctrl+Alt+numpad Plus | Copy the whole remote desktop as an image |
+| Ctrl+Alt+numpad Minus | Copy the visible part of the desktop as an image (mstsc copies the active window; RDSpan does not know remote window rectangles outside RemoteApp) |
+
+These follow Microsoft's Remote Desktop keyboard shortcut list and work whatever the
+keyboard setting is. Screenshots also go to `~/Pictures/RDSpan/<host>-<time>.png` and
+show "Screenshot copied" for two seconds.
+
+The window is titled `<host> - Remote Desktop Connection`. A windowed session reopens at
+its last size (`winposstr`; the position too on X11, not on Wayland), and a session
+started from the dialog updates `winposstr` in `Default.rdp`.
+
+**Public mode** (`/public`, `public mode:i:1`): no saved credentials, no recent
+computers list, no "don't ask again" for certificates or file consent, and no
+`Default.rdp` updates. A certificate pin the connection cannot proceed without is still
+kept.
 
 When the session ends or drops, a dialog offers **Reconnect**.
 

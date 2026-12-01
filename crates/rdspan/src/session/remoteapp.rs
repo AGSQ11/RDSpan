@@ -232,7 +232,7 @@ impl Inner {
                 self.pending_trust.borrow_mut().insert(request_id);
                 self.anchor.present();
                 let me = Rc::downgrade(self);
-                let win = dialogs::show_trust_dialog(
+                let win = dialogs::show_trust_dialog_for(
                     &self.anchor,
                     dialogs::TrustPrompt {
                         host,
@@ -240,6 +240,7 @@ impl Inner {
                         fingerprint: fingerprint_sha256,
                         reason,
                     },
+                    self.settings.public_mode,
                     move |accept, remember| {
                         if let Some(i) = me.upgrade()
                             && i.pending_trust.borrow_mut().remove(&request_id)

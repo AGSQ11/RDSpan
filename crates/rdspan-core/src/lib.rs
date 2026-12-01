@@ -10,4 +10,5 @@ pub(crate) mod fsutil;
 pub mod keymap;
 pub mod rdpfile;
 pub mod settings;
+pub mod timezone;
 pub mod trust;

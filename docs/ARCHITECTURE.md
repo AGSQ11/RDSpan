@@ -50,7 +50,7 @@ Cargo features: `keyring`, `h264` (openh264 via libloading) and `smartcard` (all
 | Display: size slider, full screen, colour depth, connection bar | Done in the dialog and `session/` (Ctrl+Alt+Break toggles full screen); pin state is kept in memory across reconnects |
 | Dynamic resolution (displaycontrol), smart sizing | Done (`session/`, `engine/session.rs` resize debounce) |
 | Multi-monitor, span, selected monitors | In progress by another worker (`session/monitors.rs`); on Wayland the compositor decides window placement |
-| Local resources: remote audio playback | Done (engine/audio.rs): RDPSND static + AUDIO_PLAYBACK(_LOSSY)_DVC via cpal, quality mode sent. Limits: no AAC on Linux, PCM/ADPCM/G.711/Opus only; "play on remote computer" is sent as NOAUDIOPLAYBACK (connector lacks REMOTECONSOLEAUDIO) |
+| Local resources: remote audio playback | Done (engine/audio.rs): RDPSND static + AUDIO_PLAYBACK(_LOSSY)_DVC via cpal, quality mode sent. Limits: no AAC on Linux, PCM/ADPCM/G.711/Opus only; "play on remote computer" sends INFO_REMOTECONSOLEAUDIO with NOAUDIOPLAYBACK clear (vendored `ironrdp-connector` 0.12.0 + `Config::remote_console_audio`, see `vendor/README.md`); no local channel attached in that mode |
 | Local resources: microphone (rdpeai) | Done (engine/audio.rs): AUDIO_INPUT DVC with cpal capture; no input device answers Open with a failure HRESULT |
 | Keyboard (Windows key combinations, hook modes) | Partial (`session/input.rs`): shortcut inhibition through GTK; on Wayland it needs compositor support; `RDSPAN_KEYBOARD_LAYOUT` overrides the announced layout |
 | Clipboard (text, images, files) | Done (`clipboard/`, attached per session when `redirect_clipboard`) |

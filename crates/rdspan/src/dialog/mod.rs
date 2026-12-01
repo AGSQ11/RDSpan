@@ -15,6 +15,7 @@ use std::rc::{Rc, Weak};
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk, cairo, gio, glib};
+use rdspan_core::app_state::PersistencePolicy;
 use rdspan_core::app_state::{self, AppState};
 use rdspan_core::credentials::{credential_key, default_store};
 use rdspan_core::settings::{ConnectionSettings, Credentials};
@@ -386,7 +387,8 @@ impl ConnectionDialog {
             self.general.show_computer_error(e);
             return;
         }
-        {
+        // Public mode keeps no recent-computers list.
+        if PersistencePolicy::new(settings.public_mode).save_mru() {
             let mut st = self.app_state.borrow_mut();
             st.push_mru(&typed);
             if let Err(e) = st.save() {
@@ -429,10 +431,13 @@ impl ConnectionDialog {
             if c.domain.is_empty() && !c.username.contains('@') {
                 c.domain = settings.domain.clone();
             }
-            if rem && let Some(pw) = c.password.clone() {
+            let policy = PersistencePolicy::new(settings.public_mode);
+            if policy.store_credentials(rem)
+                && let Some(pw) = c.password.clone()
+            {
                 store_password(&settings, pw);
             }
-            remember = rem;
+            remember = policy.store_credentials(rem);
             creds = Some(c);
         }
         (self.on_connect)(settings, creds, remember);

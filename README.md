@@ -161,7 +161,7 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | Dynamic resolution, smart sizing | Done | |
 | Multiple monitors, span, selected monitors | Partial | One window per monitor; Wayland cannot place windows itself |
 | Audio playback on this computer | Partial | PCM, ADPCM, G.711, Opus. No AAC. |
-| Audio "play on remote computer" | Partial | Sent as "do not play"; the connector lacks the console audio flag |
+| Audio "play on remote computer" | Done | Sends `INFO_REMOTECONSOLEAUDIO` like mstsc (vendored `ironrdp-connector` patch, see `vendor/README.md`); no local channel |
 | Microphone | Done | |
 | Keyboard: Windows key and shortcuts | Partial | Wayland needs compositor support for shortcut inhibit |
 | Clipboard: text, images, files | Done | Files both ways (`text/uri-list` and FileGroupDescriptorW); received files go to a private cache dir; caps: 2 GiB and 10 000 entries per paste, 30 s stall timeout. No live file paste test. |
@@ -183,7 +183,7 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | Entra ID sign-in | Not possible | Not implemented |
 | Load balance info, redirection | Done | |
 | Administrative session | Done | |
-| Public mode (`/public`) | Partial | Parsed and saved only; it does not change credential or cache behaviour |
+| Public mode (`/public`) | Done (except bitmap cache) | No saved credentials, no recent computers, no "don't ask again", no `Default.rdp` updates; the engine's bitmap cache is not persisted anyway |
 | Restricted admin, remote guard | Refused | Settings kept in the `.rdp` file; connecting with either set shows a warning and refuses, because the password would otherwise be delegated; disable the option to connect |
 | Shadowing (`/shadow`, `/control`) | Not possible | Prints a message, exit 2 |
 
@@ -218,8 +218,11 @@ depend on the compositor. Use `RDSPAN_KEYBOARD_LAYOUT` if the keyboard layout is
 |---|---|
 | Ctrl+Alt+Break (or Pause) | Full screen on or off |
 | Ctrl+Alt+End | Send Ctrl+Alt+Del |
-| Ctrl+Alt+numpad Plus | Copy the active window as an image |
-| Ctrl+Alt+numpad Minus | Copy the whole desktop as an image |
+| Alt+Page Up / Alt+Page Down | Alt+Tab / Alt+Shift+Tab on the remote computer |
+| Alt+Insert | Alt+Esc |
+| Alt+Home | Ctrl+Esc (Start menu) |
+| Ctrl+Alt+numpad Plus | Copy the whole desktop as an image |
+| Ctrl+Alt+numpad Minus | Copy the visible part of the desktop (mstsc: the active window) |
 
 ## Files
 

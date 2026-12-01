@@ -59,10 +59,12 @@ pub fn split_reason(reason: &str) -> (Vec<String>, String) {
 
 /// Show the mstsc style trust dialog and return its window. `decide(accept, remember)`
 /// is called exactly once (closing the window answers "No"). The engine persists the
-/// pin when `remember` is true.
-pub fn show_trust_dialog(
+/// pin when `remember` is true. In public mode "Don't ask me again" is disabled (a pin the
+/// connection cannot proceed without stays required).
+pub fn show_trust_dialog_for(
     parent: &gtk::Window,
     prompt: TrustPrompt,
+    public: bool,
     decide: impl Fn(bool, bool) + 'static,
 ) -> gtk::Window {
     let decide = Rc::new(decide);
@@ -116,6 +118,10 @@ pub fn show_trust_dialog(
     if pin {
         remember.set_active(true);
         remember.set_sensitive(false);
+    }
+    if public && !pin {
+        remember.set_sensitive(false);
+        remember.set_tooltip_text(Some("Not available in public mode"));
     }
     content.append(&remember);
 
@@ -216,7 +222,8 @@ pub fn show_credentials_dialog(
         };
         match answer {
             Some((creds, remember)) => {
-                if remember
+                if rdspan_core::app_state::PersistencePolicy::new(settings.public_mode)
+                    .store_credentials(remember)
                     && gateway.is_none()
                     && let Some(pw) = creds.password.clone()
                 {

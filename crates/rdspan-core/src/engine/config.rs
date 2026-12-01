@@ -356,11 +356,6 @@ pub fn request_data(load_balance_info: &str, username: &str) -> RequestData {
     }
 }
 
-/// Limitation: the name is the IANA name from `TZ` (not a Windows zone name such as
-/// `W. Europe Standard Time`) and daylight saving transition dates are not described
-/// (both `None`); only the *current* bias is correct, so the server will not follow a
-/// DST change during a long session.
-///
 /// Build a TimezoneInfo from the local UTC offset (seconds east of UTC) and a zone name.
 /// Daylight saving transition dates are not described (both `None`); the server only
 /// needs the current bias.
@@ -404,9 +399,15 @@ fn tz_name(tz: &str) -> String {
     }
 }
 
-/// Local time zone: bias from `localtime_r`, name from `TZ` (leading `:` and zoneinfo
+/// Local time zone: Windows zone name, base bias and DST rules from the system zoneinfo
+/// (see `crate::timezone`); when that cannot be resolved, bias from `localtime_r`, name from `TZ` (leading `:` and zoneinfo
 /// path prefix stripped, at most 31 UTF-16 units) or `UTC`.
 pub fn local_timezone_info() -> TimezoneInfo {
+    // Preferred: Windows zone name + DST rules like mstsc (`RDSPAN_TIMEZONE` overrides).
+    if let Some(tz) = crate::timezone::local_windows_timezone() {
+        return tz.to_timezone_info();
+    }
+    // Fallback: current bias only, IANA name.
     let name = std::env::var("TZ")
         .ok()
         .map_or_else(|| "UTC".to_owned(), |t| tz_name(&t));
@@ -564,7 +565,10 @@ pub fn build_config(
         hardware_id: None,
         request_data: request,
         autologon,
-        enable_audio_playback: settings.audio_mode == AudioMode::PlayLocal,
+        // mstsc: mode 0 and 1 leave INFO_NOAUDIOPLAYBACK clear; mode 1 adds
+        // INFO_REMOTECONSOLEAUDIO (vendored connector patch); mode 2 sets NOAUDIOPLAYBACK.
+        enable_audio_playback: settings.audio_mode != AudioMode::DoNotPlay,
+        remote_console_audio: settings.audio_mode == AudioMode::PlayRemote,
         enable_audio_capture: settings.audio_capture_mode == AudioCaptureMode::Enabled,
         performance_flags: performance_flags(settings),
         license_cache: None,
@@ -803,6 +807,21 @@ mod tests {
     }
 
     #[test]
+    fn audio_mode_maps_to_client_info_flags() {
+        let flags = |mode| {
+            let s = ConnectionSettings {
+                audio_mode: mode,
+                ..ConnectionSettings::default()
+            };
+            let c = build_config(&s, &creds(), &opts()).unwrap();
+            (c.enable_audio_playback, c.remote_console_audio)
+        };
+        assert_eq!(flags(AudioMode::PlayLocal), (true, false));
+        assert_eq!(flags(AudioMode::PlayRemote), (true, true));
+        assert_eq!(flags(AudioMode::DoNotPlay), (false, false));
+    }
+
+    #[test]
     fn defaults_map_as_documented() {
         let s = ConnectionSettings::default();
         let c = build_config(&s, &creds(), &opts()).unwrap();
@@ -813,7 +832,7 @@ mod tests {
         assert_eq!(c.keyboard_functional_keys_count, 12);
         assert_eq!(c.client_dir, "C:\\Windows\\System32\\mstscax.dll");
         assert!(c.autologon);
-        assert!(c.enable_audio_playback && !c.enable_audio_capture);
+        assert!(c.enable_audio_playback && !c.enable_audio_capture && !c.remote_console_audio);
         assert_eq!(c.compression_type, Some(CompressionType::Rdp61));
         assert!(c.enable_server_pointer && !c.pointer_software_rendering);
         assert!(!c.support_dyn_vc_gfx_protocol);

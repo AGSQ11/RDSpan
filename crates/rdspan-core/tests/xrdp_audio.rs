@@ -38,30 +38,24 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
     }
 }
 
-#[tokio::test]
-async fn playback_and_capture_stay_connected() {
-    let Some(_guard) = common::xrdp_guard() else {
-        return;
-    };
-    let logs = Buf::default();
-    tracing_subscriber::fmt()
+static LOGS: std::sync::OnceLock<Buf> = std::sync::OnceLock::new();
+
+/// Install the capture subscriber once per test binary; returns the shared buffer, cleared.
+fn capture() -> Buf {
+    let logs = LOGS.get_or_init(Buf::default).clone();
+    let _ = tracing_subscriber::fmt()
         .with_env_filter(
-            "rdspan_core=debug,ironrdp_rdpsnd=debug,ironrdp_rdpeai=debug,ironrdp_dvc=debug",
+            "rdspan_core=debug,ironrdp_connector=debug,ironrdp_rdpsnd=debug,ironrdp_rdpeai=debug,ironrdp_dvc=debug",
         )
         .with_ansi(false)
         .with_writer(logs.clone())
-        .init();
+        .try_init();
+    logs.0.lock().unwrap().clear();
+    logs
+}
 
-    let settings = ConnectionSettings {
-        full_address: "127.0.0.1".into(),
-        desktop_width: Some(1024),
-        desktop_height: Some(768),
-        authentication_level: AuthenticationLevel::Warn,
-        audio_mode: AudioMode::PlayLocal,
-        audio_capture_mode: AudioCaptureMode::Enabled,
-        audio_quality_mode: AudioQualityMode::High,
-        ..ConnectionSettings::default()
-    };
+/// Connect with `settings`, stay connected 12 s after the first frame, return the log text.
+async fn run_session(settings: ConnectionSettings, logs: &Buf) -> String {
     let creds = Credentials {
         username: "rdptest".into(),
         domain: String::new(),
@@ -104,8 +98,33 @@ async fn playback_and_capture_stay_connected() {
     assert!(connected, "never connected");
     let _ = h.commands.send(EngineCommand::Disconnect);
     tokio::time::sleep(Duration::from_millis(500)).await;
+    String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string()
+}
 
-    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).to_string();
+fn settings(mode: AudioMode, capture: AudioCaptureMode) -> ConnectionSettings {
+    ConnectionSettings {
+        full_address: "127.0.0.1".into(),
+        desktop_width: Some(1024),
+        desktop_height: Some(768),
+        authentication_level: AuthenticationLevel::Warn,
+        audio_mode: mode,
+        audio_capture_mode: capture,
+        audio_quality_mode: AudioQualityMode::High,
+        ..ConnectionSettings::default()
+    }
+}
+
+#[tokio::test]
+async fn playback_and_capture_stay_connected() {
+    let Some(_guard) = common::xrdp_guard() else {
+        return;
+    };
+    let logs = capture();
+    let text = run_session(
+        settings(AudioMode::PlayLocal, AudioCaptureMode::Enabled),
+        &logs,
+    )
+    .await;
     let interesting: Vec<&str> = text
         .lines()
         .filter(|l| {
@@ -127,5 +146,37 @@ async fn playback_and_capture_stay_connected() {
     eprintln!(
         "rdpsnd negotiation seen: {}",
         text.contains("rdpsnd formats negotiated")
+    );
+}
+
+/// Mode 1 ("play on the remote computer"): Client Info carries INFO_REMOTECONSOLEAUDIO and
+/// not INFO_NOAUDIOPLAYBACK, and no rdpsnd channel is attached.
+#[tokio::test]
+async fn play_on_remote_sets_remote_console_audio() {
+    let Some(_guard) = common::xrdp_guard() else {
+        return;
+    };
+    let logs = capture();
+    let text = run_session(
+        settings(AudioMode::PlayRemote, AudioCaptureMode::Disabled),
+        &logs,
+    )
+    .await;
+    let info = text
+        .lines()
+        .find(|l| l.contains("ClientInfoPdu") && l.contains("flags"))
+        .expect("Client Info PDU not logged");
+    eprintln!("--- client info line ---\n{}", &info[..info.len().min(600)]);
+    assert!(
+        info.contains("REMOTE_CONSOLE_AUDIO"),
+        "flag missing: {info}"
+    );
+    assert!(
+        !info.contains("NO_AUDIO_PLAYBACK"),
+        "NOAUDIOPLAYBACK set: {info}"
+    );
+    assert!(
+        !text.contains("attaching rdpsnd"),
+        "rdpsnd attached in mode 1"
     );
 }
