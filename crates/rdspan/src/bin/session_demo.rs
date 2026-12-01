@@ -73,6 +73,13 @@ struct Args {
     /// With --monitors: span mode (the server sees one big monitor).
     #[arg(long)]
     span: bool,
+    /// Answer a MonitorLayout command with a DesktopResized of this size ("WxH").
+    #[arg(long, value_name = "WxH")]
+    grant: Option<String>,
+    /// After one full frame send only small moving rectangles (exercises per window
+    /// invalidation).
+    #[arg(long)]
+    partial: bool,
     /// Throughput benchmark: full-frame updates as fast as the UI takes them, 5 s.
     #[arg(long)]
     bench: bool,
@@ -243,6 +250,7 @@ fn spawn_engine(
             Vec::new()
         };
         let mut frame = 0u64;
+        let mut sent_full = false;
         let mut sent = 0u64;
         let tick = Duration::from_millis(33);
         loop {
@@ -256,6 +264,20 @@ fn spawn_engine(
                                     DisconnectReason::UserInitiated,
                                 ));
                                 return;
+                            }
+                            EngineCommand::MonitorLayout(_) if args.grant.is_some() => {
+                                let g = args.grant.as_deref().unwrap_or("");
+                                if let Some((gw, gh)) = g.split_once('x')
+                                    && let (Ok(gw), Ok(gh)) = (gw.parse::<u16>(), gh.parse::<u16>())
+                                {
+                                    w = gw;
+                                    h = gh;
+                                    let _ = ev_tx.blocking_send(EngineEvent::DesktopResized {
+                                        width: gw,
+                                        height: gh,
+                                    });
+                                    sent_full = false;
+                                }
                             }
                             EngineCommand::Resize { width, height, .. } if args.dynamic => {
                                 w = width;
@@ -294,6 +316,31 @@ fn spawn_engine(
                 }
                 continue;
             }
+            if args.partial && sent_full {
+                let (rw, rh) = (120u16.min(w), 120u16.min(h));
+                let x = ((frame * 40) % u64::from(w.saturating_sub(rw).max(1))) as u16;
+                let c = [(frame * 17 % 256) as u8, 255, (frame * 5 % 256) as u8, 255];
+                let px: Vec<u8> = c
+                    .iter()
+                    .copied()
+                    .cycle()
+                    .take(usize::from(rw) * usize::from(rh) * 4)
+                    .collect();
+                let ev = EngineEvent::Frame(FrameUpdate {
+                    x,
+                    y: 200,
+                    width: rw,
+                    height: rh,
+                    stride: usize::from(rw) * 4,
+                    pixels: px,
+                });
+                if ev_tx.blocking_send(ev).is_err() {
+                    return;
+                }
+                std::thread::sleep(tick);
+                continue;
+            }
+            sent_full = true;
             let px = render(
                 usize::from(w),
                 usize::from(h),

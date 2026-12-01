@@ -96,14 +96,50 @@ pub fn widget_to_remote(t: &Transform, x: f64, y: f64, desk_w: u32, desk_h: u32)
     (conv(x, t.off_x, desk_w), conv(y, t.off_y, desk_h))
 }
 
-/// Like [`widget_to_remote`] for a window that shows only `view` of the desktop: the
-/// result is in desktop coordinates, clamped to the view.
-pub fn widget_to_remote_in_view(t: &Transform, x: f64, y: f64, view: Rect) -> (u16, u16) {
-    let (px, py) = widget_to_remote(t, x, y, view.w, view.h);
+/// Like [`widget_to_remote`] for a window that shows only `view` of the desktop `desk`:
+/// the result is in desktop coordinates, clamped to the whole desktop (not the view), so a
+/// drag that started in this window keeps reporting positions beyond its edge.
+pub fn widget_to_remote_in_view(
+    t: &Transform,
+    x: f64,
+    y: f64,
+    view: Rect,
+    desk: (u32, u32),
+) -> (u16, u16) {
+    let conv = |v: f64, off: f64, origin: i32, max: u32| -> u16 {
+        if t.scale <= 0.0 {
+            return origin.clamp(0, i32::from(u16::MAX)) as u16;
+        }
+        let r = ((v - off) / t.scale).floor() + f64::from(origin);
+        r.clamp(
+            0.0,
+            f64::from(max.saturating_sub(1)).min(f64::from(u16::MAX)),
+        ) as u16
+    };
     (
-        (view.x.max(0) as u32 + u32::from(px)).min(u32::from(u16::MAX)) as u16,
-        (view.y.max(0) as u32 + u32::from(py)).min(u32::from(u16::MAX)) as u16,
+        conv(x, t.off_x, view.x, desk.0),
+        conv(y, t.off_y, view.y, desk.1),
     )
+}
+
+/// Whether two rectangles share at least one pixel.
+pub fn rects_intersect(a: Rect, b: Rect) -> bool {
+    let (ax1, ay1) = (
+        i64::from(a.x) + i64::from(a.w),
+        i64::from(a.y) + i64::from(a.h),
+    );
+    let (bx1, by1) = (
+        i64::from(b.x) + i64::from(b.w),
+        i64::from(b.y) + i64::from(b.h),
+    );
+    a.w > 0
+        && b.w > 0
+        && a.h > 0
+        && b.h > 0
+        && i64::from(a.x) < bx1
+        && i64::from(b.x) < ax1
+        && i64::from(a.y) < by1
+        && i64::from(b.y) < ay1
 }
 
 /// Size of the dynamic resolution request for a viewport (logical units):
@@ -440,11 +476,11 @@ impl Canvas {
             v.w,
             v.h,
         );
-        widget_to_remote_in_view(&t, x, y, v)
+        widget_to_remote_in_view(&t, x, y, v, (st.fb.borrow().desk_w, st.fb.borrow().desk_h))
     }
 
     /// Copy a dirty rectangle into the framebuffer and queue a redraw.
-    pub fn apply_frame(&self, f: &FrameUpdate) {
+    pub fn apply_frame(&self, f: &FrameUpdate) -> Option<Rect> {
         let st = self.state.borrow();
         let mut fb = st.fb.borrow_mut();
         let (dw, dh) = (fb.desk_w, fb.desk_h);
@@ -453,15 +489,35 @@ impl Canvas {
             Ok(mut data) => apply_update(&mut data, stride, dw, dh, f),
             Err(e) => {
                 tracing::warn!(?e, "framebuffer busy, dropping update");
-                return;
+                return None;
             }
         };
         drop(fb);
         drop(st);
         match result {
-            Ok(()) => self.area.queue_draw(),
-            Err(e) => tracing::warn!(?e, ?f, "ignoring invalid frame update"),
+            Ok(()) => {
+                let r = Rect {
+                    x: i32::from(f.x),
+                    y: i32::from(f.y),
+                    w: u32::from(f.width),
+                    h: u32::from(f.height),
+                };
+                if self.shows(r) {
+                    self.area.queue_draw();
+                }
+                Some(r)
+            }
+            Err(e) => {
+                tracing::warn!(?e, ?f, "ignoring invalid frame update");
+                None
+            }
         }
+    }
+
+    /// Whether `r` (desktop coordinates) intersects the part of the desktop this canvas shows.
+    pub fn shows(&self, r: Rect) -> bool {
+        let v = self.state.borrow().view_rect();
+        rects_intersect(v, r)
     }
 
     /// Reallocate the framebuffer (black) for a new desktop size.
@@ -602,7 +658,7 @@ mod tests {
         };
         let t = compute_transform(&p(ViewMode::Native, 100, 1), 1024.0, 768.0, view.w, view.h);
         assert_eq!(
-            widget_to_remote_in_view(&t, 100.0, 100.0, view),
+            widget_to_remote_in_view(&t, 100.0, 100.0, view, (2048, 768)),
             (1124, 100)
         );
         // The first window maps 1:1.
@@ -613,16 +669,16 @@ mod tests {
             h: 768,
         };
         assert_eq!(
-            widget_to_remote_in_view(&t, 100.0, 100.0, first),
+            widget_to_remote_in_view(&t, 100.0, 100.0, first, (2048, 768)),
             (100, 100)
         );
-        // Clamped to the view, not to the desktop.
+        // Clamped to the desktop, not the view: a drag keeps going past the edge.
         assert_eq!(
-            widget_to_remote_in_view(&t, -9.0, 5000.0, view),
-            (1024, 767)
+            widget_to_remote_in_view(&t, -9.0, 5000.0, view, (2048, 768)),
+            (1015, 767)
         );
         assert_eq!(
-            widget_to_remote_in_view(&t, 5000.0, 5000.0, view),
+            widget_to_remote_in_view(&t, 5000.0, 5000.0, view, (2048, 768)),
             (2047, 767)
         );
         // HiDPI monitor: logical 512x384 shows physical 1024x768 starting at 2048.
@@ -633,7 +689,47 @@ mod tests {
             h: 768,
         };
         let t2 = compute_transform(&p(ViewMode::Native, 100, 2), 512.0, 384.0, hv.w, hv.h);
-        assert_eq!(widget_to_remote_in_view(&t2, 50.0, 50.0, hv), (2148, 100));
+        assert_eq!(
+            widget_to_remote_in_view(&t2, 50.0, 50.0, hv, (3072, 768)),
+            (2148, 100)
+        );
+    }
+
+    #[test]
+    fn rect_intersection() {
+        let a = Rect {
+            x: 0,
+            y: 0,
+            w: 1024,
+            h: 768,
+        };
+        assert!(rects_intersect(
+            a,
+            Rect {
+                x: 1023,
+                y: 767,
+                w: 5,
+                h: 5
+            }
+        ));
+        assert!(!rects_intersect(
+            a,
+            Rect {
+                x: 1024,
+                y: 0,
+                w: 5,
+                h: 5
+            }
+        ));
+        assert!(!rects_intersect(
+            a,
+            Rect {
+                x: 0,
+                y: 0,
+                w: 0,
+                h: 5
+            }
+        ));
     }
 
     #[test]

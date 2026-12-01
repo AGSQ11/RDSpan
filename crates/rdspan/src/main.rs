@@ -25,7 +25,7 @@ mod uri;
     about = "Remote Desktop Connection for Linux"
 )]
 pub struct CliArgs {
-    /// Computer to connect to, `host[:port]` (mstsc: /v:host[:port]).
+    /// Computer to connect to, `host[:port]` (mstsc: `/v:host[:port]`).
     #[arg(long = "host", value_name = "HOST[:PORT]")]
     pub host: Option<String>,
     /// Start in full screen (mstsc: /f).

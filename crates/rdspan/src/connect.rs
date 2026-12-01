@@ -55,10 +55,12 @@ impl Controller {
         creds: Option<Credentials>,
     ) {
         let snapshot = settings.borrow().clone();
+        // One monitor plan for the engine (initial layout) and the session windows.
+        let plan = session::monitors::discover(&snapshot);
         let handle = rdspan_core::engine::spawn_with_monitors(
             snapshot.clone(),
             creds.clone(),
-            session::monitors::engine_monitors(&snapshot),
+            plan.as_ref().map(|p| p.specs.clone()).unwrap_or_default(),
         );
         // Keeps the application alive for the whole session.
         let guard = RefCell::new(Some(self.app.hold()));
@@ -82,7 +84,16 @@ impl Controller {
                 drop(guard.borrow_mut().take());
             })
         };
-        let session = session::open_session(&self.app, &snapshot, handle, on_close);
+        let session = session::open_session_with_monitors(
+            &self.app,
+            &snapshot,
+            handle,
+            on_close,
+            plan.map(|plan| session::MultiOptions {
+                plan,
+                fullscreen: true,
+            }),
+        );
         {
             let (this, settings, reconnecting) = (self.clone(), settings, reconnecting);
             session.set_reconnect_handler(Box::new(move || {

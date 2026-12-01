@@ -322,7 +322,31 @@ pub struct Input {
     ks: Rc<KeyState>,
     throttle: Rc<RefCell<MoveThrottle>>,
     timer_armed: Rc<Cell<bool>>,
+    focus: Rc<Focus>,
 }
+
+/// Focus bookkeeping across the windows of one session: moving between our own windows
+/// must neither release the held keys nor resend the lock state.
+#[derive(Default)]
+struct Focus {
+    windows: RefCell<Vec<glib::WeakRef<gtk::ApplicationWindow>>>,
+    /// Whether some session window was active (the session has keyboard focus).
+    active: Cell<bool>,
+}
+
+impl Focus {
+    fn any_active(&self) -> bool {
+        self.windows
+            .borrow()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .any(|w| w.is_active())
+    }
+}
+
+/// Delay before losing focus counts as leaving the session (focus moving between two of
+/// our windows deactivates one a moment before the other activates).
+const FOCUS_GRACE: Duration = Duration::from_millis(30);
 
 impl Input {
     /// New shared input state sending to `cmds`.
@@ -333,6 +357,7 @@ impl Input {
             ks: Rc::default(),
             throttle: Rc::new(RefCell::new(MoveThrottle::new(MOVE_INTERVAL))),
             timer_armed: Rc::new(Cell::new(false)),
+            focus: Rc::default(),
         })
     }
 
@@ -341,11 +366,13 @@ impl Input {
     /// coordinates.
     pub fn install_window(&self, window: &gtk::ApplicationWindow, canvas: &Canvas) {
         install_keyboard(window, self.cmds.clone(), &self.cfg, self.ks.clone());
+        self.focus.windows.borrow_mut().push(window.downgrade());
         install_focus(
             window,
             self.cmds.clone(),
             self.cfg.keyboard_hook,
             self.ks.clone(),
+            self.focus.clone(),
         );
         install_mouse(
             canvas,
@@ -480,6 +507,7 @@ fn install_focus(
     cmds: UnboundedSender<EngineCommand>,
     hook: KeyboardHook,
     ks: Rc<KeyState>,
+    focus: Rc<Focus>,
 ) {
     let inhibitor = Rc::new(Inhibitor {
         window: window.clone(),
@@ -490,20 +518,27 @@ fn install_focus(
         let inhibitor = inhibitor.clone();
         window.connect_is_active_notify(move |w| {
             if w.is_active() {
-                let (scroll, num, caps) = lock_state(&WidgetExt::display(w));
-                send(
-                    &cmds,
-                    EngineCommand::SyncLocks {
-                        scroll,
-                        num,
-                        caps,
-                        kana: false,
-                    },
-                );
+                if !focus.active.replace(true) {
+                    let (scroll, num, caps) = lock_state(&WidgetExt::display(w));
+                    send(
+                        &cmds,
+                        EngineCommand::SyncLocks {
+                            scroll,
+                            num,
+                            caps,
+                            kana: false,
+                        },
+                    );
+                }
             } else {
-                ks.consumed.borrow_mut().clear();
-                ks.sent.borrow_mut().clear();
-                send(&cmds, EngineCommand::ReleaseAllKeys);
+                let (focus, cmds, ks) = (focus.clone(), cmds.clone(), ks.clone());
+                glib::timeout_add_local_once(FOCUS_GRACE, move || {
+                    if !focus.any_active() && focus.active.replace(false) {
+                        ks.consumed.borrow_mut().clear();
+                        ks.sent.borrow_mut().clear();
+                        send(&cmds, EngineCommand::ReleaseAllKeys);
+                    }
+                });
             }
             inhibitor.update();
         });

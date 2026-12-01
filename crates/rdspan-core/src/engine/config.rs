@@ -111,10 +111,32 @@ pub fn initial_monitor_layout(
     specs: &[MonitorSpec],
 ) -> Option<(ironrdp_pdu::gcc::ClientMonitorData, (u16, u16))> {
     use ironrdp_pdu::gcc::{ClientMonitorData, Monitor, MonitorFlags};
-    if specs.is_empty() || specs.len() > 16 {
+    if specs.is_empty() {
         return None;
     }
     let pi = specs.iter().position(|m| m.is_primary).unwrap_or(0);
+    // At most 16 monitors: the primary and the nearest ones.
+    let truncated: Vec<MonitorSpec>;
+    let (specs, pi) = if specs.len() > 16 {
+        tracing::warn!(
+            monitors = specs.len(),
+            "more than 16 monitors: keeping the primary and the 15 nearest"
+        );
+        let d = |m: &MonitorSpec| {
+            (i64::from(m.x) - i64::from(specs[pi].x)).pow(2)
+                + (i64::from(m.y) - i64::from(specs[pi].y)).pow(2)
+        };
+        let mut idx: Vec<usize> = (0..specs.len()).filter(|i| *i != pi).collect();
+        idx.sort_by_key(|i| d(&specs[*i]));
+        idx.truncate(15);
+        idx.push(pi);
+        idx.sort_unstable();
+        truncated = idx.iter().map(|i| specs[*i]).collect();
+        let npi = idx.iter().position(|i| *i == pi).unwrap_or(0);
+        (&truncated[..], npi)
+    } else {
+        (specs, pi)
+    };
     let (ox, oy) = (specs[pi].x, specs[pi].y);
     let edge = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
     let mut monitors: Vec<Monitor> = specs
@@ -475,6 +497,9 @@ mod tests {
         assert_eq!(l.monitors[1].left, -1024);
         assert_eq!(size, (2304, 1024));
         assert!(initial_monitor_layout(&[]).is_none());
+        let many: Vec<MonitorSpec> = (0..20).map(|i| ms(i * 100, 0, 100, 100, i == 10)).collect();
+        let (l, _) = initial_monitor_layout(&many).unwrap();
+        assert_eq!(l.monitors.len(), 16);
     }
 
     #[test]
