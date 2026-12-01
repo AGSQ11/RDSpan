@@ -9,6 +9,20 @@
     <p>RDSpan is a native GTK4 clone of the Windows Remote Desktop Connection client (mstsc.exe), built on IronRDP.</p>
     <p>It has the same tabs and options, reads and writes standard .rdp files, and supports clipboard, drive, printer and audio redirection, multiple monitors, and RD Gateway.</p>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The connection dialog</caption>
+      <image type="source">https://raw.githubusercontent.com/AGSQ11/RDSpan/main/screenshots/dialog-general.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A remote session in a window</caption>
+      <image type="source">https://raw.githubusercontent.com/AGSQ11/RDSpan/main/screenshots/session-windowed.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Local devices and resources</caption>
+      <image type="source">https://raw.githubusercontent.com/AGSQ11/RDSpan/main/screenshots/local-devices.png</image>
+    </screenshot>
+  </screenshots>
   <launchable type="desktop-id">io.github.agsq11.rdspan.desktop</launchable>
   <developer id="io.github.agsq11"><name>RDSpan contributors</name></developer>
   <url type="homepage">https://github.com/agsq11/RDSpan</url>
