@@ -12,7 +12,7 @@ no web view. It works on X11 and Wayland.
 | ![Local Resources tab](docs/screenshots/dialog-local-resources.png) | ![Credentials prompt](docs/screenshots/credentials.png) | ![Certificate prompt](docs/screenshots/certificate-trust.png) |
 | ![Windowed session](docs/screenshots/session-windowed.png) | ![Unknown publisher dialog](docs/screenshots/consent-dialog.png) | |
 
-Tested against xrdp. Not tested against a real Windows host yet (see the limits below).
+Tested against xrdp and the FreeRDP 3.32 shadow server (NLA, EGFX). Not tested against a real Windows host yet (see the limits below).
 User guide: [docs/USAGE.md](docs/USAGE.md). Design record: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Install
@@ -72,8 +72,8 @@ with these files (`SHA256SUMS` lists their checksums):
 
 Linux AppImage:
 
-    chmod +x rdspan-1.0.0-x86_64.AppImage
-    ./rdspan-1.0.0-x86_64.AppImage /v:host
+    chmod +x rdspan-1.1.0-x86_64.AppImage
+    ./rdspan-1.1.0-x86_64.AppImage /v:host
 
 It bundles GTK 4 and its data. It needs glibc 2.35 or newer: Ubuntu 22.04, Debian 12,
 Fedora 36 and later or anything newer. If FUSE 2 is missing, run it with
@@ -84,7 +84,7 @@ Windows: unzip the archive anywhere and run `bin\rdspan.exe` (the GTK DLLs and d
 next to it, so keep the folder together). The Windows build keeps saved passwords in a
 base64-encoded (not encrypted) file under `%APPDATA%\rdspan`, not in the Windows credential
 store (see Security). It does not
-redirect drives, printers or smart cards yet, does not detect the keyboard layout (US) and
+redirect drives, printers, smart cards or serial ports yet, does not detect the keyboard layout (US) and
 does not place RemoteApp windows. Everything else uses the same engine as on Linux.
 Windows builds are new and less tested than the Linux build.
 
@@ -148,47 +148,48 @@ connection window in the running instance.
 
 ## Feature parity with mstsc
 
-Done = works and is tested at least against xrdp or in unit tests.
+Done = works and is tested at least against xrdp, the FreeRDP shadow server or in unit tests.
 Partial = works with the stated limit. Not possible = no Linux path today.
 
 | mstsc option | Status | Notes |
 |---|---|---|
 | General: computer, user, domain, save and open `.rdp` | Done | MRU list, saved credentials |
 | Remember me, prompt for credentials | Done | libsecret, else a base64 file (not encrypted); the prompt says which |
-| NLA (CredSSP), TLS, certificate prompt | Partial | TLS and the certificate prompt verified; CredSSP is untested against a live server (xrdp has no NLA). Authentication levels 0 to 3. If the server falls back to TLS only, a warning banner appears. |
+| NLA (CredSSP), TLS, certificate prompt | Partial | TLS and the certificate prompt verified against xrdp. NTLM CredSSP verified live against FreeRDP 3.32 shadow (strict and loose, wrong password, trust prompt before CredSSP). Kerberos and the KDC proxy are untested live; never tried against Windows. Authentication levels 0 to 3. If the server falls back to TLS only, a warning banner appears. |
 | Server authentication level | Done | Level 1 connects only to pinned certificates: an unknown one gets a "Pin it now?" prompt (Yes plus remember is the only way on); a changed one is refused |
 | Display: size, full screen, colour depth, connection bar | Done | Ctrl+Alt+Break toggles full screen |
-| Dynamic resolution, smart sizing | Done | |
+| Dynamic resolution, smart sizing | Done | Server-driven resize (reactivation, EGFX reset) verified live against FreeRDP shadow. Client-requested resize over Display Control is unit tested only: neither test server (FreeRDP shadow, xrdp 0.9.24) offers the channel, so the live tests only check that a queued request breaks nothing. |
+| Time zone redirection | Done | Sends the Linux zone like mstsc (Windows zone name, bias, DST rules from the system TZif file); override with `RDSPAN_TIMEZONE`. Unit tested; not checked against a Windows host (see docs/TESTPLAN.md section 9). |
 | Multiple monitors, span, selected monitors | Partial | One window per monitor; Wayland cannot place windows itself |
-| Audio playback on this computer | Partial | PCM, ADPCM, G.711, Opus. No AAC. |
-| Audio "play on remote computer" | Partial | Sent as "do not play"; the connector lacks the console audio flag |
-| Microphone | Done | |
-| Keyboard: Windows key and shortcuts | Partial | Wayland needs compositor support for shortcut inhibit |
+| Audio playback on this computer | Partial | PCM, ADPCM, G.711, Opus. No AAC. Only channel liveness is tested; audio content never verified. |
+| Audio "play on remote computer" | Done | Sends `INFO_REMOTECONSOLEAUDIO` like mstsc (vendored `ironrdp-connector` patch, see `vendor/README.md`); no local channel |
+| Microphone | Done | Channel liveness tested against xrdp; captured audio content never verified. |
+| Keyboard: Windows key and shortcuts | Partial | mstsc key equivalents and screenshot shortcuts (see Keyboard shortcuts). Wayland needs compositor support for shortcut inhibit; verified under sway only |
 | Clipboard: text, images, files | Done | Files both ways (`text/uri-list` and FileGroupDescriptorW); received files go to a private cache dir; caps: 2 GiB and 10 000 entries per paste, 30 s stall timeout. No live file paste test. |
 | Drives | Done | `*`, lists, hot plug of `/media`, `/run/media`, `/mnt`. Symlinks not followed. |
 | Printers | Partial | CUPS, PostScript queue only. No raw drivers. |
 | Smart cards (redirection) | Partial | PC/SC. Never tried with a physical reader or a Windows server. |
 | Smart card logon at connect time | Not possible | PC/SC cannot export the private key CredSSP needs |
-| Serial ports | Not possible | No Linux port backend in IronRDP |
+| Serial ports ("Ports") | Done (serial only, Linux only) | `/dev/ttyS*` (real UARTs), `ttyUSB*`, `ttyACM*` as `COM1..`; override with the `.rdp` line `rdspan serialports:s:/dev/ttyUSB0=COM3;...` (mstsc has no such key). The user must be in the `dialout` group (or `uucp`). Parallel ports are not supported. ModemManager can hold USB adapters open: stop it or set udev `ID_MM_DEVICE_IGNORE=1`. Defaults (9600 8N1, mstsc timeouts) and `GET_PROPERTIES` are approximations. Not tried with a Windows server. |
 | Cameras (video capture) | Not possible | Windows only backend; no V4L2 backend yet |
 | USB devices | Partial | Feature `usb`. Not tried with a Windows server. Needs `/dev/bus/usb` access. |
 | WebAuthn, location | Not possible | Not implemented |
 | Experience: connection type, wallpaper, themes, fonts, compression | Done | |
 | Persistent bitmap caching, network and bandwidth autodetect | Not wired | Parsed and saved in the `.rdp` file; the engine ignores them |
-| H.264 / AVC444 | Partial | Needs OpenH264; only EGFX hosts (Windows 10+, Server 2016+). xrdp never uses it. Verified only with the bundled decoder in a unit test; never against a live server. |
-| RemoteFX, planar, ClearCodec | Done | |
-| Auto-reconnect | Done | |
+| H.264 / AVC444 | Partial | Needs OpenH264; only EGFX hosts (Windows 10+, Server 2016+). xrdp never uses it. Verified only with the bundled decoder in a unit test; never against a live server (the FreeRDP shadow server is built without H.264). |
+| RemoteFX, Progressive, planar, ClearCodec | Done | RemoteFX, RemoteFX Progressive and Planar over EGFX, and the classic bitmap fallback, verified live against FreeRDP shadow with pixel checks. ClearCodec is unit level only. |
+| Auto-reconnect | Done | Reconnect after a cut TCP connection verified live (FreeRDP shadow, normal NLA logon). The auto-reconnect cookie path has no live counterpart: neither xrdp nor FreeRDP shadow sends a cookie. |
 | Gateway (RD Gateway, KDC proxy) | Partial | Tested only against an in-process mock. No live gateway. No consent notice screen. |
 | RemoteApp (RAIL) | Partial | Wired into the app: `remoteapplicationmode:i:1` opens no desktop window, each remote program window becomes a local window (`rail/`, `session/remoteapp.rs`); the session ends when the last window closes. Unit and demo tested; no live server handshake observed (the xrdp test does not pass). Window placement is clamped to the monitors (32 px stay visible), at most 256 windows, z-order applied only while an RDSpan window is active. |
 | Entra ID sign-in | Not possible | Not implemented |
 | Load balance info, redirection | Done | |
 | Administrative session | Done | |
-| Public mode (`/public`) | Partial | Parsed and saved only; it does not change credential or cache behaviour |
+| Public mode (`/public`) | Done (except bitmap cache) | No saved credentials, no recent computers, no "don't ask again", no `Default.rdp` updates; the engine's bitmap cache is not persisted anyway |
 | Restricted admin, remote guard | Refused | Settings kept in the `.rdp` file; connecting with either set shows a warning and refuses, because the password would otherwise be delegated; disable the option to connect |
 | Shadowing (`/shadow`, `/control`) | Not possible | Prints a message, exit 2 |
 
 Wayland notes: window placement, capturing the Windows key and some key combinations
-depend on the compositor. Use `RDSPAN_KEYBOARD_LAYOUT` if the keyboard layout is wrong.
+depend on the compositor. Validated under sway (headless); GNOME-specific behaviour is untested. Use `RDSPAN_KEYBOARD_LAYOUT` if the keyboard layout is wrong.
 
 ## Security
 
@@ -218,8 +219,11 @@ depend on the compositor. Use `RDSPAN_KEYBOARD_LAYOUT` if the keyboard layout is
 |---|---|
 | Ctrl+Alt+Break (or Pause) | Full screen on or off |
 | Ctrl+Alt+End | Send Ctrl+Alt+Del |
-| Ctrl+Alt+numpad Plus | Copy the active window as an image |
-| Ctrl+Alt+numpad Minus | Copy the whole desktop as an image |
+| Alt+Page Up / Alt+Page Down | Alt+Tab / Alt+Shift+Tab on the remote computer |
+| Alt+Insert | Alt+Esc |
+| Alt+Home | Ctrl+Esc (Start menu) |
+| Ctrl+Alt+numpad Plus | Copy the whole desktop as an image |
+| Ctrl+Alt+numpad Minus | Copy the visible part of the desktop (mstsc: the active window) |
 
 ## Files
 
@@ -243,6 +247,7 @@ Paths follow `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME`.
 | `RDSPAN_H264=0` | Force H.264 off |
 | `RDSPAN_OPENH264_PATH` | Path of Cisco's `libopenh264` |
 | `RDSPAN_KEYBOARD_LAYOUT` | Keyboard layout to announce to the server |
+| `RDSPAN_TIMEZONE` | IANA time zone to announce instead of the system zone (for example `America/New_York`) |
 | `RDSPAN_ALLOW_ROOT_SHARE=1` | Allow sharing `/` as a drive |
 | `RDSPAN_USB` | Extra USB redirection rules (feature `usb`) |
 | `RDSPAN_PCSCD`, `RDSPAN_PCSCD_ARGS` | Test only: `pcscd` binary and arguments for the live smart card test |
@@ -260,8 +265,10 @@ variable:
     RDSPAN_TEST_XRDP=1 cargo test -p rdspan-core --test xrdp_rdpdr
     RDSPAN_TEST_XRDP_RAIL=1 cargo test -p rdspan-core --test xrdp_rail
     RDSPAN_TEST_PCSC=1 cargo test -p rdspan-core --features smartcard --test scard_live
+    RDSPAN_TEST_SHADOW=1 cargo test -p rdspan-core --test shadow_loopback -- --test-threads=1 --nocapture
 
-They expect the xrdp test setup in `/home/user/testinfra` (outside the repository; see `crates/rdspan-core/tests/common/mod.rs`).
+`shadow_loopback` needs a FreeRDP 3.32 `freerdp-shadow-cli3` on 127.0.0.1:3390 (NLA with a SAM file, user `shadowtest`) and, for the resize test, an Xvfb with `xrandr`; it covers NLA, EGFX codecs, reactivation and reconnect. CI does not run it.
+They expect the test setup in `/home/user/testinfra` (outside the repository; see `crates/rdspan-core/tests/common/mod.rs`).
 Lint: `make check` (fmt, clippy with `-D warnings`, tests).
 
 ## Releasing

@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
-use rdspan_core::app_state::AppState;
+use rdspan_core::app_state::{AppState, PersistencePolicy};
 use rdspan_core::settings::{
     AudioCaptureMode, AuthenticationLevel, ConnectionSettings, RedirectDrives,
 };
@@ -272,6 +272,11 @@ pub async fn review(
     let again = gtk::CheckButton::with_label(
         "Don't ask me again for connections to this computer and port",
     );
+    // Public mode never remembers anything.
+    if !PersistencePolicy::new(settings.public_mode).allow_dont_ask_again() {
+        again.set_sensitive(false);
+        again.set_tooltip_text(Some("Not available in public mode"));
+    }
     vbox.append(&again);
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -318,7 +323,7 @@ pub async fn review(
     let (denied, ask_never) = rx.await?;
     let mut settings = settings;
     apply_denied(&mut settings, &denied);
-    if ask_never {
+    if ask_never && PersistencePolicy::new(settings.public_mode).allow_dont_ask_again() {
         let mut st = state.borrow_mut();
         st.trust_rdp_host(&host);
         if let Err(e) = st.save() {

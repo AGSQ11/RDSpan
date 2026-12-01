@@ -12,6 +12,20 @@ Applied on top of 17e04ff (uncommitted). Of the six items in "What I would fix b
 
 Still open from the text below: T1, T2 (level 0 stays "accept everything"), T4, S3 on `*` drives (default is now unticked, content is not read-only), printers still default on, CredSSP, EGFX, RAIL, gateway, smart card and USB never exercised live, `tests/xrdp_rail.rs` still fails. The review text below describes the tree before these fixes.
 
+## Status 1.1.0 (2026-12-01)
+
+Verified live since the fixes above, against a FreeRDP 3.32.2 shadow server (`crates/rdspan-core/tests/shadow_loopback.rs`, `RDSPAN_TEST_SHADOW=1`, 127.0.0.1:3390, SAM file) and a headless sway:
+- NLA/CredSSP (NTLM), strict and loose validation, connects and paints.
+- Wrong password: `AuthenticationFailed`, no hang; the certificate trust prompt appears before CredSSP starts (self-signed server, level 2).
+- EGFX with RemoteFX, RemoteFX Progressive and Planar, and the classic bitmap fallback, each checked by comparing composed pixels with the server screen; keyboard input reaches the server.
+- Server-driven resize (deactivation-reactivation with EGFX ResetGraphics) and the reactivation fix: channel data that arrives during the second Demand Active is no longer lost.
+- Reconnect after a cut TCP connection (a normal NLA logon, because no server sends a cookie).
+- Wayland under sway (headless): shortcut inhibit, fullscreen toggle, clipboard against xrdp (`testinfra/wayland.md`).
+
+Still no live counterpart: Kerberos and the KDC proxy, RD Gateway (mock only), RAIL (`tests/xrdp_rail.rs` still fails), smart card with a reader, H.264 decode over EGFX (the shadow build has no H.264), Display Control resize against a server that offers it, the auto-reconnect cookie, audio content (channel liveness only), real multi-monitor hardware, GNOME-specific Wayland behaviour, serial ports against a Windows server, and any Windows host at all.
+
+Items 1 to 6 above and the open list still stand except NLA and EGFX: the "CredSSP, EGFX ... never exercised live" statements below are superseded for NTLM CredSSP and for RemoteFX, Progressive and Planar.
+
 Commit 17e04ff, branch claude/epic-bell-tjy2al, tree clean. Reviewer: independent, read-only (this file is the only thing written).
 Verdict: usable for a supervised first trial against a Windows host with the mitigations in section 5. Not ready to be the default handler for `.rdp`/`rdp://` links from untrusted sources (section 2, items S1 to S3). CredSSP, EGFX, RAIL, gateway, smart card and USB have never run against a real counterpart.
 

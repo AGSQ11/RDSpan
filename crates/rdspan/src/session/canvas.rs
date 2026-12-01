@@ -82,6 +82,25 @@ pub fn compute_transform(
     }
 }
 
+/// The part of `view` (desktop coordinates) visible when the scrolled window shows the
+/// widget region starting at `scroll` (logical units) with size `page`.
+pub fn visible_rect(t: &Transform, scroll: (f64, f64), page: (f64, f64), view: Rect) -> Rect {
+    if t.scale <= 0.0 || page.0 <= 0.0 || page.1 <= 0.0 {
+        return view;
+    }
+    let conv = |lo: f64, size: f64, off: f64, origin: i32, len: u32| -> (i32, u32) {
+        let a = ((lo - off) / t.scale).floor().max(0.0).min(f64::from(len));
+        let b = ((lo + size - off) / t.scale)
+            .ceil()
+            .max(a)
+            .min(f64::from(len));
+        (origin + a as i32, (b - a) as u32)
+    };
+    let (x, w) = conv(scroll.0, page.0, t.off_x, view.x, view.w);
+    let (y, h) = conv(scroll.1, page.1, t.off_y, view.y, view.h);
+    Rect { x, y, w, h }
+}
+
 /// Map widget coordinates to remote desktop pixels, clamped to the desktop.
 /// This is the single mapping used for every view mode.
 #[cfg(test)]
@@ -456,6 +475,50 @@ impl Canvas {
             .connect_notify_local(Some("scale-factor"), move |_, _| f2());
     }
 
+    /// The picture to copy for a screenshot as `(width, height, RGBA)`: the whole desktop,
+    /// or the part currently visible in the window.
+    pub fn snapshot(&self, kind: super::screenshot::Kind) -> Option<(u32, u32, Vec<u8>)> {
+        let st = self.state.borrow();
+        let v = st.view_rect();
+        let (dw, dh) = {
+            let fb = st.fb.borrow();
+            (fb.desk_w, fb.desk_h)
+        };
+        let rect = match kind {
+            super::screenshot::Kind::Desktop => Rect {
+                x: 0,
+                y: 0,
+                w: dw,
+                h: dh,
+            },
+            super::screenshot::Kind::Viewport => {
+                let p = ViewParams {
+                    mode: st.mode,
+                    zoom_percent: st.zoom,
+                    device_scale: self.area.scale_factor(),
+                };
+                let t = compute_transform(
+                    &p,
+                    f64::from(self.area.width()),
+                    f64::from(self.area.height()),
+                    v.w,
+                    v.h,
+                );
+                let (h, vt) = (self.scrolled.hadjustment(), self.scrolled.vadjustment());
+                visible_rect(
+                    &t,
+                    (h.value(), vt.value()),
+                    (h.page_size(), vt.page_size()),
+                    v,
+                )
+            }
+        };
+        let mut fb = st.fb.borrow_mut();
+        let stride = fb.surface.stride() as usize;
+        let data = fb.surface.data().ok()?;
+        super::screenshot::crop_to_rgba(&data, stride, (dw, dh), rect)
+    }
+
     /// Map widget coordinates (as delivered to controllers on the area) to remote pixels.
     pub fn map_to_remote(&self, x: f64, y: f64) -> (u16, u16) {
         let st = self.state.borrow();
@@ -750,6 +813,59 @@ mod tests {
             stride,
             pixels: vec![fill; stride * usize::from(h)],
         }
+    }
+
+    #[test]
+    fn visible_part_of_scrolled_view() {
+        let view = Rect {
+            x: 0,
+            y: 0,
+            w: 1000,
+            h: 800,
+        };
+        // 100% zoom, scrolled by (200, 100) in a 400x300 window.
+        let t = Transform {
+            scale: 1.0,
+            off_x: 0.0,
+            off_y: 0.0,
+        };
+        assert_eq!(
+            visible_rect(&t, (200.0, 100.0), (400.0, 300.0), view),
+            Rect {
+                x: 200,
+                y: 100,
+                w: 400,
+                h: 300
+            }
+        );
+        // Desktop smaller than the window and centred: all of it.
+        let small = Rect {
+            x: 0,
+            y: 0,
+            w: 300,
+            h: 200,
+        };
+        let t = Transform {
+            scale: 1.0,
+            off_x: 50.0,
+            off_y: 40.0,
+        };
+        assert_eq!(visible_rect(&t, (0.0, 0.0), (400.0, 300.0), small), small);
+        // Zoom 50%: 400 logical px show 800 remote px, clamped at the edge.
+        let t = Transform {
+            scale: 0.5,
+            off_x: 0.0,
+            off_y: 0.0,
+        };
+        assert_eq!(
+            visible_rect(&t, (100.0, 0.0), (400.0, 300.0), view),
+            Rect {
+                x: 200,
+                y: 0,
+                w: 800,
+                h: 600
+            }
+        );
     }
 
     #[test]

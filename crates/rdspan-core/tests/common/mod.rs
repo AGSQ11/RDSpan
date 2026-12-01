@@ -23,14 +23,8 @@ fn run_script(name: &str) {
     assert!(out.status.success(), "{name} failed: {stdout}");
 }
 
-/// `None` (after printing "skipped") unless `RDSPAN_TEST_XRDP=1`. Otherwise waits up to
-/// 10 minutes for the exclusive lock, ensures the server is up and returns the guard.
-/// Bind it for the whole test: `let Some(_g) = common::xrdp_guard() else { return };`
-pub fn xrdp_guard() -> Option<XrdpGuard> {
-    if std::env::var("RDSPAN_TEST_XRDP").as_deref() != Ok("1") {
-        eprintln!("skipped (set RDSPAN_TEST_XRDP=1 to run against the local xrdp server)");
-        return None;
-    }
+/// Open and take the exclusive cross-process lock (waits up to 10 minutes).
+fn acquire_lock() -> File {
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -47,8 +41,64 @@ pub fn xrdp_guard() -> Option<XrdpGuard> {
         assert!(Instant::now() < end, "timed out waiting for xrdp test lock");
         std::thread::sleep(Duration::from_millis(500));
     }
+    file
+}
+
+/// `None` (after printing "skipped") unless `RDSPAN_TEST_XRDP=1`. Otherwise waits up to
+/// 10 minutes for the exclusive lock, ensures the server is up and returns the guard.
+/// Bind it for the whole test: `let Some(_g) = common::xrdp_guard() else { return };`
+pub fn xrdp_guard() -> Option<XrdpGuard> {
+    if std::env::var("RDSPAN_TEST_XRDP").as_deref() != Ok("1") {
+        eprintln!("skipped (set RDSPAN_TEST_XRDP=1 to run against the local xrdp server)");
+        return None;
+    }
+    let file = acquire_lock();
     run_script("start-xrdp.sh");
     Some(XrdpGuard { _lock: file })
+}
+
+/// Holds the same lock as [`XrdpGuard`] (xrdp and shadow tests serialize) while the
+/// FreeRDP shadow server (`start-shadow.sh`, 127.0.0.1:3390, NLA) is up.
+pub struct ShadowGuard {
+    _lock: File,
+    custom: std::cell::Cell<bool>,
+}
+
+impl ShadowGuard {
+    /// Restart the shadow server with extra `freerdp-shadow-cli3` switches (e.g.
+    /// `"-gfx-rfx"`); the default configuration is restored when the guard drops.
+    pub fn restart_with(&self, args: &str) {
+        run_script("stop-shadow.sh");
+        let out = Command::new(format!("{DIR}/start-shadow.sh"))
+            .env("SHADOW_ARGS", args)
+            .output()
+            .expect("run start-shadow.sh");
+        assert!(out.status.success(), "start-shadow.sh {args}: {out:?}");
+        self.custom.set(true);
+    }
+}
+
+impl Drop for ShadowGuard {
+    fn drop(&mut self) {
+        if self.custom.get() {
+            let _ = Command::new(format!("{DIR}/stop-shadow.sh")).output();
+            let _ = Command::new(format!("{DIR}/start-shadow.sh")).output();
+        }
+    }
+}
+
+/// `None` unless `RDSPAN_TEST_SHADOW=1`; otherwise lock, `start-shadow.sh`, guard.
+pub fn shadow_guard() -> Option<ShadowGuard> {
+    if std::env::var("RDSPAN_TEST_SHADOW").as_deref() != Ok("1") {
+        eprintln!("skipped (set RDSPAN_TEST_SHADOW=1 to run against the FreeRDP shadow server)");
+        return None;
+    }
+    let file = acquire_lock();
+    run_script("start-shadow.sh");
+    Some(ShadowGuard {
+        _lock: file,
+        custom: std::cell::Cell::new(false),
+    })
 }
 
 impl XrdpGuard {

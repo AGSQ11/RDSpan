@@ -9,6 +9,8 @@ pub mod dialogs;
 pub mod input;
 pub mod monitors;
 pub mod remoteapp;
+pub mod screenshot;
+pub mod winpos;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -26,6 +28,8 @@ use tokio::sync::mpsc::UnboundedSender;
 use canvas::{Canvas, ViewMode, ZOOM_LEVELS};
 use connection_bar::{BarActions, BarConfig, ConnectionBar};
 use monitors::{Plan, Slot};
+use rdspan_core::app_state::PersistencePolicy;
+use winpos::WinPos;
 
 /// Debounce for dynamic resolution requests.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -33,6 +37,10 @@ const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long a logon message banner stays visible.
 const BANNER_TIME: Duration = Duration::from_secs(6);
+/// How long the "Screenshot copied" banner stays visible.
+const SHOT_BANNER_TIME: Duration = Duration::from_secs(2);
+/// mstsc's window title suffix.
+const TITLE_SUFFIX: &str = "Remote Desktop Connection";
 
 const CSS: &str = "
 .rdspan-status { background: rgba(0,0,0,0.72); color: white; border-radius: 10px; padding: 14px 24px; font-size: 14pt; }
@@ -109,6 +117,8 @@ struct Inner {
     last_resize: Cell<Option<(u16, u16)>>,
     keepalive: RefCell<Option<Rc<Inner>>>,
     clipboard: Option<crate::clipboard::ClipboardBridge>,
+    /// `winposstr` captured when the session closed (windowed single window sessions).
+    last_winpos: RefCell<Option<String>>,
 }
 
 /// A remote session window.
@@ -150,6 +160,11 @@ fn monitor_mm(window: &gtk::ApplicationWindow) -> Option<(u32, u32)> {
     (w > 0 && h > 0).then_some((w as u32, h as u32))
 }
 
+/// mstsc window title: `<host> - Remote Desktop Connection`.
+fn window_title(host: &str) -> String {
+    format!("{host} - {TITLE_SUFFIX}")
+}
+
 fn status_label(css: &str, valign: gtk::Align) -> gtk::Label {
     let l = gtk::Label::new(None);
     l.add_css_class(css);
@@ -158,6 +173,49 @@ fn status_label(css: &str, valign: gtk::Align) -> gtk::Label {
     l.set_visible(false);
     l.set_can_target(false);
     l
+}
+
+/// Apply a saved placement: size (clamped to the first monitor), maximized state and, on
+/// X11 once the window is mapped, the position (GTK4 cannot place windows on Wayland).
+fn apply_winpos(window: &gtk::ApplicationWindow, p: &WinPos) {
+    let Some((mut w, mut h)) = p.size() else {
+        return;
+    };
+    let mon = first_monitor_size(&WidgetExt::display(window));
+    if let Some((mw, mh)) = mon {
+        w = w.min(mw);
+        h = h.min(mh);
+    }
+    window.set_default_size(w, h);
+    if p.maximized() {
+        window.maximize();
+        return;
+    }
+    // The saved rectangle must keep 64x64 px on some monitor.
+    let monitors: Vec<(i32, i32, i32, i32)> = WidgetExt::display(window)
+        .monitors()
+        .iter::<gtk::gdk::Monitor>()
+        .filter_map(Result::ok)
+        .map(|m| {
+            let g = m.geometry();
+            (g.x(), g.y(), g.width(), g.height())
+        })
+        .collect();
+    if (WinPos {
+        right: p.left + w,
+        bottom: p.top + h,
+        ..*p
+    })
+    .visible_on(&monitors)
+    {
+        let (x, y) = (p.left, p.top);
+        let once = Cell::new(true);
+        window.connect_map(move |win| {
+            if once.replace(false) {
+                crate::rail::x11::move_resize(win.upcast_ref(), x, y, None);
+            }
+        });
+    }
 }
 
 /// Fullscreen `window` on the monitor of `slot`: its stored object while valid, else the
@@ -220,7 +278,7 @@ pub fn open_session_with_monitors(
     };
     let window = gtk::ApplicationWindow::builder()
         .application(app)
-        .title(&title)
+        .title(window_title(&title))
         .build();
 
     // Header bar with the zoom menu (hidden in full screen).
@@ -275,6 +333,14 @@ pub fn open_session_with_monitors(
                 canvas.widget().set_propagate_natural_height(true);
             }
         }
+    }
+
+    // winposstr: restore the saved size (and maximized state, and the position on X11).
+    if multi_opts.is_none()
+        && settings.screen_mode != ScreenMode::FullScreen
+        && let Some(p) = WinPos::parse(&settings.winposstr)
+    {
+        apply_winpos(&window, &p);
     }
 
     // Content: overlay with canvas, status label, banner and connection bar.
@@ -338,7 +404,7 @@ pub fn open_session_with_monitors(
                     let c = canvas.new_sibling(sl.view);
                     let w = gtk::ApplicationWindow::builder()
                         .application(app)
-                        .title(format!("{title} (monitor {})", pos + 1))
+                        .title(window_title(&format!("{title} (monitor {})", pos + 1)))
                         .build();
                     let ov = gtk::Overlay::new();
                     ov.set_child(Some(c.widget()));
@@ -419,6 +485,7 @@ pub fn open_session_with_monitors(
         resize_gen: Cell::new(0),
         last_resize: Cell::new(None),
         keepalive: RefCell::new(None),
+        last_winpos: RefCell::new(None),
         clipboard: settings
             .redirect_clipboard
             .then(|| crate::clipboard::attach(window.upcast_ref(), commands.clone())),
@@ -444,11 +511,20 @@ pub fn open_session_with_monitors(
             }
         })
     };
+    let screenshot: Rc<dyn Fn(screenshot::Kind)> = {
+        let weak = Rc::downgrade(&inner);
+        Rc::new(move |kind| {
+            if let Some(i) = weak.upgrade() {
+                i.take_screenshot(kind);
+            }
+        })
+    };
     let input = input::Input::new(
         commands,
         input::InputConfig {
             keyboard_hook: settings.keyboard_hook,
             toggle_fullscreen: toggle,
+            screenshot,
         },
     );
     input.install_window(&window, &canvas);
@@ -562,6 +638,12 @@ impl SessionWindow {
         self.inner.canvas.area().grab_focus();
     }
 
+    /// The `winposstr` for the window as it was when the session closed, if it was a
+    /// windowed single window session.
+    pub fn winposstr(&self) -> Option<String> {
+        self.inner.last_winpos.borrow().clone()
+    }
+
     /// Install the handler run when the user picks Reconnect in the disconnect dialog.
     pub fn set_reconnect_handler(&self, handler: Box<dyn Fn()>) {
         *self.inner.reconnect.borrow_mut() = Some(Rc::from(handler));
@@ -606,18 +688,51 @@ impl Inner {
     }
 
     fn show_banner(self: &Rc<Self>, text: &str) {
+        self.show_banner_for(text, BANNER_TIME);
+    }
+
+    fn show_banner_for(self: &Rc<Self>, text: &str, time: Duration) {
         self.banner.set_label(text);
         self.banner.set_visible(true);
         let token = self.banner_gen.get().wrapping_add(1);
         self.banner_gen.set(token);
         let weak = Rc::downgrade(self);
-        glib::timeout_add_local_once(BANNER_TIME, move || {
+        glib::timeout_add_local_once(time, move || {
             if let Some(i) = weak.upgrade()
                 && i.banner_gen.get() == token
             {
                 i.banner.set_visible(false);
             }
         });
+    }
+
+    /// Ctrl+Alt+Plus / Minus: copy the remote picture to the clipboard and save a copy.
+    fn take_screenshot(self: &Rc<Self>, kind: screenshot::Kind) {
+        if self.state.get() != CloseState::Open || !self.got_frame.get() {
+            return;
+        }
+        let Some((w, h, rgba)) = self.canvas.snapshot(kind) else {
+            tracing::warn!("screenshot: nothing to copy");
+            return;
+        };
+        let display = WidgetExt::display(&self.window);
+        let save = PersistencePolicy::new(self.settings.public_mode).save_screenshot_copy();
+        if screenshot::copy(&display, self.settings.host(), w, h, rgba, save) {
+            self.show_banner_for("Screenshot copied", SHOT_BANNER_TIME);
+        }
+    }
+
+    /// Remember the window placement for `winposstr` (windowed single window sessions).
+    fn capture_winpos(&self) {
+        if self.multi.is_some() || self.window.is_fullscreen() {
+            return;
+        }
+        let size = (self.window.width(), self.window.height());
+        let pos = crate::rail::x11::position(self.window.upcast_ref());
+        let prev = WinPos::parse(&self.settings.winposstr);
+        if let Some(p) = WinPos::for_close(prev, size, pos, self.window.is_maximized()) {
+            *self.last_winpos.borrow_mut() = Some(p.format());
+        }
     }
 
     fn handle_event(self: &Rc<Self>, ev: EngineEvent) {
@@ -697,7 +812,7 @@ impl Inner {
             } => {
                 self.pending_trust.borrow_mut().insert(request_id);
                 let me = Rc::downgrade(self);
-                let win = dialogs::show_trust_dialog(
+                let win = dialogs::show_trust_dialog_for(
                     self.window.upcast_ref(),
                     dialogs::TrustPrompt {
                         host,
@@ -705,6 +820,7 @@ impl Inner {
                         fingerprint: fingerprint_sha256,
                         reason,
                     },
+                    self.settings.public_mode,
                     move |accept, remember| {
                         // The engine persists the pin when `remember` is set.
                         if let Some(i) = me.upgrade()
@@ -872,6 +988,7 @@ impl Inner {
             return;
         }
         self.answer_pending();
+        self.capture_winpos();
         if previous == CloseState::Open {
             self.send(EngineCommand::Disconnect);
         }

@@ -26,7 +26,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: cargo build --release -p rdspan
       # tests/xrdp_*.rs (RDSPAN_TEST_XRDP=1, plus RDSPAN_TEST_XRDP_RAIL=1 for RemoteApp) and
-      # tests/scard_live.rs (RDSPAN_TEST_PCSC=1) need a local xrdp server / pcscd. They are
+      # tests/scard_live.rs (RDSPAN_TEST_PCSC=1) and tests/shadow_loopback.rs (RDSPAN_TEST_SHADOW=1,
+      # FreeRDP shadow server with NLA) need a local xrdp server / pcscd / shadow server. They are
       # env-gated: without those variables each one prints "skipped" and passes without
       # testing anything, so a green "ok" for them in this job is not coverage.
       - run: cargo test --workspace

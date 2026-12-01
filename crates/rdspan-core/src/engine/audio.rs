@@ -13,23 +13,20 @@
 //! | 2 do not play | off | no | no | no |
 //! | 2 do not play | on | no | no | yes |
 //!
-//! # What goes on the wire (client info flags, set by `ironrdp-connector` 0.12)
+//! # What goes on the wire (client info flags)
 //!
-//! The connector's `Config` only has `enable_audio_playback` and `enable_audio_capture`:
+//! `ironrdp-connector` 0.12 is vendored with one extra field, `Config::remote_console_audio`
+//! (see `vendor/README.md`), so all three modes match mstsc:
 //!
-//! * `INFO_NOAUDIOPLAYBACK` is set iff `enable_audio_playback == false`
-//!   (`audio_mode != PlayLocal`; see `config.rs`).
-//! * `INFO_AUDIOCAPTURE` is set iff `enable_audio_capture` (`audio_capture_mode == Enabled`).
-//! * `INFO_REMOTECONSOLEAUDIO` is never sent; the connector has no way to express it.
+//! | `audio_mode` | `INFO_NOAUDIOPLAYBACK` | `INFO_REMOTECONSOLEAUDIO` |
+//! |---|---|---|
+//! | 0 play local | clear | clear |
+//! | 1 play remote | clear | set |
+//! | 2 do not play | set | clear |
 //!
-//! Consequences: mode 2 (do not play) matches mstsc. Mode 1 (play on the remote computer)
-//! cannot be expressed exactly: mstsc sends `INFO_REMOTECONSOLEAUDIO` and leaves
-//! `INFO_NOAUDIOPLAYBACK` clear, we send `INFO_NOAUDIOPLAYBACK` (same as mode 2), so the
-//! remote machine stays silent instead of playing on its own speakers. No channel is
-//! attached in either case.
-//!
-//! Mode 1 behaves like mode 2 until the connector exposes `INFO_REMOTECONSOLEAUDIO`;
-//! a warning is logged at attach time when it is selected.
+//! `INFO_AUDIOCAPTURE` is set iff `audio_capture_mode == Enabled`. The flags are built in
+//! `config.rs` (`enable_audio_playback`, `remote_console_audio`). In mode 1 the server plays
+//! on its own console and no rdpsnd channel is attached.
 //!
 //! # Quality
 //!
@@ -358,11 +355,6 @@ fn uplink(ctx: &EngineContext) -> DvcUplink {
 /// Static channel part: RDPSND when playing on the local computer.
 pub fn attach_static(connector: &mut ironrdp_connector::ClientConnector, ctx: &EngineContext) {
     let plan = AudioPlan::from_settings(&ctx.settings);
-    if ctx.settings.audio_mode == AudioMode::PlayRemote {
-        warn!(
-            "audio mode 1 (play on remote computer) is sent as 'do not play' (connector lacks INFO_REMOTECONSOLEAUDIO)"
-        );
-    }
     if !plan.playback {
         debug!(?plan, "rdpsnd static channel not attached");
         return;

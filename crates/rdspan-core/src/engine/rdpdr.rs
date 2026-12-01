@@ -37,7 +37,12 @@
 //!   [`super::scard::ScardBackend`] (PC/SC); see that module. Without the feature the
 //!   device is not announced and a one-time notice is logged.
 //!
-//! Not provided: serial/parallel ports and USB (see `docs/ARCHITECTURE.md`).
+//! * Serial ports (`redirect_comports`): discovered in [`prepare`] by
+//!   [`super::serial::discover`] and announced with [`Rdpdr::with_port`] at ids from
+//!   [`SERIAL_ID_BASE`]; every port IRP goes to [`super::serial::SerialBackend`]
+//!   (MS-RDPESP; see that module). Parallel ports are not provided.
+//!
+//! Not provided: parallel ports and USB (see `docs/ARCHITECTURE.md`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -55,7 +60,8 @@ use ironrdp_rdpdr::pdu::efs::{
     ServerDeviceAnnounceResponse, ServerDriveIoRequest,
 };
 use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
-use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrPrinter};
+use ironrdp_rdpdr::pdu::esp::PortIoRequest;
+use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrPort, RdpdrPortKind, RdpdrPrinter};
 use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
 use ironrdp_rdpdr_native::printer::PrintTarget;
 use ironrdp_svc::{SvcMessage, SvcProcessorMessages};
@@ -70,11 +76,13 @@ use crate::settings::RedirectDrives;
 const MAX_DRIVE_NAME: usize = 32;
 /// First device id handed to printers; drives count up from 1 and never reach it.
 const PRINTER_ID_BASE: u32 = 0x0001_0000;
+/// First device id handed to serial ports (above printers and the smart card).
+const SERIAL_ID_BASE: u32 = 0x0003_0000;
 /// Poll period of the mount watcher when `/proc/self/mounts` is not pollable.
 const WATCH_PERIOD: Duration = Duration::from_secs(2);
 /// Upper bound for one `lpstat` call.
 const LPSTAT_TIMEOUT: Duration = Duration::from_secs(4);
-/// Overall deadline of [`prepare`] (drive resolution, CUPS, PC/SC probe).
+/// Overall deadline of [`prepare`] (drive resolution, CUPS, PC/SC probe, serial discovery).
 const PREPARE_DEADLINE: Duration = Duration::from_secs(5);
 /// Most drives announced at once (each share holds descriptors and server-side state).
 const MAX_DRIVES: usize = 16;
@@ -706,6 +714,8 @@ pub struct DispatchBackend {
     /// PC/SC backend of the redirected smart card device, when announced.
     #[cfg(feature = "smartcard")]
     scard: Option<super::scard::ScardBackend>,
+    /// Serial port backend, when ports are announced.
+    serial: Option<super::serial::SerialBackend>,
 }
 
 impl_as_any!(DispatchBackend);
@@ -720,6 +730,7 @@ impl DispatchBackend {
             stop,
             #[cfg(feature = "smartcard")]
             scard: None,
+            serial: None,
         }
     }
 
@@ -764,6 +775,9 @@ impl RdpdrBackend for DispatchBackend {
         if let Some(sc) = self.scard.as_mut() {
             sc.reset();
         }
+        if let Some(sp) = self.serial.as_mut() {
+            sp.reset();
+        }
         Ok(())
     }
 
@@ -794,6 +808,15 @@ impl RdpdrBackend for DispatchBackend {
         pdu: ServerDeviceAnnounceResponse,
     ) -> PduResult<()> {
         let ok = pdu.result_code == NtStatus::SUCCESS;
+        if let Some(sp) = self.serial.as_mut()
+            && sp.owns(pdu.device_id)
+        {
+            if !ok {
+                warn!(device_id = pdu.device_id, status = ?pdu.result_code, "server rejected redirected serial port");
+                sp.close_device(pdu.device_id);
+            }
+            return Ok(());
+        }
         if let Some(b) = self.printers.get_mut(&pdu.device_id) {
             return b.handle_server_device_announce_response(pdu);
         }
@@ -899,7 +922,19 @@ impl RdpdrBackend for DispatchBackend {
         if let Some(sc) = self.scard.as_mut() {
             out.extend(sc.poll_deferred());
         }
+        if let Some(sp) = self.serial.as_mut() {
+            out.extend(sp.poll_deferred());
+        }
         Ok(out)
+    }
+
+    fn handle_port_io_request(&mut self, req: PortIoRequest) -> PduResult<Vec<SvcMessage>> {
+        match self.serial.as_mut() {
+            Some(sp) => sp.handle(req),
+            None => Ok(vec![SvcMessage::from(
+                req.failure_response(NtStatus::NOT_SUPPORTED),
+            )]),
+        }
     }
 
     fn handle_printer_io_request(&mut self, req: PrinterIoRequest) -> PduResult<Vec<SvcMessage>> {
@@ -1094,7 +1129,6 @@ fn stage_cmd_inner(
 }
 
 /// Command for the session loop that runs `f` on the channel (no connection check).
-#[cfg_attr(not(feature = "smartcard"), allow(dead_code))]
 fn stage_cmd(
     f: impl FnOnce(&mut Rdpdr) -> PduResult<Vec<SvcMessage>> + Send + 'static,
 ) -> SessionInput {
@@ -1303,11 +1337,20 @@ pub struct RdpdrPlan {
     printers: Option<CupsPrinters>,
     #[cfg_attr(not(feature = "smartcard"), allow(dead_code))]
     scard_ok: bool,
+    ports: Vec<super::serial::PortSpec>,
     home: Option<PathBuf>,
     mounts: Vec<MountEntry>,
 }
 
-fn prepare_blocking(drives: &RedirectDrives, printers: bool, scard: bool) -> RdpdrPlan {
+/// Settings key holding the explicit serial port list (`path=COMn;...`).
+pub const SERIAL_PORTS_KEY: &str = "rdspan serialports";
+
+fn prepare_blocking(
+    drives: &RedirectDrives,
+    printers: bool,
+    scard: bool,
+    ports: Option<Option<String>>,
+) -> RdpdrPlan {
     let home = home_dir();
     let mounts = read_mounts();
     let mut dp = plan_drives(drives, &mounts, home.as_deref());
@@ -1332,21 +1375,33 @@ fn prepare_blocking(drives: &RedirectDrives, printers: bool, scard: bool) -> Rdp
         drives: dp,
         printers,
         scard_ok: scard && probe_scard(),
+        ports: ports
+            .map(|o| super::serial::discover(o.as_deref()))
+            .unwrap_or_default(),
         home,
         mounts,
     }
 }
 
-/// Resolve drives, enumerate CUPS printers and probe PC/SC on a blocking thread, with an
-/// overall 5 s deadline (on expiry nothing is redirected). The runner calls this right
+/// Resolve drives, enumerate CUPS printers, probe PC/SC and discover serial ports on a
+/// blocking thread, with an overall 5 s deadline (on expiry nothing is redirected).
+/// Serial discovery reads sysfs and, only when sysfs lacks the `type` attribute, opens the
+/// node with `O_NONBLOCK | O_NOCTTY`, so it does not hang on modem lines. The runner calls this right
 /// before building the connector and hands the result over in [`EngineContext`].
 pub async fn prepare(settings: &crate::settings::ConnectionSettings) -> RdpdrPlan {
     let drives = settings.drives_to_redirect.clone();
     let (printers, scard) = (settings.redirect_printers, settings.redirect_smartcards);
-    if matches!(drives, RedirectDrives::None) && !printers && !scard {
+    let ports = settings.redirect_comports.then(|| {
+        settings
+            .extra
+            .get::<&str>(SERIAL_PORTS_KEY)
+            .map(str::to_owned)
+    });
+    if matches!(drives, RedirectDrives::None) && !printers && !scard && ports.is_none() {
         return RdpdrPlan::default();
     }
-    let job = tokio::task::spawn_blocking(move || prepare_blocking(&drives, printers, scard));
+    let job =
+        tokio::task::spawn_blocking(move || prepare_blocking(&drives, printers, scard, ports));
     match tokio::time::timeout(PREPARE_DEADLINE, job).await {
         Ok(Ok(plan)) => plan,
         Ok(Err(e)) => {
@@ -1361,16 +1416,30 @@ pub async fn prepare(settings: &crate::settings::ConnectionSettings) -> RdpdrPla
 }
 
 /// Build the RDPDR channel for the session from the prepared plan, or `None` when
-/// neither drives, printers nor smart cards are to be redirected. Starts the hot-plug
+/// none of drives, printers, smart cards or serial ports are to be redirected. Starts the hot-plug
 /// watcher when requested. Does no blocking discovery itself.
 pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
     let plan = &ctx.rdpdr;
     let printers = plan.printers.as_ref();
     let scard = smartcard_backend(ctx);
+    // Built first so the emptiness check below sees only ports that really attach.
+    let mut rdpdr_ports = Vec::new();
+    let mut port_specs = Vec::new();
+    for (id, p) in (SERIAL_ID_BASE..).zip(&plan.ports) {
+        match RdpdrPort::new(id, RdpdrPortKind::Serial, p.name.clone()) {
+            Ok(port) => {
+                info!(path = %p.path.display(), id, name = %p.name, "redirecting serial port");
+                port_specs.push((id, p.path.clone(), p.name.clone()));
+                rdpdr_ports.push(port);
+            }
+            Err(_) => warn!(name = %p.name, "invalid serial port name; skipped"),
+        }
+    }
     if plan.drives.initial.is_empty()
         && !plan.drives.hotplug
         && printers.is_none()
         && scard.is_none()
+        && rdpdr_ports.is_empty()
     {
         return None;
     }
@@ -1425,7 +1494,17 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
     }
     #[cfg(not(feature = "smartcard"))]
     let _ = scard;
+    if !rdpdr_ports.is_empty() {
+        let tx = ctx.session_tx.clone();
+        let notify: super::serial::Notify = Arc::new(move || {
+            let _ = tx.send(stage_cmd(|r| r.poll_deferred_messages()));
+        });
+        backend.serial = Some(super::serial::SerialBackend::new(port_specs, notify));
+    }
     let mut rdpdr = Rdpdr::new(Box::new(backend), client_name());
+    for port in rdpdr_ports {
+        rdpdr = rdpdr.with_port(port);
+    }
     #[cfg(feature = "smartcard")]
     if announce_scard {
         rdpdr = rdpdr.with_smartcard(SMARTCARD_DEVICE_ID);

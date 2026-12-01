@@ -34,9 +34,11 @@ credentials prompt.
 - **Remote audio recording**: use the microphone.
 - **Keyboard**: where to send Windows key and Alt+Tab. On Wayland this needs the
   compositor to allow shortcut inhibition.
+- **Time zone**: the remote session uses this computer's time zone (set `RDSPAN_TIMEZONE`
+  to announce another one). The server must allow time zone redirection.
 - **Local devices and resources**: Printers, Clipboard. **More** opens:
   - Smart cards (needs `pcscd`)
-  - Ports (serial: not supported)
+  - Ports (serial only): local `/dev/ttyS*` (real UARTs), `ttyUSB*` and `ttyACM*` appear on the remote as `COM1`.. (`ttyS0` is `COM1`). Your user needs access to the device nodes: the `dialout` group (`uucp` on Arch/Fedora), then log in again. ModemManager probes USB serial adapters and can hold them open: stop it or add a udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` for the adapter. To choose ports yourself add `rdspan serialports:s:/dev/ttyUSB0=COM3;/dev/ttyS1=COM1` to the `.rdp` file (an RDSpan key; mstsc has none). Parallel ports are not supported.
   - Drives: pick folders or mounts to share. Symlinks inside a share are not followed.
   - Video capture devices (not supported)
   - USB devices (build with feature `usb`)
@@ -77,9 +79,26 @@ Opening a file with `/edit file.rdp` shows the normal dialog instead.
 
 | Keys | Action |
 |---|---|
-| Ctrl+Alt+Break | Full screen on or off |
+| Ctrl+Alt+Break (or Pause) | Full screen on or off |
 | Ctrl+Alt+End | Ctrl+Alt+Del |
-| Ctrl+Alt+numpad Plus / Minus | Copy window / desktop image |
+| Alt+Page Up / Alt+Page Down | Alt+Tab / Alt+Shift+Tab on the remote computer |
+| Alt+Insert | Alt+Esc (cycle programs in the order they were started) |
+| Alt+Home | Ctrl+Esc (Start menu) |
+| Ctrl+Alt+numpad Plus | Copy the whole remote desktop as an image |
+| Ctrl+Alt+numpad Minus | Copy the visible part of the desktop as an image (mstsc copies the active window; RDSpan does not know remote window rectangles outside RemoteApp) |
+
+These follow Microsoft's Remote Desktop keyboard shortcut list and work whatever the
+keyboard setting is. Screenshots also go to `~/Pictures/RDSpan/<host>-<time>.png` and
+show "Screenshot copied" for two seconds.
+
+The window is titled `<host> - Remote Desktop Connection`. A windowed session reopens at
+its last size (`winposstr`; the position too on X11, not on Wayland), and a session
+started from the dialog updates `winposstr` in `Default.rdp`.
+
+**Public mode** (`/public`, `public mode:i:1`): no saved credentials, no recent
+computers list, no "don't ask again" for certificates or file consent, and no
+`Default.rdp` updates. A certificate pin the connection cannot proceed without is still
+kept.
 
 When the session ends or drops, a dialog offers **Reconnect**.
 
@@ -87,4 +106,6 @@ When the session ends or drops, a dialog offers **Reconnect**.
 
 - Wrong keys: set `RDSPAN_KEYBOARD_LAYOUT`.
 - No H.264: install Cisco OpenH264 and set `RDSPAN_OPENH264_PATH`.
+- Black screen or corrupt picture: try `RDSPAN_EGFX=0` (classic bitmap path), then `RDSPAN_H264=0`.
+- Wrong time on the remote: check `timedatectl`, or set `RDSPAN_TIMEZONE`.
 - Logs: `RUST_LOG=debug rdspan ...`.

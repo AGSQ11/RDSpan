@@ -70,6 +70,10 @@ struct Args {
     /// The first one is the primary. Implies use multimon; the desktop is their union.
     #[arg(long, value_name = "SPEC")]
     monitors: Option<String>,
+    /// Use the real (GDK) monitors of the display instead of fake ones: exercises
+    /// `fullscreen_on_monitor` with real `gdk::Monitor` objects (e.g. under Wayland).
+    #[arg(long)]
+    real_monitors: bool,
     /// With --monitors: do not fullscreen the per monitor windows.
     #[arg(long)]
     no_fullscreen: bool,
@@ -373,12 +377,24 @@ fn main() -> glib::ExitCode {
         .application_id("io.github.agsq11.rdspan.sessiondemo")
         .build();
     app.connect_activate(move |app| {
-        let plan = args.monitors.as_deref().map(|m| {
-            let specs = parse_monitors(m).unwrap_or_else(|e| {
-                eprintln!("{e}");
-                std::process::exit(2)
-            });
-            session::monitors::plan_from_specs(&specs, args.span).expect("at least one monitor")
+        let plan = if args.real_monitors {
+            let mm = ConnectionSettings {
+                use_multimon: !args.span,
+                span_monitors: args.span,
+                ..ConnectionSettings::default()
+            };
+            Some(session::monitors::discover(&mm).expect("no real monitors"))
+        } else {
+            None
+        }
+        .or_else(|| {
+            args.monitors.as_deref().map(|m| {
+                let specs = parse_monitors(m).unwrap_or_else(|e| {
+                    eprintln!("{e}");
+                    std::process::exit(2)
+                });
+                session::monitors::plan_from_specs(&specs, args.span).expect("at least one monitor")
+            })
         });
         let (dw, dh) = plan
             .as_ref()

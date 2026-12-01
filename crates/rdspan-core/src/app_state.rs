@@ -100,6 +100,73 @@ pub fn documents_dir() -> Option<PathBuf> {
     dirs::document_dir().or_else(dirs::home_dir)
 }
 
+/// The user's Pictures directory (screenshots go to `<Pictures>/RDSpan`).
+pub fn pictures_dir() -> Option<PathBuf> {
+    dirs::picture_dir().or_else(|| dirs::home_dir().map(|h| h.join("Pictures")))
+}
+
+/// What may be written to disk or the keyring. mstsc `/public` (public mode, `public
+/// mode:i:1`) keeps no credentials, no recent-computers list, no trusted-host
+/// "don't ask again" entries and does not update `Default.rdp`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PersistencePolicy {
+    public: bool,
+}
+
+impl PersistencePolicy {
+    /// Policy for a connection; `public` is `ConnectionSettings::public_mode`.
+    pub fn new(public: bool) -> Self {
+        Self { public }
+    }
+
+    /// Whether the connection is in public mode.
+    pub fn is_public(&self) -> bool {
+        self.public
+    }
+
+    /// Push the computer to the MRU list (and save the state file).
+    pub fn save_mru(&self) -> bool {
+        !self.public
+    }
+
+    /// Use a password saved by an earlier connection (public mode: never).
+    pub fn use_saved_credentials(&self) -> bool {
+        !self.public
+    }
+
+    /// Remember the `.rdp` path as the last used file (`last_settings_path`).
+    pub fn save_last_path(&self) -> bool {
+        !self.public
+    }
+
+    /// Keep a PNG copy of a screenshot under Pictures (the clipboard copy is always made).
+    pub fn save_screenshot_copy(&self) -> bool {
+        !self.public
+    }
+
+    /// Store a typed password in the credential store ("Remember me").
+    pub fn store_credentials(&self, requested: bool) -> bool {
+        requested && !self.public
+    }
+
+    /// Remember a certificate decision. `required` is a pin the connection cannot
+    /// proceed without (authentication level 1), which stays on in public mode.
+    pub fn remember_trust(&self, requested: bool, required: bool) -> bool {
+        required || (requested && !self.public)
+    }
+
+    /// Offer the "Don't ask me again" check boxes (consent and certificate dialogs).
+    pub fn allow_dont_ask_again(&self) -> bool {
+        !self.public
+    }
+
+    /// Write the window placement (`winposstr`) into `Default.rdp`. mstsc does that
+    /// only for connections started from its dialog.
+    pub fn persist_winposstr(&self, started_from_dialog: bool) -> bool {
+        started_from_dialog && !self.public
+    }
+}
+
 impl AppState {
     /// Loads the state from the default path; never fails (defaults on any error).
     pub fn load() -> Self {
@@ -223,6 +290,29 @@ mod tests {
         assert_eq!(s.trusted_rdp_hosts.len(), 1);
         assert!(s.is_trusted_rdp_host("SRV.example"));
         assert!(!s.is_trusted_rdp_host("other"));
+    }
+
+    #[test]
+    fn persistence_policy() {
+        let normal = PersistencePolicy::new(false);
+        assert!(normal.save_mru() && normal.allow_dont_ask_again());
+        assert!(normal.store_credentials(true) && !normal.store_credentials(false));
+        assert!(normal.remember_trust(true, false) && !normal.remember_trust(false, false));
+        assert!(normal.persist_winposstr(true) && !normal.persist_winposstr(false));
+        let public = PersistencePolicy::new(true);
+        assert!(public.is_public());
+        assert!(!public.save_mru() && !public.allow_dont_ask_again());
+        assert!(!public.store_credentials(true));
+        assert!(!public.remember_trust(true, false));
+        assert!(
+            public.remember_trust(false, true),
+            "a required pin still applies"
+        );
+        assert!(!public.persist_winposstr(true));
+        assert!(!public.use_saved_credentials() && !public.save_last_path());
+        assert!(!public.save_screenshot_copy());
+        assert!(normal.use_saved_credentials() && normal.save_last_path());
+        assert!(normal.save_screenshot_copy());
     }
 
     #[test]
