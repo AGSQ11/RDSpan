@@ -49,35 +49,44 @@ use super::EngineEvent;
 use super::channels::EngineContext;
 use crate::settings::ConnectionSettings;
 
-/// Sessions (by settings allocation) that already started their RemoteApp program.
+/// Sessions (by settings allocation) whose RemoteApp program the server confirmed started.
 static STARTED: Mutex<Vec<Weak<ConnectionSettings>>> = Mutex::new(Vec::new());
 
-/// `true` the first time it is called for a session. The settings `Arc` is shared by all
-/// connection attempts of one session (including auto-reconnects), so a later call for the
-/// same `Arc` is a reconnection: the program is already running there.
-fn first_connection(settings: &Arc<ConnectionSettings>) -> bool {
+/// Whether the program of this session was already started. The settings `Arc` is shared by
+/// all connection attempts of one session (including auto-reconnects), so a later attempt
+/// for the same `Arc` is a reconnection: the program is already running there. A session
+/// whose earlier attempt failed before the server confirmed Client Execute is not started.
+fn already_started(settings: &Arc<ConnectionSettings>) -> bool {
     let Ok(mut started) = STARTED.lock() else {
-        return true;
+        return false;
     };
     started.retain(|w| w.strong_count() > 0);
-    if started.iter().any(|w| w.as_ptr() == Arc::as_ptr(settings)) {
-        return false;
+    started.iter().any(|w| w.as_ptr() == Arc::as_ptr(settings))
+}
+
+/// Record that the server answered Client Execute with OK for this session.
+fn mark_started(session: &Weak<ConnectionSettings>) {
+    let Ok(mut started) = STARTED.lock() else {
+        return;
+    };
+    started.retain(|w| w.strong_count() > 0);
+    if session.strong_count() > 0 && !started.iter().any(|w| w.as_ptr() == session.as_ptr()) {
+        started.push(session.clone());
     }
-    started.push(Arc::downgrade(settings));
-    true
 }
 
 /// Register the RAIL channel on `connector` (only in RemoteApp mode).
 ///
-/// Client Execute is sent on the first connection of a session only; after an
-/// auto-reconnect the program is still running and the UI receives [`RailEvent::Reset`].
+/// Client Execute is sent until the server confirmed it (`ExecResult` OK) once per session;
+/// after an auto-reconnect of a started session the program is still running and the UI receives [`RailEvent::Reset`].
 pub fn attach(connector: &mut ClientConnector, ctx: &EngineContext) {
     if !ctx.settings.remote_application_mode {
         return;
     }
     let size = connector.config.desktop_size;
-    let reconnect = !first_connection(&ctx.settings);
-    let cfg = RailConfig::new(&ctx.settings, (size.width, size.height), reconnect);
+    let reconnect = already_started(&ctx.settings);
+    let mut cfg = RailConfig::new(&ctx.settings, (size.width, size.height), reconnect);
+    cfg.session = Some(Arc::downgrade(&ctx.settings));
     if ctx.settings.disable_remote_app_caps_check {
         info!(
             "disableremoteappcapscheck is set; the RemoteApp capability check cannot be skipped by this client"

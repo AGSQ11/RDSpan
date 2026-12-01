@@ -114,8 +114,8 @@ RDSpan accepts mstsc switches and GNU long options.
 | `/multimon`, `/span` | `--multimon`, `--span` | Use all monitors |
 | `/admin` | `--admin` | Administrative session |
 | `/public` | `--public` | Public computer |
-| `/restrictedAdmin` | `--restricted-admin` | Sets the option; the engine only warns |
-| `/remoteGuard` | `--remote-guard` | Sets the option |
+| `/restrictedAdmin` | `--restricted-admin` | Sets the option; connecting then refuses (not supported, never ignored) |
+| `/remoteGuard` | `--remote-guard` | Sets the option; connecting then refuses (not supported, never ignored) |
 | `/prompt` | `--prompt` | Always ask for credentials |
 | `/edit file.rdp` | `--edit` | Open the file in the dialog |
 | `file.rdp` | | Connect with the file |
@@ -184,7 +184,7 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | Load balance info, redirection | Done | |
 | Administrative session | Done | |
 | Public mode (`/public`) | Partial | Parsed and saved only; it does not change credential or cache behaviour |
-| Restricted admin, remote guard | Partial | Settings kept in the `.rdp` file; the connector ignores them (warning) |
+| Restricted admin, remote guard | Refused | Settings kept in the `.rdp` file; connecting with either set shows a warning and refuses, because the password would otherwise be delegated; disable the option to connect |
 | Shadowing (`/shadow`, `/control`) | Not possible | Prints a message, exit 2 |
 
 Wayland notes: window placement, capturing the Windows key and some key combinations
@@ -277,6 +277,11 @@ Lint: `make check` (fmt, clippy with `-D warnings`, tests).
    suffix (`v0.2.0-rc.1`, `-beta.1`) are marked as pre-releases.
 4. File names use the tag (`rdspan-0.2.0-...`). Re-running the workflow for a tag
    replaces the assets of its release.
+5. The Rust toolchain is pinned so CI results do not change when a new stable release
+   adds lints. When bumping it, change `channel` in `rust-toolchain.toml` and the
+   `toolchain:` input of every `dtolnay/rust-toolchain@master` step in
+   `.github/workflows/ci.yml` and `release.yml` together (the Windows MSYS2 job uses the
+   msys2 `rust` package and is not covered by the pin).
 
 Before the first tag, run the workflow manually with the `snapshot` input to exercise the
 Windows build and the AppImage steps, which have not been run on GitHub yet.

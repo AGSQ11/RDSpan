@@ -252,7 +252,10 @@ fn merge(w: &mut RailWindow, s: &WindowState) {
         w.title.clone_from(v);
     }
     if let Some(p) = s.window_offset {
-        let (dx, dy) = (p.x - w.rect.left, p.y - w.rect.top);
+        let (dx, dy) = (
+            p.x.saturating_sub(w.rect.left),
+            p.y.saturating_sub(w.rect.top),
+        );
         w.rect = moved(w.rect, p.x, p.y);
         // The client area keeps its place inside the window when only the window moves.
         if s.client_offset.is_none() && s.client_delta.is_none() {

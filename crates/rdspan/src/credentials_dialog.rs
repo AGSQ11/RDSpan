@@ -22,6 +22,7 @@ pub fn store_label(kind: StoreKind) -> &'static str {
         StoreKind::File => {
             "Stored base64-obfuscated in ~/.config/rdspan/credentials.json (no keyring found)"
         }
+        StoreKind::Unavailable => "Password storage unavailable on this system",
     }
 }
 

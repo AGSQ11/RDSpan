@@ -3,7 +3,6 @@
 //! geometry and the last used `.rdp` path.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -138,22 +137,7 @@ impl AppState {
             crate::app_state::ensure_private_dir(dir)?;
         }
         let json = serde_json::to_vec_pretty(self)?;
-        let mut name = path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
-        name.push(format!(".tmp.{}", std::process::id()));
-        let tmp = path.with_file_name(name);
-        let result = (|| -> std::io::Result<()> {
-            let mut f = fs::File::create(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-            fs::rename(&tmp, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(result?)
+        Ok(crate::fsutil::write_atomic(path, &json, true)?)
     }
 
     /// Moves `computer` to the front of the MRU list (case-insensitive

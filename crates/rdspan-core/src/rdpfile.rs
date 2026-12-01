@@ -128,7 +128,9 @@ fn decode_utf16(bytes: &[u8], little_endian: bool) -> Result<String, RdpFileErro
         ));
     }
     let units: Vec<u16> = bytes
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| {
             if little_endian {
                 u16::from_le_bytes([c[0], c[1]])
@@ -890,17 +892,7 @@ fn encode_utf16le_bom(text: &str) -> Vec<u8> {
 /// Saves settings as a `.rdp` file (UTF-16LE with BOM, CRLF). Never writes a password.
 pub fn save_rdp(settings: &ConnectionSettings, path: &Path) -> Result<(), RdpFileError> {
     let bytes = encode_utf16le_bom(&to_rdp_string(settings));
-    let mut name = path
-        .file_name()
-        .map(|n| n.to_os_string())
-        .unwrap_or_default();
-    name.push(format!(".tmp.{}", std::process::id()));
-    let tmp = path.with_file_name(name);
-    let result = std::fs::write(&tmp, &bytes).and_then(|()| std::fs::rename(&tmp, path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(result?)
+    Ok(crate::fsutil::write_atomic(path, &bytes, false)?)
 }
 
 #[cfg(test)]

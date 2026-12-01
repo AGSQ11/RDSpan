@@ -199,23 +199,26 @@ pub fn text_to_unicode(text: &str) -> Vec<u8> {
 /// `CF_UNICODETEXT` payload to UTF-8 text with LF (stops at the first NUL).
 pub fn unicode_to_text(data: &[u8]) -> String {
     let units: Vec<u16> = data
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes([c[0], c[1]]))
         .take_while(|u| *u != 0)
         .collect();
     String::from_utf16_lossy(&units).replace("\r\n", "\n")
 }
 
-/// `CF_TEXT` payload (ANSI, treated as Latin-1) to text with LF.
+/// Windows-1252 for 0x80..=0x9F (the undefined bytes map to the C1 controls).
+const CP1252: [char; 32] = [
+    '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
+    '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{8D}', '\u{017D}', '\u{8F}',
+    '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}', '\u{2013}', '\u{2014}',
+    '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}', '\u{9D}', '\u{017E}', '\u{0178}',
+];
+
+/// `CF_TEXT` payload (ANSI, decoded as Windows-1252, the inverse of [`text_to_ansi`]) to
+/// text with LF.
 pub fn ansi_to_text(data: &[u8]) -> String {
-    /// Windows-1252 0x80..=0x9F.
-    const CP1252: [char; 32] = [
-        '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
-        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{8D}',
-        '\u{017D}', '\u{8F}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}',
-        '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}',
-        '\u{9D}', '\u{017E}', '\u{0178}',
-    ];
     data.iter()
         .take_while(|b| **b != 0)
         .map(|b| match *b {
@@ -224,6 +227,39 @@ pub fn ansi_to_text(data: &[u8]) -> String {
         })
         .collect::<String>()
         .replace("\r\n", "\n")
+}
+
+/// UTF-8 text with LF to the `CF_TEXT` payload: Windows-1252, CRLF line ends (an existing
+/// CRLF stays one), NUL terminated; characters that are not in the code page become `?`.
+pub fn text_to_ansi(text: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(text.len() + 1);
+    let mut prev_cr = false;
+    for c in text.chars() {
+        match c {
+            '\r' => {
+                prev_cr = true;
+                out.push(b'\r');
+                continue;
+            }
+            '\n' => {
+                if !prev_cr {
+                    out.push(b'\r');
+                }
+                out.push(b'\n');
+            }
+            c => out.push(match u32::from(c) {
+                u @ (0..=0x7F | 0xA0..=0xFF) => u8::try_from(u).unwrap_or(b'?'),
+                _ => CP1252
+                    .iter()
+                    .position(|t| *t == c)
+                    .and_then(|i| u8::try_from(0x80 + i).ok())
+                    .unwrap_or(b'?'),
+            }),
+        }
+        prev_cr = false;
+    }
+    out.push(0);
+    out
 }
 
 /// Conversion failure.
@@ -254,15 +290,7 @@ pub fn to_wire(wire: Wire, data: &[u8]) -> Result<Vec<u8>, ConvertError> {
     let err = |what: &str, e: &dyn std::fmt::Display| ConvertError(format!("{what}: {e}"));
     match wire {
         Wire::UnicodeText => Ok(text_to_unicode(&String::from_utf8_lossy(data))),
-        Wire::AnsiText => {
-            let mut v: Vec<u8> = String::from_utf8_lossy(data)
-                .replace('\n', "\r\n")
-                .chars()
-                .map(|c| u8::try_from(u32::from(c)).unwrap_or(b'?'))
-                .collect();
-            v.push(0);
-            Ok(v)
-        }
+        Wire::AnsiText => Ok(text_to_ansi(&String::from_utf8_lossy(data))),
         Wire::Html => {
             let s = std::str::from_utf8(data).map_err(|e| err("html utf-8", &e))?;
             let mut v = html::plain_html_to_cf_html(s).into_bytes();
@@ -293,6 +321,31 @@ mod tests {
 
     fn named(id: u32, n: &str) -> (u32, Option<String>) {
         (id, Some(n.to_string()))
+    }
+
+    #[test]
+    fn ansi_text_round_trips_and_keeps_crlf() {
+        // Existing CRLF is not doubled; bare LF becomes CRLF.
+        assert_eq!(text_to_ansi("a\r\nb\nc"), b"a\r\nb\r\nc\0");
+        assert_eq!(text_to_ansi("a\r\n"), b"a\r\n\0");
+        // cp1252 both ways, including 0x80..0x9F; unmappable becomes '?'.
+        assert_eq!(
+            text_to_ansi("\u{20AC}\u{201C}x\u{e9}"),
+            [0x80, 0x93, b'x', 0xE9, 0]
+        );
+        assert_eq!(text_to_ansi("\u{4e2d}\u{1F600}"), b"??\0");
+        // Line ends are the one intended difference (LF <-> CRLF).
+        let all: Vec<u8> = (1..=255).filter(|b| *b != 10 && *b != 13).collect();
+        let text = ansi_to_text(&all);
+        assert_eq!(&text_to_ansi(&text)[..all.len()], all.as_slice());
+        assert_eq!(
+            from_wire(
+                Wire::AnsiText,
+                &to_wire(Wire::AnsiText, "h\u{e9}llo\n".as_bytes()).unwrap()
+            )
+            .unwrap(),
+            "h\u{e9}llo\n".as_bytes()
+        );
     }
 
     #[test]
@@ -343,7 +396,9 @@ mod tests {
     fn utf16_crlf() {
         let w = text_to_unicode("a\nb\r\nc\u{1F600}");
         let units: Vec<u16> = w
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         assert_eq!(&units[..6], &[0x61, 0x0D, 0x0A, 0x62, 0x0D, 0x0A]);

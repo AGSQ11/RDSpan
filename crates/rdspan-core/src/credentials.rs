@@ -17,7 +17,6 @@
 //! `0600` in a `0700` directory.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Once;
 
@@ -58,6 +57,8 @@ pub enum StoreKind {
     SecretService,
     /// A `0600` file with base64-obfuscated passwords (not encrypted).
     File,
+    /// No backend at all: nothing can be saved on this system.
+    Unavailable,
 }
 
 /// Storage for saved passwords keyed by host and user. Methods block; see the
@@ -128,7 +129,7 @@ impl FileCredentialStore {
         &self.path
     }
 
-    /// Reads the file. An unparseable file is moved to `<path>.corrupt` and
+    /// Reads the file. An unparseable file is moved to `<path>.corrupt.<unix time>` (never overwriting an earlier backup) and
     /// treated as empty so saving still works.
     fn read(&self) -> Result<FileData, CredentialError> {
         let bytes = match fs::read(&self.path) {
@@ -142,8 +143,18 @@ impl FileCredentialStore {
         match serde_json::from_slice(&bytes) {
             Ok(d) => Ok(d),
             Err(e) => {
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs());
                 let mut name = self.path.as_os_str().to_os_string();
-                name.push(".corrupt");
+                name.push(format!(".corrupt.{stamp}"));
+                // Never overwrite an earlier backup.
+                let mut n = 0u32;
+                while Path::new(&name).exists() {
+                    n += 1;
+                    name = self.path.as_os_str().to_os_string();
+                    name.push(format!(".corrupt.{stamp}.{n}"));
+                }
                 tracing::warn!(
                     "credentials file {} is unreadable ({e}); moving it to {}",
                     self.path.display(),
@@ -160,24 +171,7 @@ impl FileCredentialStore {
             crate::app_state::ensure_private_dir(dir)?;
         }
         let json = serde_json::to_vec_pretty(data)?;
-        let mut name = self
-            .path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
-        name.push(format!(".tmp.{}", std::process::id()));
-        let tmp = self.path.with_file_name(name);
-        let _ = fs::remove_file(&tmp);
-        let result = (|| -> std::io::Result<()> {
-            let mut f = crate::fsutil::private_new_file().open(&tmp)?;
-            f.write_all(&json)?;
-            f.sync_all()?;
-            fs::rename(&tmp, &self.path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(result?)
+        Ok(crate::fsutil::write_atomic(&self.path, &json, true)?)
     }
 }
 
@@ -209,6 +203,7 @@ impl CredentialStore for FileCredentialStore {
                 self.path.display()
             );
         });
+        let _guard = crate::fsutil::lock_stores();
         let mut data = self.read()?;
         data.entries.retain(|e| !(e.host == host && e.user == user));
         data.entries.push(FileEntry {
@@ -220,6 +215,7 @@ impl CredentialStore for FileCredentialStore {
     }
 
     fn delete(&self, host: &str, user: &str) -> Result<(), CredentialError> {
+        let _guard = crate::fsutil::lock_stores();
         let mut data = self.read()?;
         let before = data.entries.len();
         data.entries.retain(|e| !(e.host == host && e.user == user));
@@ -334,7 +330,7 @@ impl CredentialStore for UnavailableStore {
         Ok(())
     }
     fn kind(&self) -> StoreKind {
-        StoreKind::File
+        StoreKind::Unavailable
     }
 }
 
@@ -406,7 +402,7 @@ mod tests {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
         // A stale tmp file must not break saving.
-        let stale = path.with_file_name(format!("credentials.json.tmp.{}", std::process::id()));
+        let stale = path.with_file_name(format!("credentials.json.tmp.{}.0", std::process::id()));
         fs::write(&stale, "stale").unwrap();
         let st = FileCredentialStore::new(&path);
         st.set("host", "user", "hunter2").unwrap();
@@ -425,7 +421,8 @@ mod tests {
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("hunter2"));
         assert!(text.contains(&B64.encode("hunter2")));
-        assert!(!stale.exists());
+        // Unique temp names never collide with (or follow) a leftover.
+        assert_eq!(fs::read_to_string(&stale).unwrap(), "stale");
         cleanup(&path);
     }
 
@@ -436,8 +433,27 @@ mod tests {
         fs::write(&path, "not json").unwrap();
         let st = FileCredentialStore::new(&path);
         assert_eq!(st.get("h", "u").unwrap(), None);
-        let backup = path.with_file_name("credentials.json.corrupt");
-        assert_eq!(fs::read_to_string(&backup).unwrap(), "not json");
+        let backups = |dir: &Path| -> Vec<PathBuf> {
+            fs::read_dir(dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.to_string_lossy().contains(".corrupt."))
+                .collect()
+        };
+        let found = backups(path.parent().unwrap());
+        assert_eq!(found.len(), 1);
+        assert_eq!(fs::read_to_string(&found[0]).unwrap(), "not json");
+        // A second corrupt file in the same second keeps the first backup.
+        fs::write(&path, "still bad").unwrap();
+        assert_eq!(st.get("h", "u").unwrap(), None);
+        let found = backups(path.parent().unwrap());
+        assert_eq!(found.len(), 2);
+        assert!(
+            found
+                .iter()
+                .any(|p| fs::read_to_string(p).unwrap() == "not json")
+        );
         st.set("h", "u", "p").unwrap();
         assert_eq!(st.get("h", "u").unwrap().as_deref(), Some("p"));
         fs::write(
@@ -447,6 +463,38 @@ mod tests {
         .unwrap();
         assert!(matches!(st.get("h", "u"), Err(CredentialError::Corrupt)));
         cleanup(&path);
+    }
+
+    #[test]
+    fn concurrent_saves_both_persist() {
+        let path = temp_path("conc");
+        for round in 0..20 {
+            let st = FileCredentialStore::new(&path);
+            let handles: Vec<_> = (0..2)
+                .map(|i| {
+                    let st = st.clone();
+                    std::thread::spawn(move || {
+                        st.set(&format!("h{round}"), &format!("u{i}"), "p").unwrap();
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join().unwrap();
+            }
+            for i in 0..2 {
+                assert!(
+                    st.get(&format!("h{round}"), &format!("u{i}"))
+                        .unwrap()
+                        .is_some()
+                );
+            }
+        }
+        cleanup(&path);
+    }
+
+    #[test]
+    fn unavailable_store_reports_its_kind() {
+        assert_eq!(UnavailableStore.kind(), StoreKind::Unavailable);
     }
 
     #[test]

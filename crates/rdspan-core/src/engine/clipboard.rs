@@ -470,6 +470,10 @@ impl ProxyBackend {
 
     fn check_timeouts(&mut self) {
         let now = self.now_ms();
+        self.check_timeouts_at(now);
+    }
+
+    fn check_timeouts_at(&mut self, now: u64) {
         if self
             .active_paste
             .as_ref()
@@ -478,7 +482,8 @@ impl ProxyBackend {
             self.emit(ClipboardEvent::Error(
                 "the remote computer did not answer a clipboard request".into(),
             ));
-            self.fail_active_paste(self.generation, true);
+            // A timeout is not an owed response: the server may never answer.
+            self.fail_active_paste(self.generation, false);
         }
         if self
             .server_active
@@ -716,37 +721,13 @@ impl ProxyBackend {
         let is_size = request.flags.contains(FileContentsFlags::SIZE);
         let (pos, want) = (request.position, request.requested_size.min(MAX_SERVE));
         let session_tx = self.ctx.session_tx.clone();
-        let read = move || -> std::io::Result<Option<Vec<u8>>> {
-            if !list.allows(&f.path) {
-                warn!(
-                    "clipboard: refusing to serve {} (outside copied tree)",
-                    f.path.display()
-                );
-                return Err(std::io::ErrorKind::PermissionDenied.into());
-            }
-            if is_size {
-                return Ok(None);
-            }
-            let mut file = std::fs::File::open(&f.path)?;
-            file.seek(SeekFrom::Start(pos))?;
-            let mut buf = Vec::new();
-            file.take(u64::from(want)).read_to_end(&mut buf)?;
-            Ok(Some(buf))
-        };
-        let size_path = self
-            .local_files
-            .files
-            .get(usize::try_from(request.index).unwrap_or(usize::MAX))
-            .map(|f| (f.path.clone(), f.size));
         let job = move || {
-            let resp = match read() {
-                Ok(Some(buf)) => FileContentsResponse::new_data_response(stream_id, buf),
-                Ok(None) => {
-                    let size = size_path
-                        .and_then(|(p, s)| std::fs::metadata(p).ok().map(|m| m.len()).or(Some(s)))
-                        .unwrap_or(0);
+            // SIZE and RANGE both come from the same locked snapshot `list`.
+            let resp = match read_snapshot_file(&list, &f, is_size, pos, want) {
+                Ok(FileReply::Size(size)) => {
                     FileContentsResponse::new_size_response(stream_id, size)
                 }
+                Ok(FileReply::Data(buf)) => FileContentsResponse::new_data_response(stream_id, buf),
                 Err(e) => {
                     warn!("clipboard: cannot read local file: {e}");
                     FileContentsResponse::new_error(stream_id)
@@ -763,6 +744,40 @@ impl ProxyBackend {
             Err(_) => job(),
         }
     }
+}
+
+/// Answer to a FileContents request.
+#[derive(Debug, PartialEq, Eq)]
+enum FileReply {
+    Size(u64),
+    Data(Vec<u8>),
+}
+
+/// Serve SIZE or a RANGE of `f`, which must come from the snapshot `list` the permission
+/// check runs against.
+fn read_snapshot_file(
+    list: &LocalList,
+    f: &files::LocalFile,
+    is_size: bool,
+    pos: u64,
+    want: u32,
+) -> std::io::Result<FileReply> {
+    if !list.allows(&f.path) {
+        warn!(
+            "clipboard: refusing to serve {} (outside copied tree)",
+            f.path.display()
+        );
+        return Err(std::io::ErrorKind::PermissionDenied.into());
+    }
+    if is_size {
+        let size = std::fs::metadata(&f.path).map_or(f.size, |m| m.len());
+        return Ok(FileReply::Size(size));
+    }
+    let mut file = std::fs::File::open(&f.path)?;
+    file.seek(SeekFrom::Start(pos))?;
+    let mut buf = Vec::new();
+    file.take(u64::from(want)).read_to_end(&mut buf)?;
+    Ok(FileReply::Data(buf))
 }
 
 /// Remove stale `<pid>-<n>` cache directories older than a day. Directories of the
@@ -806,6 +821,7 @@ impl CliprdrBackend for ProxyBackend {
     }
 
     fn on_ready(&mut self) {
+        self.stale_responses = 0;
         self.emit(ClipboardEvent::Ready);
         if let (true, Ok(h)) = (self.ticker.is_none(), tokio::runtime::Handle::try_current()) {
             let tx = self.ctx.session_tx.clone();
@@ -854,6 +870,7 @@ impl CliprdrBackend for ProxyBackend {
         debug!(formats = ?list, "remote clipboard format list");
         // The new list invalidates everything in flight for the previous remote content.
         self.generation = self.generation.wrapping_add(1);
+        self.stale_responses = 0;
         if let Some(a) = self.active_paste.take() {
             if a.sent {
                 self.stale_responses += 1;
@@ -1053,4 +1070,83 @@ fn submit_data(stage: &mut ActiveStage, kind: ClipKind, data: Option<Vec<u8>>) -
         b.pump_server();
         c.submit_format_data(resp)
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::ConnectionSettings;
+
+    fn backend() -> ProxyBackend {
+        let (events, _) = mpsc::channel(8);
+        let (session_tx, _) = mpsc::unbounded_channel();
+        ProxyBackend::new(EngineContext {
+            settings: Arc::new(ConnectionSettings::default()),
+            events,
+            session_tx,
+            egfx: false,
+            rdpdr: Arc::default(),
+            monitors: Arc::default(),
+        })
+    }
+
+    fn sent_paste() -> ActivePaste {
+        ActivePaste {
+            kind: ClipKind::Text,
+            wire: Wire::from_local_id(13).expect("unicode text"),
+            fallbacks: Vec::new(),
+            started_ms: 0,
+            sent: true,
+        }
+    }
+
+    #[test]
+    fn size_comes_from_the_locked_snapshot() {
+        let dir = std::env::temp_dir().join(format!("rdspan-clip-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a.bin");
+        let b = dir.join("b.bin");
+        std::fs::write(&a, vec![1u8; 11]).unwrap();
+        std::fs::write(&b, vec![2u8; 3]).unwrap();
+        let mut be = backend();
+        be.local_files = Arc::new(files::expand_local_paths(std::slice::from_ref(&a)));
+        be.on_lock(LockDataId(7));
+        // A new local copy while the transfer is locked.
+        be.local_files = Arc::new(files::expand_local_paths(std::slice::from_ref(&b)));
+        let list = Arc::clone(&be.locked[&7]);
+        let f = list.files[0].clone();
+        assert_eq!(
+            read_snapshot_file(&list, &f, true, 0, 0).unwrap(),
+            FileReply::Size(11)
+        );
+        assert_eq!(
+            read_snapshot_file(&list, &f, false, 2, 4).unwrap(),
+            FileReply::Data(vec![1; 4])
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn timeouts_are_not_owed_responses() {
+        let mut be = backend();
+        be.active_paste = Some(sent_paste());
+        be.check_timeouts_at(REQUEST_TIMEOUT_MS + 1);
+        assert!(be.active_paste.is_none());
+        assert_eq!(be.stale_responses, 0);
+    }
+
+    #[test]
+    fn stale_counter_resets_on_new_list_and_ready() {
+        let mut be = backend();
+        be.stale_responses = 5;
+        be.on_remote_copy(&[]);
+        assert_eq!(be.stale_responses, 0);
+        be.active_paste = Some(sent_paste());
+        be.stale_responses = 5;
+        be.on_remote_copy(&[]);
+        // Only the request that was in flight when the list changed is still owed.
+        assert_eq!(be.stale_responses, 1);
+        be.on_ready();
+        assert_eq!(be.stale_responses, 0);
+    }
 }

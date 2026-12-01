@@ -132,14 +132,15 @@ impl Target {
     }
 
     /// Follow a Server Redirection PDU ([MS-RDPBCGR] 2.2.13.1): reconnect to the target
-    /// it names, sending its load balance info (lossy UTF-8) as routing token, its session
+    /// it names (its FQDN, else its IP address), sending its load balance info (lossy UTF-8) as routing token, its session
     /// id in the cluster data and its password cookie in the Client Info.
     pub fn redirected(&self, pdu: &ServerRedirectionPdu) -> Self {
+        // The FQDN is preferred: it is what the certificate and the Kerberos SPN name.
         let host = pdu
-            .target_net_address
+            .target_fqdn
             .clone()
             .filter(|h| !h.is_empty())
-            .or_else(|| pdu.target_fqdn.clone().filter(|h| !h.is_empty()))
+            .or_else(|| pdu.target_net_address.clone().filter(|h| !h.is_empty()))
             .unwrap_or_else(|| self.host.clone());
         Self {
             host,
@@ -465,6 +466,9 @@ struct TlsFlags {
     policy_reject: AtomicBool,
 }
 
+/// Refusal text for `/restrictedAdmin` and `/remoteGuard`.
+pub const RESTRICTED_UNSUPPORTED: &str = "Restricted Admin and Remote Credential Guard are not supported by this client; disable the option to connect with password delegation";
+
 async fn attempt(
     args: &ConnectArgs<'_>,
     target: &Target,
@@ -475,6 +479,16 @@ async fn attempt(
     let settings = &ctx.settings;
     status(ctx, "Initiating remote connection...").await;
 
+    // The connector exposes no X.224 RequestFlags for these, so the password would be
+    // delegated to the server although the user asked for it not to be: refuse.
+    if settings.restricted_admin || settings.remote_guard {
+        let _ = ctx
+            .events
+            .send(EngineEvent::Warning(RESTRICTED_UNSUPPORTED.to_owned()))
+            .await;
+        return Err(ConnectError::Other(RESTRICTED_UNSUPPORTED.to_owned()));
+    }
+
     // Direct TCP or an RD Gateway tunnel, depending on the gateway settings.
     let (stream, client_addr) =
         gateway::open_transport(args, target, creds, tcp_connect(&target.host, target.port))
@@ -483,11 +497,6 @@ async fn attempt(
 
     let cfg = config::build_config(settings, creds, opts)
         .map_err(|e| ConnectError::Other(e.to_string()))?;
-    // `restricted_admin` / `remote_guard` need X.224 RequestFlags (RESTRICTED_ADMIN_MODE_REQUIRED,
-    // REDIRECTED_AUTHENTICATION_MODE_REQUIRED); the connector exposes no API for them.
-    if settings.restricted_admin || settings.remote_guard {
-        warn!("restricted admin / remote guard are not supported by the connector; ignored");
-    }
     let mut connector = ClientConnector::new(cfg, client_addr);
     channels::attach_all(&mut connector, ctx);
     if let Some(cookie) = args.cookie.clone() {
@@ -750,6 +759,26 @@ mod tests {
             ConnectError::Negotiation("x".into()).into_reason(),
             DisconnectReason::Error(_)
         ));
+    }
+
+    #[test]
+    fn redirection_prefers_fqdn_over_ip() {
+        let base = Target {
+            host: "gw.example".into(),
+            port: 3390,
+            ..Target::default()
+        };
+        let mut pdu = ServerRedirectionPdu {
+            target_net_address: Some("10.0.0.5".into()),
+            target_fqdn: Some("host5.corp.example".into()),
+            ..Default::default()
+        };
+        let t = base.redirected(&pdu);
+        assert_eq!((t.host.as_str(), t.port), ("host5.corp.example", 3390));
+        pdu.target_fqdn = Some(String::new());
+        assert_eq!(base.redirected(&pdu).host, "10.0.0.5");
+        pdu.target_net_address = None;
+        assert_eq!(base.redirected(&pdu).host, "gw.example");
     }
 
     #[test]

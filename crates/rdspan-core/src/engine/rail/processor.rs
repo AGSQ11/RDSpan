@@ -117,6 +117,9 @@ pub struct RailConfig {
     /// already running, so Client Execute is skipped and the UI gets a
     /// [`RailEvent::Reset`] to drop stale windows before the server resends its state.
     pub reconnect: bool,
+    /// The session this channel belongs to: marked started when the server answers Client
+    /// Execute with OK, so a failed first attempt is retried with Execute.
+    pub session: Option<std::sync::Weak<ConnectionSettings>>,
 }
 
 impl RailConfig {
@@ -131,6 +134,7 @@ impl RailConfig {
             },
             status_flags: CLIENT_STATUS_FLAGS,
             reconnect,
+            session: None,
         }
     }
 }
@@ -415,6 +419,11 @@ impl RailProcessor {
             RailPdu::ExecuteResult(r) => {
                 let result = exec_result(r.result);
                 info!(?result, program = %r.executable, "RAIL: execute result");
+                if result.is_ok()
+                    && let Some(session) = &self.cfg.session
+                {
+                    super::mark_started(session);
+                }
                 self.events.push(RailEvent::ExecResult {
                     result,
                     executable: r.executable,
@@ -612,6 +621,7 @@ mod tests {
             }),
             status_flags: CLIENT_STATUS_FLAGS,
             reconnect: false,
+            session: None,
         }
     }
 
@@ -993,6 +1003,33 @@ mod tests {
         };
         assert!(RailConfig::new(&s, (1, 1), true).exec.is_none());
         assert!(RailConfig::new(&s, (1, 1), false).exec.is_some());
+    }
+
+    #[test]
+    fn session_is_started_only_after_exec_result_ok() {
+        let settings = std::sync::Arc::new(ConnectionSettings::default());
+        let mut c = cfg();
+        c.session = Some(std::sync::Arc::downgrade(&settings));
+        let mut p = RailProcessor::new(c);
+        let out = feed(
+            &mut p,
+            &RailPdu::Handshake(HandshakePdu { build_number: 1 }),
+        );
+        assert!(out.iter().any(|p| matches!(p, RailPdu::Execute(_))));
+        // The first attempt dies here: a later attempt still sends Client Execute.
+        assert!(!super::super::already_started(&settings));
+        let exec = |result| {
+            RailPdu::ExecuteResult(ExecuteResultPdu {
+                flags: 0,
+                result,
+                raw_result: 0,
+                executable: "||xterm".into(),
+            })
+        };
+        feed(&mut p, &exec(ExecuteResult::Fail));
+        assert!(!super::super::already_started(&settings));
+        feed(&mut p, &exec(ExecuteResult::Ok));
+        assert!(super::super::already_started(&settings));
     }
 
     #[test]

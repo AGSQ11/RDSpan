@@ -113,7 +113,9 @@ jobs:
             xvfb xauth
           # libfuse2 on 22.04; t64 name on newer images
           sudo apt-get install -y libfuse2 || sudo apt-get install -y libfuse2t64
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-x86_64
@@ -165,7 +167,9 @@ jobs:
             xvfb xauth
           # libfuse2 on 22.04; t64 name on newer images
           sudo apt-get install -y libfuse2 || sudo apt-get install -y libfuse2t64
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.97.0
       - uses: Swatinem/rust-cache@v2
         with:
           key: release-aarch64

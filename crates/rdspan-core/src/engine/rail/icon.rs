@@ -95,7 +95,7 @@ pub fn decode_icon(info: &IconInfo) -> Option<IconPixels> {
 
     if bpp == 32 && !any_alpha {
         // Alpha channel unused: the whole icon is opaque unless the mask says otherwise.
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 0xFF;
         }
     }

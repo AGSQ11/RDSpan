@@ -4,6 +4,7 @@ description = "Protocol engine, settings model and .rdp handling for RDSpan (no 
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [features]
@@ -45,9 +46,6 @@ ironrdp-egfx.workspace = true
 ironrdp-mstsgu.workspace = true
 ironrdp-rdpfile.workspace = true
 ironrdp-propertyset.workspace = true
-ironrdp-cfg.workspace = true
-ironrdp-rdpadrv.workspace = true
-ironrdp-rdpemsc.workspace = true
 ironrdp-rdpeusb = { workspace = true, optional = true }
 ironrdp-rdpeusb-native = { workspace = true, optional = true }
 sspi.workspace = true

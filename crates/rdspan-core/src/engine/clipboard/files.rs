@@ -85,7 +85,15 @@ fn walk(dir: &Path, rel: &mut Vec<String>, list: &mut LocalList, depth: usize) {
         list.truncated = true;
         return;
     }
-    let Ok(rd) = fs::read_dir(dir) else { return };
+    let rd = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) => {
+            // The offered tree is incomplete: say so instead of silently dropping it.
+            tracing::warn!("clipboard: cannot read directory {}: {e}", dir.display());
+            list.truncated = true;
+            return;
+        }
+    };
     let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
     children.sort();
     for child in children {
@@ -140,12 +148,49 @@ pub fn wire_name(s: &str) -> String {
         .collect()
 }
 
-/// Build the wire descriptors (`\` separated relative paths, FILETIME, sizes).
+/// `name` with ` (n)` before the extension (appended for directories).
+fn wire_suffixed(name: &str, n: u32, is_dir: bool) -> String {
+    match name.rfind('.').filter(|i| *i > 0 && !is_dir) {
+        Some(i) => format!("{} ({n}){}", &name[..i], &name[i..]),
+        None => format!("{name} ({n})"),
+    }
+}
+
+/// Build the wire descriptors (`\` separated relative paths, FILETIME, sizes). Names that
+/// collide after [`wire_name`] (or only differ in case, as Windows compares them) get a
+/// numeric suffix, so every entry of one transfer has a distinct path.
 pub fn descriptors(files: &[LocalFile]) -> Vec<FileDescriptor> {
+    use std::collections::{HashMap, HashSet};
+    let key = |parts: &[String]| parts.join("\0");
+    // Wire path components of every directory seen so far, by its original path. A
+    // directory is always listed before its children.
+    let mut dirs: HashMap<String, Vec<String>> = HashMap::new();
+    let mut used: HashSet<String> = HashSet::new();
     files
         .iter()
         .map(|f| {
-            let mut d = FileDescriptor::new(wire_name(&f.name))
+            let parent: Vec<String> = if f.rel_dir.is_empty() {
+                Vec::new()
+            } else {
+                dirs.get(&key(&f.rel_dir))
+                    .cloned()
+                    .unwrap_or_else(|| f.rel_dir.iter().map(|c| wire_name(c)).collect())
+            };
+            let base = wire_name(&f.name);
+            let mut name = base.clone();
+            let mut n = 1;
+            while !used.insert(format!("{}\\{}", parent.join("\\"), name).to_lowercase()) {
+                n += 1;
+                name = wire_suffixed(&base, n, f.is_dir);
+            }
+            if f.is_dir {
+                let mut orig = f.rel_dir.clone();
+                orig.push(f.name.clone());
+                let mut wire = parent.clone();
+                wire.push(name.clone());
+                dirs.insert(key(&orig), wire);
+            }
+            let mut d = FileDescriptor::new(name)
                 .with_last_write_time(f.filetime)
                 .with_attributes(if f.is_dir {
                     ClipboardFileAttributes::DIRECTORY
@@ -155,9 +200,8 @@ pub fn descriptors(files: &[LocalFile]) -> Vec<FileDescriptor> {
             if !f.is_dir {
                 d = d.with_file_size(f.size);
             }
-            if !f.rel_dir.is_empty() {
-                let rel: Vec<String> = f.rel_dir.iter().map(|c| wire_name(c)).collect();
-                d = d.with_relative_path(rel.join("\\"));
+            if !parent.is_empty() {
+                d = d.with_relative_path(parent.join("\\"));
             }
             d
         })
@@ -341,6 +385,52 @@ mod tests {
         assert_eq!(uri_to_path("http://x/y"), None);
         assert_eq!(uri_to_path("file://localhost/a%2"), None);
         assert_eq!(uri_to_path("file://localhost/a"), Some(PathBuf::from("/a")));
+    }
+
+    #[test]
+    fn colliding_wire_names_get_suffixes() {
+        let f = |rel: &[&str], name: &str, is_dir: bool| LocalFile {
+            path: PathBuf::from("/x").join(name),
+            rel_dir: rel.iter().map(|s| (*s).to_owned()).collect(),
+            name: name.to_owned(),
+            size: 1,
+            is_dir,
+            filetime: 0,
+        };
+        let files = vec![
+            f(&[], "a:b.txt", false),
+            f(&[], "a_b.txt", false),
+            f(&[], "A_B.TXT", false),
+            f(&[], "d:x", true),
+            f(&["d:x"], "f", false),
+            f(&[], "d_x", true),
+            f(&["d_x"], "f", false),
+        ];
+        let d = descriptors(&files);
+        let path = |i: usize| {
+            let rel = d[i].relative_path.clone().unwrap_or_default();
+            format!("{rel}\\{}", d[i].name)
+        };
+        assert_eq!(d[0].name, "a_b.txt");
+        assert_eq!(d[1].name, "a_b (2).txt");
+        assert_eq!(d[2].name, "A_B (3).TXT");
+        assert_eq!(path(3), "\\d_x");
+        assert_eq!(path(5), "\\d_x (2)");
+        // Children follow their renamed parent and stay distinct.
+        assert_eq!(path(4), "d_x\\f");
+        assert_eq!(path(6), "d_x (2)\\f");
+    }
+
+    #[test]
+    fn unreadable_subdirectory_marks_truncated() {
+        let mut list = LocalList::default();
+        walk(
+            Path::new("/nonexistent-rdspan-dir"),
+            &mut Vec::new(),
+            &mut list,
+            0,
+        );
+        assert!(list.truncated);
     }
 
     #[test]

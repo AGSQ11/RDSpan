@@ -135,12 +135,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anyhow"
-version = "1.0.105"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
-
-[[package]]
 name = "asn1-rs"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1981,15 +1975,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f69800329d37810d4d9e493d254646fd8d5ce8e63435cdc7593dd994cde3fa01"
 
 [[package]]
-name = "ironrdp-cfg"
-version = "0.3.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5385f4dd000d6997bfaa6b5e692fb932e7f0fd09ba375dda0657137ae272fd4b"
-dependencies = [
- "ironrdp-propertyset",
-]
-
-[[package]]
 name = "ironrdp-cliprdr"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2187,18 +2172,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ironrdp-rdpadrv"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "491ecd6c982fa65d2573c1903377db975c5396f889e6d0184c4bd7b9a29bd2d8"
-dependencies = [
- "ironrdp-core",
- "ironrdp-dvc",
- "ironrdp-pdu",
- "tracing",
-]
-
-[[package]]
 name = "ironrdp-rdpdr"
 version = "0.9.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2253,18 +2226,6 @@ dependencies = [
  "ironrdp-dvc",
  "ironrdp-pdu",
  "ironrdp-svc",
- "tracing",
-]
-
-[[package]]
-name = "ironrdp-rdpemsc"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dce96b16d836fcbef18b41a449c4dc984860cd70de445cce3852b21be2be0231"
-dependencies = [
- "ironrdp-core",
- "ironrdp-dvc",
- "ironrdp-pdu",
  "tracing",
 ]
 
@@ -3671,7 +3632,6 @@ dependencies = [
 name = "rdspan"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "clap",
  "gtk4",
  "libc",
@@ -3694,7 +3654,6 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
- "ironrdp-cfg",
  "ironrdp-cliprdr",
  "ironrdp-cliprdr-format",
  "ironrdp-connector",
@@ -3708,11 +3667,9 @@ dependencies = [
  "ironrdp-pdu",
  "ironrdp-propertyset",
  "ironrdp-rail",
- "ironrdp-rdpadrv",
  "ironrdp-rdpdr",
  "ironrdp-rdpdr-native",
  "ironrdp-rdpeai",
- "ironrdp-rdpemsc",
  "ironrdp-rdpeusb",
  "ironrdp-rdpeusb-native",
  "ironrdp-rdpfile",

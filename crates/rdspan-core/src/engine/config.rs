@@ -106,7 +106,9 @@ pub fn wants_monitors(settings: &ConnectionSettings) -> bool {
 /// The GCC Client Monitor Data for `specs` and the bounding virtual desktop size.
 ///
 /// The primary monitor (or the first) is moved to 0,0 and the others keep their relative
-/// positions. Returns `None` for no monitors or a layout of more than 16.
+/// positions. Returns `None` for no monitors. A layout of more than 16 is cut to the
+/// primary and its 15 nearest neighbours, and one wider or taller than [`MAX_DESKTOP`] is
+/// clipped to it (see [`fit_layout`]), so the monitors always lie inside the returned size.
 pub fn initial_monitor_layout(
     specs: &[MonitorSpec],
 ) -> Option<(ironrdp_pdu::gcc::ClientMonitorData, (u16, u16))> {
@@ -159,13 +161,87 @@ pub fn initial_monitor_layout(
         .collect();
     let primary = monitors.remove(pi);
     monitors.insert(0, primary);
-    let minx = monitors.iter().map(|m| m.left).min()?;
-    let miny = monitors.iter().map(|m| m.top).min()?;
-    let maxx = monitors.iter().map(|m| m.right).max()?;
-    let maxy = monitors.iter().map(|m| m.bottom).max()?;
-    let w = u32::try_from(maxx.saturating_sub(minx).saturating_add(1)).ok()?;
-    let h = u32::try_from(maxy.saturating_sub(miny).saturating_add(1)).ok()?;
-    Some((ClientMonitorData { monitors }, clamp_desktop(w, h)))
+    fit_layout(monitors).map(|(monitors, size)| (ClientMonitorData { monitors }, size))
+}
+
+/// Bounding box `(left, top, right, bottom)` of `monitors`.
+fn bounds(monitors: &[ironrdp_pdu::gcc::Monitor]) -> Option<(i64, i64, i64, i64)> {
+    let l = monitors.iter().map(|m| i64::from(m.left)).min()?;
+    let t = monitors.iter().map(|m| i64::from(m.top)).min()?;
+    let r = monitors.iter().map(|m| i64::from(m.right)).max()?;
+    let b = monitors.iter().map(|m| i64::from(m.bottom)).max()?;
+    Some((l, t, r, b))
+}
+
+/// Make the monitor list and the desktop size agree. The desktop cannot exceed
+/// [`MAX_DESKTOP`] per axis (anchored so the primary, at index 0, stays inside), so
+/// monitors beyond it are shrunk, or dropped when less than [`MIN_DESKTOP`] would remain.
+/// An odd bounding width is made even by trimming the right edge. The size returned is the
+/// bounding box of the final layout.
+fn fit_layout(
+    mut monitors: Vec<ironrdp_pdu::gcc::Monitor>,
+) -> Option<(Vec<ironrdp_pdu::gcc::Monitor>, (u16, u16))> {
+    let max = i64::from(MAX_DESKTOP);
+    let min = i64::from(MIN_DESKTOP);
+    let (minx, miny, maxx, maxy) = bounds(&monitors)?;
+    let (prim_right, prim_bottom) = (monitors[0].right, monitors[0].bottom);
+    let ox = if maxx - minx + 1 > max {
+        minx.max(i64::from(prim_right) - (max - 1))
+    } else {
+        minx
+    };
+    let oy = if maxy - miny + 1 > max {
+        miny.max(i64::from(prim_bottom) - (max - 1))
+    } else {
+        miny
+    };
+    let (x1, y1) = (ox + max - 1, oy + max - 1);
+    let clip = |v: i64| i32::try_from(v).unwrap_or(i32::MAX);
+    let mut kept = Vec::with_capacity(monitors.len());
+    for (i, m) in monitors.iter().enumerate() {
+        let (l, t) = (i64::from(m.left).max(ox), i64::from(m.top).max(oy));
+        let (r, b) = (i64::from(m.right).min(x1), i64::from(m.bottom).min(y1));
+        if l > r || t > b {
+            continue;
+        }
+        let clipped = l != i64::from(m.left)
+            || t != i64::from(m.top)
+            || r != i64::from(m.right)
+            || b != i64::from(m.bottom);
+        if i != 0 && clipped && (r - l + 1 < min || b - t + 1 < min) {
+            tracing::warn!("monitor {i} lies outside the maximum desktop size: dropped");
+            continue;
+        }
+        if clipped {
+            tracing::warn!("monitor {i} exceeds the maximum desktop size: shrunk");
+        }
+        let mut c = m.clone();
+        (c.left, c.top, c.right, c.bottom) = (clip(l), clip(t), clip(r), clip(b));
+        kept.push(c);
+    }
+    monitors = kept;
+    let mut grow = 0;
+    loop {
+        let (l, _, r, _) = bounds(&monitors)?;
+        if (r - l + 1) % 2 == 0 {
+            break;
+        }
+        // Trim the right edge by one pixel; a lone one pixel primary widens the desktop.
+        if monitors[0].left == monitors[0].right && i64::from(monitors[0].right) == r {
+            grow = 1;
+            break;
+        }
+        monitors.retain_mut(|m| {
+            if i64::from(m.right) == r {
+                m.right -= 1;
+            }
+            m.right >= m.left
+        });
+    }
+    let (l, t, r, b) = bounds(&monitors)?;
+    let w = u32::try_from(r - l + 1 + grow).ok()?;
+    let h = u32::try_from(b - t + 1).ok()?;
+    Some((monitors, clamp_desktop(w, h)))
 }
 
 fn keyboard_layout_or_default() -> u32 {
@@ -289,6 +365,7 @@ pub fn request_data(load_balance_info: &str, username: &str) -> RequestData {
 /// Daylight saving transition dates are not described (both `None`); the server only
 /// needs the current bias.
 pub fn timezone_from_offset(utc_offset_secs: i32, name: &str) -> TimezoneInfo {
+    let name = &truncate_utf16(name, 31);
     TimezoneInfo {
         bias: -(utc_offset_secs / 60),
         standard_name: name.to_owned(),
@@ -300,13 +377,39 @@ pub fn timezone_from_offset(utc_offset_secs: i32, name: &str) -> TimezoneInfo {
     }
 }
 
-/// Local time zone: bias from `localtime_r`, name from `TZ` (leading `:` stripped) or `UTC`.
+/// Truncate `s` to at most `max` UTF-16 code units without splitting a character
+/// (the TS_TIME_ZONE_INFORMATION names are 32 units including the terminator).
+fn truncate_utf16(s: &str, max: usize) -> String {
+    let mut units = 0;
+    s.chars()
+        .take_while(|c| {
+            units += c.len_utf16();
+            units <= max
+        })
+        .collect()
+}
+
+/// Zone name from a `TZ` value: a leading `:` and a zoneinfo path prefix such as
+/// `/usr/share/zoneinfo/` are removed (`:/usr/share/zoneinfo/Europe/Paris` gives
+/// `Europe/Paris`); empty gives `UTC`. Not truncated here.
+fn tz_name(tz: &str) -> String {
+    let t = tz.trim().trim_start_matches(':');
+    let t = t
+        .find("zoneinfo/")
+        .map_or(t, |i| &t[i + "zoneinfo/".len()..]);
+    if t.is_empty() {
+        "UTC".to_owned()
+    } else {
+        t.to_owned()
+    }
+}
+
+/// Local time zone: bias from `localtime_r`, name from `TZ` (leading `:` and zoneinfo
+/// path prefix stripped, at most 31 UTF-16 units) or `UTC`.
 pub fn local_timezone_info() -> TimezoneInfo {
     let name = std::env::var("TZ")
         .ok()
-        .map(|t| t.trim_start_matches(':').to_owned())
-        .filter(|t| !t.is_empty())
-        .unwrap_or_else(|| "UTC".to_owned());
+        .map_or_else(|| "UTC".to_owned(), |t| tz_name(&t));
     timezone_from_offset(local_utc_offset_secs(), &name)
 }
 
@@ -520,6 +623,64 @@ mod tests {
         let many: Vec<MonitorSpec> = (0..20).map(|i| ms(i * 100, 0, 100, 100, i == 10)).collect();
         let (l, _) = initial_monitor_layout(&many).unwrap();
         assert_eq!(l.monitors.len(), 16);
+    }
+
+    fn inside(l: &ironrdp_pdu::gcc::ClientMonitorData, size: (u16, u16)) -> bool {
+        let minx = l.monitors.iter().map(|m| m.left).min().unwrap();
+        let miny = l.monitors.iter().map(|m| m.top).min().unwrap();
+        l.monitors
+            .iter()
+            .all(|m| m.right - minx < i32::from(size.0) && m.bottom - miny < i32::from(size.1))
+    }
+
+    #[test]
+    fn three_4k_monitors_are_clipped_to_the_maximum_desktop() {
+        let (l, size) = initial_monitor_layout(&[
+            ms(0, 0, 3840, 2160, true),
+            ms(3840, 0, 3840, 2160, false),
+            ms(7680, 0, 3840, 2160, false),
+        ])
+        .unwrap();
+        assert_eq!(size, (8192, 2160));
+        assert!(inside(&l, size));
+        assert_eq!(l.monitors.len(), 3);
+        assert_eq!(l.monitors[2].right, 8191);
+        // A monitor left with a sliver is dropped instead.
+        let (l, size) = initial_monitor_layout(&[
+            ms(0, 0, 4096, 2160, true),
+            ms(4096, 0, 4096, 2160, false),
+            ms(8192, 0, 1920, 1080, false),
+        ])
+        .unwrap();
+        assert_eq!((l.monitors.len(), size), (2, (8192, 2160)));
+        assert!(inside(&l, size));
+    }
+
+    #[test]
+    fn odd_width_layout_is_trimmed_to_an_even_desktop() {
+        let (l, size) = initial_monitor_layout(&[ms(0, 0, 1025, 768, true)]).unwrap();
+        assert_eq!(size, (1024, 768));
+        assert_eq!(l.monitors[0].right, 1023);
+        assert!(inside(&l, size));
+        let (l, size) =
+            initial_monitor_layout(&[ms(0, 0, 1024, 768, true), ms(1024, 0, 1025, 768, false)])
+                .unwrap();
+        assert_eq!(size.0 % 2, 0);
+        assert!(inside(&l, size));
+    }
+
+    #[test]
+    fn timezone_names_are_normalised_and_truncated() {
+        assert_eq!(tz_name(":/usr/share/zoneinfo/Europe/Paris"), "Europe/Paris");
+        assert_eq!(tz_name("/usr/share/zoneinfo/UTC"), "UTC");
+        assert_eq!(tz_name(":America/New_York"), "America/New_York");
+        assert_eq!(tz_name(":"), "UTC");
+        let long = "x".repeat(40);
+        assert_eq!(timezone_from_offset(0, &long).standard_name.len(), 31);
+        // Astral characters count as two UTF-16 units and are never split.
+        let astral = "\u{1F600}".repeat(20);
+        let n = timezone_from_offset(0, &astral).standard_name;
+        assert_eq!(n.encode_utf16().count(), 30);
     }
 
     #[test]

@@ -73,19 +73,21 @@ const SYSTEM_DIRS: [&str; 7] = [
     "/usr/lib/extensions/openh264/extra",
 ];
 
-/// Library search order: `RDSPAN_OPENH264_PATH`, the per-user data dir, then system dirs.
-/// Pure (no filesystem access) so it can be tested; entries may not exist.
+/// Library search order: `RDSPAN_OPENH264_PATH` (only when it names an existing file; a
+/// bad value is logged and skipped), the per-user data dir, then system dirs. The other
+/// entries are not checked and may not exist; see [`existing_unique_candidates`].
 pub fn candidate_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(p) = std::env::var_os(ENV_LIBRARY_PATH).filter(|p| !p.is_empty()) {
         let p = PathBuf::from(p);
-        if !p.is_file() {
+        if p.is_file() {
+            out.push(p);
+        } else {
             tracing::warn!(
                 "{ENV_LIBRARY_PATH}={} is not a file; ignoring it",
                 p.display()
             );
         }
-        out.push(p);
     }
     out.extend(candidate_paths_from(dirs::data_dir()));
     out
@@ -150,17 +152,33 @@ fn load_decoder_impl() -> Option<Box<dyn H264Decoder>> {
     }
 }
 
-/// Verdict per canonical library path, kept for the process: a file rejected once (bad
-/// hash, not loadable) is not re-read and re-hashed on later connections.
+/// Identity of a library file: canonical path, modification time and length. A replaced
+/// file has another identity and is tried again.
 #[cfg(all(feature = "h264", not(feature = "h264-bundled")))]
-static REJECTED: std::sync::OnceLock<std::sync::Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
+type FileKey = (PathBuf, Option<std::time::SystemTime>, u64);
+
+#[cfg(all(feature = "h264", not(feature = "h264-bundled")))]
+fn file_key(path: &std::path::Path) -> FileKey {
+    let canon = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let md = std::fs::metadata(&canon).ok();
+    (
+        canon,
+        md.as_ref().and_then(|m| m.modified().ok()),
+        md.map_or(0, |m| m.len()),
+    )
+}
+
+/// Files rejected so far, kept for the process: a file rejected once (bad hash, not
+/// loadable) is not re-read and re-hashed on later connections unless it changed.
+#[cfg(all(feature = "h264", not(feature = "h264-bundled")))]
+static REJECTED: std::sync::OnceLock<std::sync::Mutex<Vec<FileKey>>> = std::sync::OnceLock::new();
 
 #[cfg(all(feature = "h264", not(feature = "h264-bundled")))]
 fn load_decoder_impl() -> Option<Box<dyn H264Decoder>> {
     let rejected = REJECTED.get_or_init(Default::default);
     for path in existing_unique_candidates() {
-        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
-        if rejected.lock().is_ok_and(|r| r.contains(&canon)) {
+        let key = file_key(&path);
+        if rejected.lock().is_ok_and(|r| r.contains(&key)) {
             continue;
         }
         match ironrdp_egfx::decode::OpenH264Decoder::from_library_path(&path) {
@@ -174,7 +192,7 @@ fn load_decoder_impl() -> Option<Box<dyn H264Decoder>> {
                     path.display()
                 );
                 if let Ok(mut r) = rejected.lock() {
-                    r.push(canon);
+                    r.push(key);
                 }
             }
         }
@@ -215,6 +233,16 @@ mod tests {
             v.iter()
                 .any(|p| p.to_string_lossy().contains("GL/openh264/extra"))
         );
+    }
+
+    #[test]
+    fn env_path_that_is_not_a_file_is_not_a_candidate() {
+        // Serialised by being the only test touching this variable.
+        // SAFETY: no other test in this crate reads or writes RDSPAN_OPENH264_PATH.
+        unsafe { std::env::set_var(ENV_LIBRARY_PATH, "/nonexistent/libopenh264.so") };
+        let v = candidate_paths();
+        unsafe { std::env::remove_var(ENV_LIBRARY_PATH) };
+        assert!(!v.contains(&PathBuf::from("/nonexistent/libopenh264.so")));
     }
 
     #[test]

@@ -11,7 +11,6 @@
 //! other's changes.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::settings::{AuthenticationLevel, DEFAULT_PORT, split_host_port};
@@ -221,23 +220,7 @@ impl TrustStore {
         }
         let mut text = lines.join("\n");
         text.push('\n');
-        let mut name = path
-            .file_name()
-            .map(|n| n.to_os_string())
-            .unwrap_or_default();
-        name.push(format!(".tmp.{}", std::process::id()));
-        let tmp = path.with_file_name(name);
-        let _ = fs::remove_file(&tmp);
-        let result = (|| -> std::io::Result<()> {
-            let mut f = crate::fsutil::private_new_file().open(&tmp)?;
-            f.write_all(text.as_bytes())?;
-            f.sync_all()?;
-            fs::rename(&tmp, path)
-        })();
-        if result.is_err() {
-            let _ = fs::remove_file(&tmp);
-        }
-        Ok(result?)
+        Ok(crate::fsutil::write_atomic(path, text.as_bytes(), true)?)
     }
 
     /// Returns the stored fingerprint (`sha256:<hex>`) for `host_port`; the
@@ -290,6 +273,7 @@ impl TrustStore {
     ) -> Result<(), TrustError> {
         let fp = normalize_fp(fingerprint_sha256_hex)?;
         let key = normalize_key(host_port)?;
+        let _guard = crate::fsutil::lock_stores();
         let mut out = Vec::new();
         let mut done = false;
         for line in self.read_lines()? {
@@ -312,6 +296,7 @@ impl TrustStore {
     /// lines are kept as is.
     pub fn forget(&self, host_port: &str) -> Result<(), TrustError> {
         let key = normalize_key(host_port)?;
+        let _guard = crate::fsutil::lock_stores();
         let lines = self.read_lines()?;
         let kept: Vec<String> = lines
             .iter()
