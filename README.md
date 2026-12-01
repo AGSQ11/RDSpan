@@ -133,7 +133,7 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | RemoteFX, planar, ClearCodec | Done | |
 | Auto-reconnect | Done | |
 | Gateway (RD Gateway, KDC proxy) | Partial | Tested only against an in-process mock. No live gateway. No consent notice screen. |
-| RemoteApp (RAIL) | Partial | Tested only against xrdp. Not tried live on Windows. |
+| RemoteApp (RAIL) | Partial | Wired into the app: `remoteapplicationmode:i:1` opens no desktop window, each remote program window becomes a local window (`rail/`, `session/remoteapp.rs`); the session ends when the last window closes. Tested only against xrdp (connects, attaches, waits for the program; xrdp sends no RAIL handshake while a WM runs). Not tried live on Windows. |
 | Entra ID sign-in | Not possible | Not implemented |
 | Load balance info, redirection | Done | |
 | Administrative session, public mode | Done | |

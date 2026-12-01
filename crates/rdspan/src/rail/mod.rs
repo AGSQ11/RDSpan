@@ -141,12 +141,6 @@ pub fn attach(
 }
 
 impl RailManager {
-    /// Choose when windows get local title bars (applies to windows created afterwards).
-    #[allow(dead_code)] // API knob, not used by the app yet
-    pub fn set_decorations(&self, d: Decorations) {
-        self.inner.decorations.set(d);
-    }
-
     /// Run `f` once the last remote window is gone (after a short grace period).
     pub fn set_on_all_closed(&self, f: Box<dyn Fn()>) {
         *self.inner.on_all_closed.borrow_mut() = Some(Rc::from(f));

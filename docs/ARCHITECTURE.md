@@ -68,7 +68,7 @@ Cargo features: `keyring`, `h264` (openh264 via libloading) and `smartcard` (all
 | RD Gateway (HTTPS WebSocket/HTTP, RPC-over-HTTP) | Implemented in `engine/gateway.rs` (policy, strict TLS + trust prompt, KDC proxy via gateway); verified against an in-process mock only, no live gateway; smart card logon and the consent notice UI are missing |
 | KDC proxy | `kdcproxyname` and `rdgiskdcproxy` feed the CredSSP Kerberos config (untested live) |
 | Entra ID (RDSAAD) authentication | Not supported |
-| RemoteApp (RAIL) | Implemented in `engine/rail/` (own client state machine) and tested against xrdp (`tests/xrdp_rail.rs`); not tried against a Windows host |
+| RemoteApp (RAIL) | Engine side in `engine/rail/` (own client state machine, tested against xrdp, `tests/xrdp_rail.rs`); GUI side wired: `connect.rs` routes `remote_application_mode` to `session/remoteapp.rs`, which pumps engine events into `rail::RailManager` (one GTK window per remote window, shared desktop framebuffer), reuses the trust/credentials dialogs from `session/dialogs.rs` on a status anchor window (also the clipboard owner), and ends the session (Disconnect) when the last window closes. Checked under Xvfb against xrdp (connect, RAIL attach, waiting state, clean close) and with `rail_probe --demo`; not tried against a Windows host |
 | H.264 / AVC420 + AVC444 (EGFX) | Done behind `h264`/`h264-bundled` (`engine/h264.rs`); off without a decoder, `RDSPAN_H264=0` forces off |
 | RemoteFX, RemoteFX Progressive, Planar, ClearCodec (EGFX, no H.264) | Done (decoded by ironrdp-egfx/session) |
 | Load balance info / redirection | Done (`engine/connect.rs`, up to `MAX_REDIRECTS` redirections) |
