@@ -209,6 +209,23 @@ certutil -scinfo
 - Expected: redirected reader and card listed, certificate read, PIN prompt on the remote.
 - Not supported: smart card logon at connect time. Log on with a password.
 - Capture: `grep -i scard rdspan.log` at `RUST_LOG=rdspan_core=trace`, plus `pcsc_scan` output.
+5.4 Serial ports (Windows host, a USB serial adapter with TX wired to RX as loopback, or two adapters cross-wired).
+```bash
+id -nG | grep -w dialout            # else: sudo usermod -aG dialout $USER, log in again
+systemctl is-active ModemManager    # if active: stop it or set ID_MM_DEVICE_IGNORE=1 in udev
+# .rdp: redirectcomports:i:1   (optional: rdspan serialports:s:/dev/ttyUSB0=COM3)
+RUST_LOG=rdspan_core=debug $APP /v:$HOST 2> rdspan.log
+```
+In the session:
+```
+mode COM1
+powershell -c "$p=New-Object System.IO.Ports.SerialPort COM1,115200,None,8,One; $p.ReadTimeout=2000; $p.Open(); $p.Write('ping'); Start-Sleep -m 300; $p.ReadExisting(); $p.Close()"
+```
+- Expected: `mode COM1` lists the port, the script prints `ping` (loopback echo); unplugging the adapter while a read is pending makes the read fail instead of hanging.
+- Check the name: `ttyS0` is COM1, USB adapters take the next free number, or the number from `rdspan serialports`.
+- If Open fails with access denied: dialout membership, or ModemManager holding the device.
+- Not supported: parallel ports. GET_PROPERTIES and the open defaults (9600 8N1, mstsc timeouts) are approximations.
+- Capture: `grep -i serial rdspan.log` at `RUST_LOG=rdspan_core=trace`, and `ls -l /dev/ttyUSB*`.
 5.5 USB (needs feature `usb` and write access to `/dev/bus/usb`).
 ```bash
 lsusb      # note VID:PID

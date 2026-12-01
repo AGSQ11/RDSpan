@@ -169,7 +169,7 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | Printers | Partial | CUPS, PostScript queue only. No raw drivers. |
 | Smart cards (redirection) | Partial | PC/SC. Never tried with a physical reader or a Windows server. |
 | Smart card logon at connect time | Not possible | PC/SC cannot export the private key CredSSP needs |
-| Serial ports ("Ports") | Done (serial only) | `/dev/ttyS*` (real UARTs), `ttyUSB*`, `ttyACM*` as `COM1..`; override with the `.rdp` line `rdspan serialports:s:/dev/ttyUSB0=COM3;...` (mstsc has no such key). The user must be in the `dialout` group (or `uucp`). Parallel ports are not supported. Not tried with a Windows server. |
+| Serial ports ("Ports") | Done (serial only) | `/dev/ttyS*` (real UARTs), `ttyUSB*`, `ttyACM*` as `COM1..`; override with the `.rdp` line `rdspan serialports:s:/dev/ttyUSB0=COM3;...` (mstsc has no such key). The user must be in the `dialout` group (or `uucp`). Parallel ports are not supported. ModemManager can hold USB adapters open: stop it or set udev `ID_MM_DEVICE_IGNORE=1`. Defaults (9600 8N1, mstsc timeouts) and `GET_PROPERTIES` are approximations. Not tried with a Windows server. |
 | Cameras (video capture) | Not possible | Windows only backend; no V4L2 backend yet |
 | USB devices | Partial | Feature `usb`. Not tried with a Windows server. Needs `/dev/bus/usb` access. |
 | WebAuthn, location | Not possible | Not implemented |

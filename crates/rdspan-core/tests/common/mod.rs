@@ -61,6 +61,30 @@ pub fn xrdp_guard() -> Option<XrdpGuard> {
 /// FreeRDP shadow server (`start-shadow.sh`, 127.0.0.1:3390, NLA) is up.
 pub struct ShadowGuard {
     _lock: File,
+    custom: std::cell::Cell<bool>,
+}
+
+impl ShadowGuard {
+    /// Restart the shadow server with extra `freerdp-shadow-cli3` switches (e.g.
+    /// `"-gfx-rfx"`); the default configuration is restored when the guard drops.
+    pub fn restart_with(&self, args: &str) {
+        run_script("stop-shadow.sh");
+        let out = Command::new(format!("{DIR}/start-shadow.sh"))
+            .env("SHADOW_ARGS", args)
+            .output()
+            .expect("run start-shadow.sh");
+        assert!(out.status.success(), "start-shadow.sh {args}: {out:?}");
+        self.custom.set(true);
+    }
+}
+
+impl Drop for ShadowGuard {
+    fn drop(&mut self) {
+        if self.custom.get() {
+            let _ = Command::new(format!("{DIR}/stop-shadow.sh")).output();
+            let _ = Command::new(format!("{DIR}/start-shadow.sh")).output();
+        }
+    }
 }
 
 /// `None` unless `RDSPAN_TEST_SHADOW=1`; otherwise lock, `start-shadow.sh`, guard.
@@ -71,7 +95,10 @@ pub fn shadow_guard() -> Option<ShadowGuard> {
     }
     let file = acquire_lock();
     run_script("start-shadow.sh");
-    Some(ShadowGuard { _lock: file })
+    Some(ShadowGuard {
+        _lock: file,
+        custom: std::cell::Cell::new(false),
+    })
 }
 
 impl XrdpGuard {

@@ -1058,6 +1058,26 @@ mod tests {
     }
 
     #[test]
+    fn other_channel_pdus_are_recognised() {
+        use ironrdp_pdu::mcs::SendDataIndication;
+        use ironrdp_pdu::x224::X224;
+        let enc = |channel_id| {
+            ironrdp_core::encode_vec(&X224(SendDataIndication {
+                initiator_id: 1002,
+                channel_id,
+                user_data: std::borrow::Cow::Borrowed(&[1, 2, 3][..]),
+            }))
+            .unwrap()
+        };
+        // I/O channel 1003 is the connector's; static/dynamic channels are not.
+        assert!(!is_other_channel_pdu(&enc(1003), 1003));
+        assert!(is_other_channel_pdu(&enc(1004), 1003));
+        // garbage and fast-path frames are left to the connector
+        assert!(!is_other_channel_pdu(&[0x00, 0x05, 0x00], 1003));
+        assert!(!is_other_channel_pdu(&[], 1003));
+    }
+
+    #[test]
     fn copy_region_is_tight_and_clipped() {
         // 4x3 image, pixel value = index
         let data: Vec<u8> = (0..4 * 3 * 4)

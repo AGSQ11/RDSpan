@@ -17,7 +17,17 @@
 //!   numbers (ttyUSB first, then ttyACM, each by number). At most [`MAX_PORTS`] ports.
 //! * The settings key `rdspan serialports` (`rdspan serialports:s:/dev/ttyUSB0=COM3;...`
 //!   in an `.rdp` file; mstsc has no equivalent) replaces discovery by an explicit
-//!   `path=COMn` list.
+//!   `path=COMn` list. Each path must be an existing character device (a symlink to one
+//!   is fine) without `..`.
+//!
+//! # Defaults
+//!
+//! A port opens raw at 9600 8N1 with the timeouts mstsc sets (read interval 200 ms,
+//! read total constant 5 s, write total constant 60 s). Reads that end by a timer give
+//! `STATUS_TIMEOUT` (with the bytes read so far, as serial.sys does); immediate mode
+//! (interval `MAXULONG`, no totals) succeeds with whatever is buffered. An unplugged
+//! device (poll hangup) fails pending reads, writes and `WAIT_ON_MASK` with
+//! `STATUS_DEVICE_NOT_CONNECTED`. A panicking worker fails its requests the same way.
 //!
 //! # Thread model
 //!
@@ -66,6 +76,15 @@ const READ_CAP: usize = 64 * 1024;
 const TICK: Duration = Duration::from_millis(20);
 /// How long a flush may wait for the output queue to drain.
 const FLUSH_LIMIT: Duration = Duration::from_secs(5);
+/// Timeouts a fresh port starts with (what mstsc configures): 200 ms interval, 5 s total
+/// read, 60 s total write.
+const DEFAULT_TIMEOUTS: SerialTimeouts = SerialTimeouts {
+    read_interval_timeout: 200,
+    read_total_timeout_multiplier: 0,
+    read_total_timeout_constant: 5000,
+    write_total_timeout_multiplier: 0,
+    write_total_timeout_constant: 60_000,
+};
 /// Cap on computed total timeouts (a day), so the arithmetic cannot overflow `Instant`.
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 
@@ -125,6 +144,10 @@ fn is_real_uart(dev: &Path, sys: &Path, name: &str) -> bool {
     if let Ok(t) = std::fs::read_to_string(sys.join(name).join("type")) {
         return t.trim().parse::<u32>().is_ok_and(|v| v != 0);
     }
+    // Never open a node the user cannot use anyway.
+    if !can_read_write(&dev.join(name)) {
+        return false;
+    }
     let Ok(c) = CString::new(dev.join(name).as_os_str().as_bytes()) else {
         return false;
     };
@@ -150,12 +173,12 @@ fn is_real_uart(dev: &Path, sys: &Path, name: &str) -> bool {
 /// Pure naming rule shared by [`discover_in`] and the tests: `ttyS<n>` is `COM<n+1>`,
 /// the others take the lowest free numbers in the given order.
 fn assign_names(serial: &[(u32, PathBuf)], others: Vec<PathBuf>) -> Vec<PortSpec> {
-    let mut used: Vec<u32> = serial.iter().map(|(n, _)| n + 1).collect();
+    let mut used: Vec<u32> = serial.iter().map(|(n, _)| n.saturating_add(1)).collect();
     let mut out: Vec<PortSpec> = serial
         .iter()
         .map(|(n, p)| PortSpec {
             path: p.clone(),
-            name: format!("COM{}", n + 1),
+            name: format!("COM{}", n.saturating_add(1)),
         })
         .collect();
     let mut next = 1;
@@ -217,10 +240,20 @@ pub fn discover_in(dev: &Path, sys: &Path) -> Vec<PortSpec> {
     assign_names(&serial, others)
 }
 
+fn is_char_device(p: &Path) -> bool {
+    use std::os::unix::fs::FileTypeExt;
+    std::fs::metadata(p).is_ok_and(|m| m.file_type().is_char_device())
+}
+
 /// Parse the override list `path=COMn;path=COMn` (also `,` separated). Entries with a
-/// relative path, an invalid DOS name (1 to 7 printable ASCII characters without
-/// `<>"/\|:`) or a repeated name or path are dropped.
+/// relative path or a `..` component, a path that is not an existing character device
+/// (symlinks to one are fine), an invalid DOS name (1 to 7 printable ASCII characters
+/// without `<>"/\|:`) or a repeated name or path are dropped.
 pub fn parse_override(text: &str) -> Vec<PortSpec> {
+    parse_override_with(text, &is_char_device)
+}
+
+fn parse_override_with(text: &str, exists: &dyn Fn(&Path) -> bool) -> Vec<PortSpec> {
     let mut out: Vec<PortSpec> = Vec::new();
     for item in text.split([';', ',']) {
         let Some((path, name)) = item.split_once('=') else {
@@ -233,8 +266,14 @@ pub fn parse_override(text: &str) -> Vec<PortSpec> {
                 b.is_ascii_graphic()
                     && !matches!(b, b'<' | b'>' | b'"' | b'/' | b'\\' | b'|' | b':')
             });
-        if !path.starts_with('/') || !name_ok {
-            warn!(item, "ignoring invalid serial port override entry");
+        let parent = Path::new(path)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if !path.starts_with('/') || parent || !name_ok || !exists(Path::new(path)) {
+            warn!(
+                item,
+                "ignoring invalid serial port override entry (needs an existing character device)"
+            );
             continue;
         }
         if out
@@ -284,6 +323,88 @@ pub fn status_from_errno(e: i32) -> NtStatus {
         }
         libc::EINTR | libc::ECANCELED => NtStatus::CANCELLED,
         _ => NtStatus::UNSUCCESSFUL,
+    }
+}
+
+/// Arbitrary baud rates through `TCGETS2`/`TCSETS2` (`BOTHER`), on the Linux
+/// architectures that share the generic ioctl numbers.
+#[cfg(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64"
+    )
+))]
+mod bother {
+    use std::os::fd::RawFd;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Termios2 {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 19],
+        c_ispeed: u32,
+        c_ospeed: u32,
+    }
+
+    const TCGETS2: u32 = 0x802C_542A;
+    const TCSETS2: u32 = 0x402C_542B;
+    const CBAUD: u32 = 0o010_017;
+    const BOTHER: u32 = 0o010_000;
+
+    fn get(fd: RawFd) -> Option<Termios2> {
+        let mut t = Termios2::default();
+        // SAFETY: TCGETS2 fills a `struct termios2`, which `Termios2` mirrors.
+        let r = unsafe { libc::ioctl(fd, TCGETS2 as _, &raw mut t) };
+        (r == 0).then_some(t)
+    }
+
+    pub fn get_speed(fd: RawFd) -> Option<u32> {
+        get(fd).map(|t| t.c_ospeed).filter(|s| *s != 0)
+    }
+
+    pub fn set_speed(fd: RawFd, baud: u32) -> Result<(), i32> {
+        let mut t = get(fd).ok_or_else(super::errno)?;
+        t.c_cflag = (t.c_cflag & !CBAUD) | BOTHER;
+        t.c_ispeed = baud;
+        t.c_ospeed = baud;
+        // SAFETY: TCSETS2 reads a `struct termios2`.
+        if unsafe { libc::ioctl(fd, TCSETS2 as _, &raw const t) } == 0 {
+            Ok(())
+        } else {
+            Err(super::errno())
+        }
+    }
+}
+
+#[cfg(not(all(
+    target_os = "linux",
+    any(
+        target_arch = "x86",
+        target_arch = "x86_64",
+        target_arch = "arm",
+        target_arch = "aarch64",
+        target_arch = "riscv64",
+        target_arch = "loongarch64"
+    )
+)))]
+mod bother {
+    use std::os::fd::RawFd;
+
+    pub fn get_speed(_fd: RawFd) -> Option<u32> {
+        None
+    }
+
+    pub fn set_speed(_fd: RawFd, _baud: u32) -> Result<(), i32> {
+        Err(libc::EINVAL)
     }
 }
 
@@ -501,30 +622,12 @@ impl Outbox {
 
 #[derive(Debug)]
 enum Cmd {
-    Read {
-        hdr: DeviceIoRequest,
-        len: usize,
-        timeouts: SerialTimeouts,
-    },
-    Write {
-        hdr: DeviceIoRequest,
-        data: Vec<u8>,
-        timeouts: SerialTimeouts,
-    },
-    Flush {
-        hdr: DeviceIoRequest,
-    },
-    Wait {
-        hdr: DeviceIoRequest,
-    },
-    SetMask {
-        hdr: DeviceIoRequest,
-        mask: u32,
-    },
-    Purge {
-        hdr: DeviceIoRequest,
-        flags: u32,
-    },
+    Read { hdr: DeviceIoRequest, len: usize },
+    Write { hdr: DeviceIoRequest, data: Vec<u8> },
+    Flush { hdr: DeviceIoRequest },
+    Wait { hdr: DeviceIoRequest },
+    SetMask { hdr: DeviceIoRequest, mask: u32 },
+    Purge { hdr: DeviceIoRequest, flags: u32 },
     Stop,
 }
 
@@ -536,6 +639,8 @@ struct PortIo {
     wake_w: OwnedFd,
     pending: AtomicUsize,
     stop: AtomicBool,
+    /// The worker panicked: new requests fail.
+    dead: AtomicBool,
     out: Arc<Outbox>,
 }
 
@@ -552,8 +657,21 @@ impl PortIo {
     }
 
     fn submit(&self, cmd: Cmd) -> bool {
+        self.submit_inner(cmd, false)
+    }
+
+    /// Like [`Self::submit`] but exempt from the outstanding-request cap (purge and mask
+    /// changes must always be able to free a full queue).
+    fn submit_force(&self, cmd: Cmd) -> bool {
+        self.submit_inner(cmd, true)
+    }
+
+    fn submit_inner(&self, cmd: Cmd, force: bool) -> bool {
         if !matches!(cmd, Cmd::Stop) {
-            if self.pending.load(Ordering::Acquire) >= MAX_PENDING {
+            if self.dead.load(Ordering::Acquire) {
+                return false;
+            }
+            if !force && self.pending.load(Ordering::Acquire) >= MAX_PENDING {
                 return false;
             }
             self.pending.fetch_add(1, Ordering::AcqRel);
@@ -718,7 +836,7 @@ impl Worker {
     fn apply(&mut self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Stop => return true,
-            Cmd::Read { hdr, len, timeouts } => {
+            Cmd::Read { hdr, len } => {
                 if len == 0 {
                     self.finish(read_rsp(&hdr, NtStatus::SUCCESS, Vec::new()));
                 } else {
@@ -726,18 +844,15 @@ impl Worker {
                         hdr,
                         asked: len,
                         len: len.min(READ_CAP),
-                        t: timeouts,
+                        // Timeouts are taken when the request starts running.
+                        t: SerialTimeouts::default(),
                         buf: Vec::new(),
                         started: None,
                         last: None,
                     });
                 }
             }
-            Cmd::Write {
-                hdr,
-                data,
-                timeouts,
-            } => {
+            Cmd::Write { hdr, data } => {
                 if data.is_empty() {
                     self.finish(write_rsp(&hdr, NtStatus::SUCCESS, 0));
                 } else {
@@ -745,7 +860,7 @@ impl Worker {
                         hdr,
                         data,
                         off: 0,
-                        t: timeouts,
+                        t: SerialTimeouts::default(),
                         started: None,
                     });
                 }
@@ -754,7 +869,9 @@ impl Worker {
                 .writes
                 .push_back(WriteItem::Flush { hdr, started: None }),
             Cmd::Wait { hdr } => {
-                if self.wait.is_some() || self.mask == 0 {
+                if self.hup {
+                    self.finish(ctl_rsp(&hdr, status_device_not_connected(), Vec::new()));
+                } else if self.wait.is_some() || self.mask == 0 {
                     self.finish(ctl_rsp(&hdr, NtStatus::INVALID_PARAMETER, Vec::new()));
                 } else {
                     self.wait = Some(hdr);
@@ -785,7 +902,7 @@ impl Worker {
                 }
                 if flags & 0x02 != 0 {
                     while let Some(j) = self.reads.pop_front() {
-                        self.finish(read_rsp(&j.hdr, NtStatus::CANCELLED, Vec::new()));
+                        self.finish(read_rsp(&j.hdr, NtStatus::CANCELLED, j.buf));
                     }
                 }
                 let fd = self.io.raw();
@@ -804,30 +921,51 @@ impl Worker {
         false
     }
 
-    fn cancel_all(&mut self) {
+    /// Complete everything pending with `status`; reads and writes keep their partial
+    /// counts.
+    fn fail_all(&mut self, status: NtStatus) {
         while let Some(j) = self.reads.pop_front() {
-            self.finish(read_rsp(&j.hdr, NtStatus::CANCELLED, Vec::new()));
+            self.finish(read_rsp(&j.hdr, status, j.buf));
         }
         while let Some(item) = self.writes.pop_front() {
             let p = match item {
-                WriteItem::Data { hdr, off, .. } => write_rsp(&hdr, NtStatus::CANCELLED, off),
-                WriteItem::Flush { hdr, .. } => flush_rsp(&hdr, NtStatus::CANCELLED),
+                WriteItem::Data { hdr, off, .. } => write_rsp(&hdr, status, off),
+                WriteItem::Flush { hdr, .. } => flush_rsp(&hdr, status),
             };
             self.finish(p);
         }
         if let Some(w) = self.wait.take() {
-            self.finish(ctl_rsp(&w, NtStatus::CANCELLED, Vec::new()));
+            self.finish(ctl_rsp(&w, status, Vec::new()));
         }
+    }
+
+    fn cancel_all(&mut self) {
+        self.fail_all(NtStatus::CANCELLED);
+    }
+
+    /// The worker panicked: fail whatever is pending or still queued.
+    fn die(&mut self) {
+        self.io.dead.store(true, Ordering::Release);
+        let cmds: Vec<Cmd> = lock(&self.io.cmds).drain(..).collect();
+        for c in cmds {
+            self.apply(c);
+        }
+        self.fail_all(status_device_not_connected());
+        self.flush_out();
     }
 
     /// Progress the head read. Returns whether it completed.
     fn step_read(&mut self) -> bool {
         let fd = self.io.raw();
         let hup = self.hup;
+        let io = Arc::clone(&self.io);
         let Some(job) = self.reads.front_mut() else {
             return false;
         };
         let now = Instant::now();
+        if job.started.is_none() {
+            job.t = lock(&io.state).timeouts;
+        }
         let started = *job.started.get_or_insert(now);
         let mut fatal: Option<NtStatus> = None;
         let mut got = 0usize;
@@ -857,8 +995,8 @@ impl Worker {
         let now = Instant::now();
         let mode = read_mode(&job.t, job.asked);
         let full = job.buf.len() >= job.len;
-        let expired = match mode {
-            ReadMode::Immediate => true,
+        let timer_expired = match mode {
+            ReadMode::Immediate => false,
             ReadMode::FirstByte(d) => job.buf.is_empty() && now >= started + d,
             ReadMode::General { total, interval } => {
                 total.is_some_and(|d| now >= started + d)
@@ -866,7 +1004,10 @@ impl Worker {
             }
         };
         let first_byte_done = matches!(mode, ReadMode::FirstByte(_)) && !job.buf.is_empty();
-        let ended = full || expired || first_byte_done || fatal.is_some();
+        // Immediate mode, a full buffer and the first byte of the MAXULONG/MAXULONG mode
+        // succeed; a timer running out is STATUS_TIMEOUT even with partial data (serial.sys).
+        let success_end = full || matches!(mode, ReadMode::Immediate) || first_byte_done;
+        let ended = success_end || timer_expired || fatal.is_some();
         if got > 0 {
             let mut s = lock(&self.io.state);
             s.rx_count = s.rx_count.wrapping_add(u32::try_from(got).unwrap_or(0));
@@ -879,10 +1020,15 @@ impl Worker {
         let Some(job) = self.reads.pop_front() else {
             return false;
         };
-        let status = match fatal {
-            Some(s) if job.buf.is_empty() => s,
-            _ if job.buf.is_empty() => status_timeout(),
-            _ => NtStatus::SUCCESS,
+        let status = if success_end {
+            NtStatus::SUCCESS
+        } else if timer_expired {
+            status_timeout()
+        } else {
+            match fatal {
+                Some(s) if job.buf.is_empty() => s,
+                _ => NtStatus::SUCCESS,
+            }
         };
         self.finish(read_rsp(&job.hdr, status, job.buf));
         true
@@ -890,6 +1036,7 @@ impl Worker {
 
     fn step_write(&mut self) -> bool {
         let fd = self.io.raw();
+        let io = Arc::clone(&self.io);
         let Some(item) = self.writes.front_mut() else {
             return false;
         };
@@ -902,6 +1049,9 @@ impl Worker {
                 t,
                 started,
             } => {
+                if started.is_none() {
+                    *t = lock(&io.state).timeouts;
+                }
                 let started = *started.get_or_insert(now);
                 let mut fatal = None;
                 while *off < data.len() {
@@ -1032,6 +1182,11 @@ impl Worker {
     fn step(&mut self) {
         while self.step_read() {}
         while self.step_write() {}
+        if self.hup
+            && let Some(w) = self.wait.take()
+        {
+            self.finish(ctl_rsp(&w, status_device_not_connected(), Vec::new()));
+        }
         if self.mask != 0 {
             self.sample();
             if self.latched != 0
@@ -1094,7 +1249,7 @@ impl Worker {
         (events, self.hup, ms)
     }
 
-    fn run(mut self) {
+    fn run(&mut self) {
         let io = Arc::clone(&self.io);
         loop {
             let cmds: Vec<Cmd> = lock(&io.cmds).drain(..).collect();
@@ -1122,9 +1277,10 @@ impl Worker {
                     revents: 0,
                 },
             ];
-            // Without wanted events (or after a hangup) the tty is left out: POLLHUP is
-            // reported regardless of the event mask and would spin the loop.
-            let n = if events == 0 || hup { 1 } else { 2 };
+            // The tty is always polled (even with no events POLLHUP/POLLERR are reported,
+            // which is how a pending wait learns of an unplugged adapter) and left out
+            // once the hangup was seen, since it would report it forever.
+            let n = if hup { 1 } else { 2 };
             // SAFETY: `fds` holds `n` valid pollfd entries.
             unsafe { libc::poll(fds.as_mut_ptr(), n, ms) };
             if fds[0].revents != 0 {
@@ -1147,25 +1303,41 @@ impl Worker {
 
 struct OpenPort {
     file_id: u32,
-    io: Arc<PortIo>,
+    /// `None` once shut down (the descriptor is closed on a detached thread).
+    io: Option<Arc<PortIo>>,
     thread: Option<JoinHandle<()>>,
 }
 
+/// Put the tty back the way we found it and drop exclusivity.
+fn restore_tty(io: &PortIo) {
+    let saved = lock(&io.state).saved;
+    if let Some(t) = saved {
+        let _ = set_termios(io.raw(), &t);
+    }
+    // SAFETY: releasing the exclusive flag on our descriptor.
+    unsafe { libc::ioctl(io.raw(), libc::TIOCNXCL as _) };
+}
+
 impl OpenPort {
-    /// Stop the worker (it completes everything pending with `STATUS_CANCELLED`) and
-    /// restore the tty settings found at open.
+    /// Stop the worker (it completes everything pending with `STATUS_CANCELLED`),
+    /// restore the tty settings found at open and discard queued output. The descriptor
+    /// itself is closed on a detached thread: with output stuck behind flow control the
+    /// kernel's closing wait can last many seconds and must not stall the session.
     fn shutdown(&mut self) {
-        self.io.stop.store(true, Ordering::Release);
-        self.io.submit(Cmd::Stop);
+        let Some(io) = self.io.take() else {
+            return;
+        };
+        io.stop.store(true, Ordering::Release);
+        io.submit(Cmd::Stop);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
-        let saved = lock(&self.io.state).saved;
-        if let Some(t) = saved {
-            let _ = set_termios(self.io.raw(), &t);
-        }
-        // SAFETY: releasing the exclusive flag on our descriptor.
-        unsafe { libc::ioctl(self.io.raw(), libc::TIOCNXCL as _) };
+        restore_tty(&io);
+        // SAFETY: plain tcflush on our descriptor.
+        unsafe { libc::tcflush(io.raw(), libc::TCOFLUSH) };
+        let _ = std::thread::Builder::new()
+            .name("serial-close".into())
+            .spawn(move || drop(io));
     }
 }
 
@@ -1298,12 +1470,25 @@ impl SerialBackend {
         raw_t.c_cflag |= libc::CLOCAL | libc::CREAD;
         raw_t.c_cc[libc::VMIN] = 0;
         raw_t.c_cc[libc::VTIME] = 0;
+        // Like mstsc: 9600 8N1 until the server says otherwise.
+        let _ = set_line_control(&mut raw_t, [0, 0, 8]);
+        // SAFETY: valid termios and speed constant.
+        unsafe {
+            libc::cfsetispeed(&raw mut raw_t, libc::B9600);
+            libc::cfsetospeed(&raw mut raw_t, libc::B9600);
+        }
         set_termios(fd.as_raw_fd(), &raw_t).map_err(status_from_errno)?;
-        let (wake_r, wake_w) = pipe_pair().map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+        let (wake_r, wake_w) = match pipe_pair() {
+            Ok(p) => p,
+            Err(_) => {
+                let _ = set_termios(fd.as_raw_fd(), &saved);
+                return Err(NtStatus::INSUFFICIENT_RESOURCES);
+            }
+        };
         let io = Arc::new(PortIo {
             fd,
             state: Mutex::new(PortState {
-                timeouts: SerialTimeouts::default(),
+                timeouts: DEFAULT_TIMEOUTS,
                 wait_mask: 0,
                 chars: [0, 0, 0, 0, 0x11, 0x13],
                 handflow: [1, 0x40, 2048, 512],
@@ -1319,18 +1504,32 @@ impl SerialBackend {
             wake_w,
             pending: AtomicUsize::new(0),
             stop: AtomicBool::new(false),
+            dead: AtomicBool::new(false),
             out,
         });
-        let worker = Worker::new(Arc::clone(&io));
-        let thread = std::thread::Builder::new()
+        let mut worker = Worker::new(Arc::clone(&io));
+        let spawned = std::thread::Builder::new()
             .name(format!("serial-{}", port.name.to_ascii_lowercase()))
-            .spawn(move || worker.run())
-            .map_err(|_| NtStatus::INSUFFICIENT_RESOURCES)?;
+            .spawn(move || {
+                let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run()));
+                if ran.is_err() {
+                    warn!("serial worker panicked; failing its requests");
+                    worker.die();
+                    restore_tty(&worker.io);
+                }
+            });
+        let thread = match spawned {
+            Ok(t) => t,
+            Err(_) => {
+                restore_tty(&io);
+                return Err(NtStatus::INSUFFICIENT_RESOURCES);
+            }
+        };
         info!(port = %port.name, path = %port.path.display(), file_id, "serial port opened");
         self.next_file = self.next_file.wrapping_add(1).max(1);
         port.open = Some(OpenPort {
             file_id,
-            io,
+            io: Some(io),
             thread: Some(thread),
         });
         Ok(file_id)
@@ -1382,26 +1581,30 @@ impl SerialBackend {
             )));
             return Ok(msgs);
         }
-        let Some(open) = port.open.as_ref().filter(|o| o.file_id == hdr.file_id) else {
+        let Some(io) = port
+            .open
+            .as_ref()
+            .filter(|o| o.file_id == hdr.file_id)
+            .and_then(|o| o.io.clone())
+        else {
             return Ok(fail(&req, NtStatus::INVALID_HANDLE));
         };
-        let io = Arc::clone(&open.io);
         let full = || {
-            vec![SvcMessage::from(
-                req.failure_response(NtStatus::INSUFFICIENT_RESOURCES),
-            )]
+            let s = if io.dead.load(Ordering::Acquire) {
+                status_device_not_connected()
+            } else {
+                NtStatus::INSUFFICIENT_RESOURCES
+            };
+            vec![SvcMessage::from(req.failure_response(s))]
         };
-        let timeouts = lock(&io.state).timeouts;
         let queued = match &req {
             PortIoRequest::Read(r) => io.submit(Cmd::Read {
                 hdr: hdr.clone(),
                 len: usize::try_from(r.length).unwrap_or(usize::MAX),
-                timeouts,
             }),
             PortIoRequest::Write(w) => io.submit(Cmd::Write {
                 hdr: hdr.clone(),
                 data: w.write_data.clone(),
-                timeouts,
             }),
             PortIoRequest::FlushBuffers(_) => io.submit(Cmd::Flush { hdr: hdr.clone() }),
             PortIoRequest::DeviceControl(c) => {
@@ -1457,7 +1660,7 @@ fn queued_ioctl(
                 return Queued::Inline(NtStatus::INVALID_PARAMETER, Vec::new());
             }
             lock(&io.state).wait_mask = mask;
-            sent(io.submit(Cmd::SetMask {
+            sent(io.submit_force(Cmd::SetMask {
                 hdr: hdr.clone(),
                 mask,
             }))
@@ -1467,7 +1670,7 @@ fn queued_ioctl(
             if flags == 0 || flags & !0x0F != 0 {
                 return Queued::Inline(NtStatus::INVALID_PARAMETER, Vec::new());
             }
-            sent(io.submit(Cmd::Purge {
+            sent(io.submit_force(Cmd::Purge {
                 hdr: hdr.clone(),
                 flags,
             }))
@@ -1573,9 +1776,6 @@ fn apply_handflow(fd: RawFd, hf: [u32; 4]) -> NtStatus {
         } else {
             t.c_iflag &= !libc::IXOFF;
         }
-        if flow & 0x08 != 0 {
-            t.c_iflag |= libc::IGNPAR;
-        }
         Ok(())
     });
     if r != NtStatus::SUCCESS {
@@ -1610,7 +1810,7 @@ fn comm_prop() -> Vec<u8> {
         v.extend(x.to_le_bytes());
     }
     v.extend(0x000Fu16.to_le_bytes()); // SettableData 5..8
-    v.extend(0x1D05u16.to_le_bytes()); // StopParity: 1/2 stop, none/odd/even/mark/space
+    v.extend(0x1F07u16.to_le_bytes()); // StopParity: 1/1.5/2 stop, none/odd/even/mark/space
     for x in [4096u32, 4096, 0, 0] {
         v.extend(x.to_le_bytes()); // CurrentTx/Rx, ProvSpec1/2
     }
@@ -1636,8 +1836,18 @@ fn ioctl_inline(
             if !need_in(4) {
                 return small();
             }
-            let Some(speed) = speed_for(u32_at(input, 0)) else {
-                return simple(S::INVALID_PARAMETER);
+            let baud = u32_at(input, 0);
+            let Some(speed) = speed_for(baud) else {
+                // Not a Bxxx constant: ask the driver for an arbitrary rate (TCSETS2 with
+                // BOTHER) where the platform supports it.
+                if baud == 0 || baud > 12_000_000 {
+                    return simple(S::INVALID_PARAMETER);
+                }
+                return simple(match bother::set_speed(fd, baud) {
+                    Ok(()) => S::SUCCESS,
+                    Err(libc::ENOTTY | libc::EINVAL | libc::EOPNOTSUPP) => S::INVALID_PARAMETER,
+                    Err(e) => status_from_errno(e),
+                });
             };
             simple(modify_termios(fd, |t| {
                 // SAFETY: valid termios and speed constant.
@@ -1652,6 +1862,9 @@ fn ioctl_inline(
         PortIoCtlCode::IOCTL_SERIAL_GET_BAUD_RATE => {
             if !need_out(4) {
                 return small();
+            }
+            if let Some(b) = bother::get_speed(fd) {
+                return ok(b.to_le_bytes().to_vec());
             }
             match get_termios(fd) {
                 // SAFETY: valid termios.

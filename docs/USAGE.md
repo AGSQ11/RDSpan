@@ -36,7 +36,7 @@ credentials prompt.
   compositor to allow shortcut inhibition.
 - **Local devices and resources**: Printers, Clipboard. **More** opens:
   - Smart cards (needs `pcscd`)
-  - Ports (serial: not supported)
+  - Ports (serial only): local `/dev/ttyS*` (real UARTs), `ttyUSB*` and `ttyACM*` appear on the remote as `COM1`.. (`ttyS0` is `COM1`). Your user needs access to the device nodes: the `dialout` group (`uucp` on Arch/Fedora), then log in again. ModemManager probes USB serial adapters and can hold them open: stop it or add a udev rule `ENV{ID_MM_DEVICE_IGNORE}="1"` for the adapter. To choose ports yourself add `rdspan serialports:s:/dev/ttyUSB0=COM3;/dev/ttyS1=COM1` to the `.rdp` file (an RDSpan key; mstsc has none). Parallel ports are not supported.
   - Drives: pick folders or mounts to share. Symlinks inside a share are not followed.
   - Video capture devices (not supported)
   - USB devices (build with feature `usb`)

@@ -141,7 +141,6 @@ fn codec_name(c: Codec1Type) -> &'static str {
         Codec1Type::Alpha => "Alpha",
         Codec1Type::Avc444 => "AVC444",
         Codec1Type::Avc444v2 => "AVC444v2",
-        _ => "other",
     }
 }
 

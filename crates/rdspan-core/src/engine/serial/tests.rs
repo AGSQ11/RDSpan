@@ -384,8 +384,9 @@ fn discovery_limit_and_no_dev() {
 
 #[test]
 fn override_list_parsing() {
-    let got = parse_override(
-        "/dev/ttyUSB0=COM3; /dev/ttyS1 = com1 ,rel/path=COM9;/dev/x=bad:name;/dev/ttyUSB0=COM4;/dev/y=COM3;junk;/dev/z=",
+    let got = parse_override_with(
+        "/dev/ttyUSB0=COM3; /dev/ttyS1 = com1 ,rel/path=COM9;/dev/x=bad:name;/dev/ttyUSB0=COM4;/dev/y=COM3;junk;/dev/z=;/dev/../etc/passwd=COM5",
+        &|_| true,
     );
     assert_eq!(
         got,
@@ -401,6 +402,37 @@ fn override_list_parsing() {
         ]
     );
     assert!(discover(Some("")).is_empty());
+}
+
+#[test]
+fn override_requires_existing_character_devices() {
+    let root = tmp("ovr");
+    let file = root.join("regular");
+    std::fs::write(&file, b"").expect("file");
+    let link = root.join("link");
+    std::os::unix::fs::symlink("/dev/null", &link).expect("symlink");
+    let text = format!(
+        "/dev/null=COM1;{}=COM2;{}=COM3;/nonexistent/tty=COM4",
+        file.display(),
+        link.display()
+    );
+    let got = parse_override(&text);
+    let names: Vec<&str> = got.iter().map(|p| p.name.as_str()).collect();
+    assert_eq!(
+        names,
+        ["COM1", "COM3"],
+        "regular files and missing nodes are dropped"
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn huge_tty_numbers_do_not_overflow() {
+    let got = assign_names(
+        &[(u32::MAX, PathBuf::from("/dev/ttyS4294967295"))],
+        Vec::new(),
+    );
+    assert_eq!(got.len(), 1);
 }
 
 #[test]
@@ -509,10 +541,8 @@ fn baud_and_line_control_reach_termios() {
     let g = r.ioctl(GET_BAUD, &[], 4);
     assert_eq!(g.u32_at(0), 4);
     assert_eq!(u32::from_le_bytes(g.data().try_into().expect("4")), 19200);
-    assert_eq!(
-        r.ioctl(SET_BAUD, &le(&[12345]), 0).status,
-        INVALID_PARAMETER
-    );
+    assert_eq!(r.ioctl(SET_BAUD, &le(&[0]), 0).status, INVALID_PARAMETER);
+    assert_eq!(r.ioctl(SET_BAUD, &le(&[19200]), 0).status, SUCCESS);
     assert_eq!(
         r.ioctl(SET_BAUD, &[1, 2], 0).status,
         0xC000_0023,
@@ -600,8 +630,8 @@ fn timeouts_roundtrip_and_validation() {
     let g = r.ioctl(GET_TIMEOUTS, &[], 20);
     assert_eq!(
         g.data(),
-        le(&[0; 5]).as_slice(),
-        "Windows default is all zero"
+        le(&[200, 0, 5000, 0, 60_000]).as_slice(),
+        "mstsc defaults"
     );
     r.timeouts([1, 2, 3, 4, 5]);
     assert_eq!(
@@ -754,7 +784,11 @@ fn read_timeouts_follow_windows_semantics() {
     } else {
         imm[0].clone()
     };
-    assert_eq!((x.status, x.data().len()), (TIMEOUT, 0));
+    assert_eq!(
+        (x.status, x.data().len()),
+        (SUCCESS, 0),
+        "immediate mode succeeds even with nothing buffered"
+    );
     assert!(t0.elapsed() < Duration::from_millis(500));
     r.master_write(b"xy");
     std::thread::sleep(Duration::from_millis(20));
@@ -787,12 +821,12 @@ fn read_timeouts_follow_windows_semantics() {
     assert_eq!(x.status, TIMEOUT);
     assert!(t0.elapsed() >= Duration::from_millis(70));
 
-    // Partial data at expiry is a success with what arrived.
+    // Partial data at timer expiry is STATUS_TIMEOUT with the bytes (serial.sys).
     r.timeouts([0, 0, 200, 0, 0]);
     let (cid, _) = r.read_raw(10);
     r.master_write(b"abc");
     let x = r.await_cid(cid);
-    assert_eq!((x.status, x.data()), (SUCCESS, &b"abc"[..]));
+    assert_eq!((x.status, x.data()), (TIMEOUT, &b"abc"[..]));
 
     // Interval timeout: complete 80 ms after the last byte, long before the total.
     r.timeouts([80, 0, 5000, 0, 0]);
@@ -801,7 +835,7 @@ fn read_timeouts_follow_windows_semantics() {
     r.assert_pending(100);
     r.master_write(b"q");
     let x = r.await_cid(cid);
-    assert_eq!((x.status, x.data()), (SUCCESS, &b"q"[..]));
+    assert_eq!((x.status, x.data()), (TIMEOUT, &b"q"[..]));
     assert!(t0.elapsed() < Duration::from_secs(3));
 
     // MAXULONG, MAXULONG, 100: first byte (or the constant), no waiting for the rest.
@@ -977,7 +1011,7 @@ fn purge_clears_input_and_aborts_pending() {
     };
     assert_eq!(
         (x.status, x.data().len()),
-        (TIMEOUT, 0),
+        (SUCCESS, 0),
         "the stale bytes are gone"
     );
 
@@ -1101,5 +1135,133 @@ fn device_hangup_fails_reads_without_spinning() {
     let x = r.await_cid(rd);
     assert_ne!(x.status, SUCCESS);
     assert_eq!(x.data().len(), 0);
+    r.close();
+}
+
+#[test]
+fn fresh_port_has_mstsc_defaults() {
+    let mut r = Rig::new();
+    r.open();
+    let t = r.slave_termios();
+    // SAFETY: valid termios.
+    assert_eq!(unsafe { libc::cfgetospeed(&raw const t) }, libc::B9600);
+    assert_eq!(unsafe { libc::cfgetispeed(&raw const t) }, libc::B9600);
+    assert_eq!(t.c_cflag & libc::CSTOPB, 0);
+    assert_eq!(
+        r.ioctl(GET_TIMEOUTS, &[], 20).data(),
+        le(&[200, 0, 5000, 0, 60_000]).as_slice()
+    );
+    // The default read: interval 200 ms after the first byte, TIMEOUT with the bytes.
+    let (cid, _) = r.read_raw(10);
+    r.master_write(b"hi");
+    let x = r.await_cid(cid);
+    assert_eq!((x.status, x.data()), (TIMEOUT, &b"hi"[..]));
+    r.close();
+}
+
+#[test]
+fn arbitrary_baud_rate_31250() {
+    let mut r = Rig::new();
+    r.open();
+    let s = r.ioctl(SET_BAUD, &le(&[31250]), 0);
+    if cfg!(any(target_arch = "x86_64", target_arch = "aarch64")) {
+        assert_eq!(s.status, SUCCESS);
+        assert_eq!(r.ioctl(GET_BAUD, &[], 4).data(), le(&[31250]).as_slice());
+        // A table rate afterwards reads back too.
+        assert_eq!(r.ioctl(SET_BAUD, &le(&[9600]), 0).status, SUCCESS);
+        assert_eq!(r.ioctl(GET_BAUD, &[], 4).data(), le(&[9600]).as_slice());
+    } else {
+        assert_eq!(s.status, INVALID_PARAMETER);
+    }
+    assert_eq!(r.ioctl(SET_BAUD, &le(&[0]), 0).status, INVALID_PARAMETER);
+    r.close();
+}
+
+#[test]
+fn hangup_with_only_a_wait_pending_completes_it() {
+    let mut r = Rig::new();
+    r.open();
+    let (cid, imm) = r.ioctl_raw(SET_WAIT_MASK, &le(&[0x1]), 0);
+    if imm.is_empty() {
+        r.await_cid(cid);
+    }
+    let (wait, imm) = r.ioctl_raw(WAIT_ON_MASK, &[], 4);
+    assert!(imm.is_empty());
+    r.assert_pending(60);
+    // Unplug: drop both ends of the pty (the backend keeps only its slave descriptor).
+    let (m, s, _) = open_pty();
+    r.master = m;
+    r.slave_keep = s;
+    let t0 = Instant::now();
+    let x = r.await_cid(wait);
+    assert_eq!(x.status, 0xC000_009D, "STATUS_DEVICE_NOT_CONNECTED");
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    // A new wait fails the same way.
+    let (w2, imm) = r.ioctl_raw(WAIT_ON_MASK, &[], 4);
+    let x = if imm.is_empty() {
+        r.await_cid(w2)
+    } else {
+        imm[0].clone()
+    };
+    assert_eq!(x.status, 0xC000_009D);
+    r.close();
+}
+
+#[test]
+fn purge_and_close_keep_partial_read_data() {
+    let mut r = Rig::new();
+    r.open();
+    r.timeouts([0; 5]);
+    r.master_write(b"ab");
+    let (rd, imm) = r.read_raw(8);
+    assert!(imm.is_empty());
+    r.assert_pending(60);
+    let (pc, _) = r.ioctl_raw(PURGE, &le(&[0x02]), 0);
+    let x = r.await_cid(rd);
+    assert_eq!((x.status, x.data()), (CANCELLED, &b"ab"[..]));
+    assert_eq!(r.await_cid(pc).status, SUCCESS);
+    r.close();
+}
+
+#[test]
+fn purge_bypasses_the_pending_cap() {
+    let mut r = Rig::new();
+    r.open();
+    r.timeouts([0; 5]);
+    for _ in 0..MAX_PENDING {
+        let (_, imm) = r.read_raw(1);
+        assert!(imm.is_empty());
+    }
+    let (pc, imm) = r.ioctl_raw(PURGE, &le(&[0x02]), 0);
+    assert!(imm.is_empty(), "queued, not refused");
+    let end = Instant::now() + Duration::from_secs(5);
+    let mut seen = 0;
+    while seen < MAX_PENDING + 1 {
+        seen += r.be.poll_deferred().len();
+        assert!(Instant::now() < end);
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = pc;
+    r.close();
+}
+
+#[test]
+fn timeouts_are_read_when_the_request_starts() {
+    let mut r = Rig::new();
+    r.open();
+    r.timeouts([0; 5]);
+    let (a, _) = r.read_raw(1); // blocks forever with the zero timeouts
+    let (b, _) = r.read_raw(1); // queued behind it
+    r.assert_pending(40);
+    r.timeouts([u32::MAX, 0, 0, 0, 0]); // changes what `b` will use once it starts
+    r.master_write(b"x");
+    let x = r.await_cid(a);
+    assert_eq!((x.status, x.data()), (SUCCESS, &b"x"[..]));
+    let y = r.await_cid(b);
+    assert_eq!(
+        (y.status, y.data().len()),
+        (SUCCESS, 0),
+        "immediate mode from the new timeouts"
+    );
     r.close();
 }

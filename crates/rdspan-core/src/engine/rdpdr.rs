@@ -1342,8 +1342,7 @@ pub struct RdpdrPlan {
     mounts: Vec<MountEntry>,
 }
 
-/// Settings key holding the explicit serial port list (`path=COMn;...`); the colon form
-/// is accepted for programmatic settings.
+/// Settings key holding the explicit serial port list (`path=COMn;...`).
 pub const SERIAL_PORTS_KEY: &str = "rdspan serialports";
 
 fn prepare_blocking(
@@ -1394,7 +1393,6 @@ pub async fn prepare(settings: &crate::settings::ConnectionSettings) -> RdpdrPla
         settings
             .extra
             .get::<&str>(SERIAL_PORTS_KEY)
-            .or_else(|| settings.extra.get::<&str>("rdspan:serialports"))
             .map(str::to_owned)
     });
     if matches!(drives, RedirectDrives::None) && !printers && !scard && ports.is_none() {
