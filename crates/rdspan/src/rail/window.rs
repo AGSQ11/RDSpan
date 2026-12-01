@@ -5,6 +5,10 @@
 //! Pointer and keyboard events are translated to desktop coordinates and sent through the
 //! normal [`EngineCommand`] path; window management (activate, minimize, maximize, close,
 //! move, resize) goes out as [`RailCommand`]s.
+//!
+//! Passive windows (menus, tooltips, `WS_EX_NOACTIVATE`; see [`geom::is_passive`]) never
+//! take keyboard focus and never report activation, so opening a menu does not make the
+//! server believe the application lost focus.
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
@@ -15,33 +19,96 @@ use gtk4 as gtk;
 use gtk4::cairo;
 use gtk4::gdk;
 use gtk4::glib;
+use gtk4::graphene;
 use gtk4::prelude::*;
 use rdspan_core::engine::rail::{
-    RailCommand, RailIcon, RailMoveType, RailRect, RailShowState, RailSurfaceUpdate,
-    RailSysCommand, RailWindow,
+    RailCommand, RailIcon, RailMoveType, RailShowState, RailSurfaceUpdate, RailSysCommand,
+    RailWindow,
 };
 use rdspan_core::engine::{EngineCommand, MouseButton};
 use tokio::sync::mpsc::UnboundedSender;
 
 use super::fb::Framebuffer;
 use super::geom::{self, Decorations};
-use super::x11;
+use super::x11::{self, WindowKind};
 
-/// Quiet period before a local resize is reported to the server.
-const RESIZE_DEBOUNCE: Duration = Duration::from_millis(200);
 /// Poll interval while a local move is in progress.
 const MOVE_POLL: Duration = Duration::from_millis(60);
-/// Resizes this soon after creation are the initial layout, not user actions.
+/// Interval of the geometry watcher (window manager moves, user resizes).
+const GEOMETRY_POLL: Duration = Duration::from_millis(300);
+/// Geometry changes this soon after creation are the initial layout, not user actions.
 const SETTLE_TIME: Duration = Duration::from_millis(800);
+/// Window managers park minimized windows at huge negative coordinates.
+const PARKED: i32 = -30000;
 
-fn send(tx: &UnboundedSender<EngineCommand>, cmd: EngineCommand) {
-    if tx.send(cmd).is_err() {
-        tracing::debug!("engine command channel closed");
+/// Pixels of one remote window delivered by the graphics pipeline. Owned by the manager so
+/// updates arriving before the local window exists are kept.
+pub type Pixels = Rc<RefCell<Option<cairo::ImageSurface>>>;
+
+/// Paint a window-surface update into `pixels`. Returns `false` when it was rejected.
+/// The bitmap is only reallocated when the window size changes.
+pub fn update_pixels(pixels: &Pixels, u: &RailSurfaceUpdate) -> bool {
+    let (w, h) = (i32::from(u.width), i32::from(u.height));
+    if w <= 0 || h <= 0 {
+        return false;
     }
+    let mut slot = pixels.borrow_mut();
+    if slot
+        .as_ref()
+        .is_none_or(|s| s.width() != w || s.height() != h)
+    {
+        match cairo::ImageSurface::create(cairo::Format::ARgb32, w, h) {
+            Ok(s) => *slot = Some(s),
+            Err(e) => {
+                tracing::warn!(?e, w, h, "cannot allocate window surface");
+                return false;
+            }
+        }
+    }
+    let Some(s) = slot.as_mut() else {
+        return false;
+    };
+    let stride = s.stride() as usize;
+    let r = u.region;
+    let (rw, rh) = (r.width().max(0) as usize, r.height().max(0) as usize);
+    if r.left < 0 || r.top < 0 || r.right > w || r.bottom > h || u.rgba.len() < rw * rh * 4 {
+        tracing::warn!(?r, "window surface update out of bounds");
+        return false;
+    }
+    let Ok(mut data) = s.data() else {
+        return false;
+    };
+    for row in 0..rh {
+        for col in 0..rw {
+            let src = (row * rw + col) * 4;
+            let (rr, gg, bb, aa) = (
+                u32::from(u.rgba[src]),
+                u32::from(u.rgba[src + 1]),
+                u32::from(u.rgba[src + 2]),
+                u32::from(u.rgba[src + 3]),
+            );
+            // cairo ARGB32 is premultiplied, native-endian (BGRA bytes on LE).
+            let pm = |c: u32| ((c * aa + 127) / 255) as u8;
+            let dst = (r.top as usize + row) * stride + (r.left as usize + col) * 4;
+            data[dst] = pm(bb);
+            data[dst + 1] = pm(gg);
+            data[dst + 2] = pm(rr);
+            data[dst + 3] = aa as u8;
+        }
+    }
+    true
 }
 
-fn rail(tx: &UnboundedSender<EngineCommand>, cmd: RailCommand) {
-    send(tx, EngineCommand::Rail(cmd));
+fn send(tx: &UnboundedSender<EngineCommand>, cmd: EngineCommand) -> bool {
+    let ok = tx.send(cmd).is_ok();
+    if !ok {
+        tracing::debug!("engine command channel closed");
+    }
+    ok
+}
+
+fn rail(tx: &UnboundedSender<EngineCommand>, cmd: RailCommand) -> bool {
+    send(tx, EngineCommand::Rail(cmd))
 }
 
 /// Last button press on a window, needed to start a compositor-driven move or resize.
@@ -87,19 +154,28 @@ struct Shared {
     /// Height of the local title bar, added to the content height for the window size.
     chrome_h: i32,
     /// Window pixels delivered by the graphics pipeline (preferred over the desktop).
-    surface: RefCell<Option<cairo::ImageSurface>>,
+    pixels: Pixels,
     press: RefCell<Option<Press>>,
     pointer: Cell<(f64, f64)>,
-    /// Content geometry last requested from the toolkit: x, y, width, height.
+    /// Content geometry last requested from or reported by the toolkit: x, y, width, height.
     applied: Cell<(i32, i32, i32, i32)>,
+    /// Geometry seen once by the watcher, reported when it is seen again unchanged.
+    pending_geo: Cell<Option<(i32, i32, i32, i32)>>,
     /// Show state the local window is known to be in (server driven or reported).
     local_state: Cell<RailShowState>,
     created: Instant,
-    resize_gen: Cell<u32>,
     moving: Cell<bool>,
+    move_kind: Cell<Option<RailMoveType>>,
+    move_device: RefCell<Option<gdk::Device>>,
     keys: RefCell<HashMap<u32, EngineCommand>>,
     buttons: RefCell<HashSet<u32>>,
     wheel: Cell<(f64, f64)>,
+}
+
+impl Shared {
+    fn passive(&self) -> bool {
+        geom::is_passive(&self.info.borrow())
+    }
 }
 
 /// A local window for one remote window.
@@ -111,17 +187,21 @@ pub struct RailWin {
 }
 
 impl RailWin {
-    /// Create (and show, unless hidden) the local window for `info`.
+    /// Create (and show, unless hidden) the local window for `info`. `windows_server` is
+    /// `true` when the server used HandshakeEx (a Windows server, which draws its own frames).
     pub fn new(
         app: &gtk::Application,
         info: &RailWindow,
         fb: &Framebuffer,
+        pixels: Pixels,
         commands: &UnboundedSender<EngineCommand>,
         mode: Decorations,
+        windows_server: bool,
         owner: Option<&gtk::Window>,
     ) -> Rc<Self> {
-        let local_frame = geom::local_decorations(info, mode);
+        let local_frame = geom::local_decorations(info, mode, windows_server);
         let content = geom::content_rect(info, local_frame);
+        let passive = geom::is_passive(info);
         let window = gtk::Window::builder()
             .application(app)
             .decorated(local_frame)
@@ -140,8 +220,12 @@ impl RailWin {
         let area = gtk::DrawingArea::new();
         area.set_hexpand(true);
         area.set_vexpand(true);
-        area.set_focusable(true);
+        area.set_focusable(!passive);
         window.set_child(Some(&area));
+        if passive {
+            window.set_focus_on_click(false);
+            window.set_focusable(false);
+        }
         let mut header_icon = None;
         let mut chrome_h = 0;
         if local_frame {
@@ -166,14 +250,16 @@ impl RailWin {
             info: RefCell::new(info.clone()),
             local_frame,
             chrome_h,
-            surface: RefCell::new(None),
+            pixels,
             press: RefCell::new(None),
             pointer: Cell::new((0.0, 0.0)),
             applied: Cell::new((content.left, content.top, content.width(), content.height())),
+            pending_geo: Cell::new(None),
             local_state: Cell::new(RailShowState::Normal),
             created: Instant::now(),
-            resize_gen: Cell::new(0),
             moving: Cell::new(false),
+            move_kind: Cell::new(None),
+            move_device: RefCell::new(None),
             keys: RefCell::default(),
             buttons: RefCell::default(),
             wheel: Cell::new((0.0, 0.0)),
@@ -187,8 +273,9 @@ impl RailWin {
         me.install_draw();
         me.install_input();
         me.install_window_signals();
+        me.watch_geometry();
         me.apply_show_state(RailShowState::Hidden, info.show_state, info.cloaked);
-        tracing::debug!(win = %geom::describe(info), local_frame, "RemoteApp window created");
+        tracing::debug!(win = %geom::describe(info), local_frame, passive, chrome_h, "RemoteApp window created");
         me
     }
 
@@ -212,22 +299,35 @@ impl RailWin {
         self.area.set_draw_func(move |_, cr, w, h| {
             let info = sh.info.borrow();
             let content = geom::content_rect(&info, sh.local_frame);
-            cr.set_source_rgb(0.0, 0.0, 0.0);
-            cr.rectangle(0.0, 0.0, f64::from(w), f64::from(h));
-            let _ = cr.fill();
-            if let Some(clip) = geom::clip_rects(&info, content) {
-                for r in &clip {
-                    cr.rectangle(
-                        f64::from(r.left),
-                        f64::from(r.top),
-                        f64::from(r.width()),
-                        f64::from(r.height()),
-                    );
+            match geom::clip_rects(&info, content) {
+                Some(clip) => {
+                    // Outside the visible region the window is transparent.
+                    cr.set_operator(cairo::Operator::Clear);
+                    let _ = cr.paint();
+                    cr.set_operator(cairo::Operator::Over);
+                    for r in &clip {
+                        cr.rectangle(
+                            f64::from(r.left),
+                            f64::from(r.top),
+                            f64::from(r.width()),
+                            f64::from(r.height()),
+                        );
+                    }
+                    cr.clip();
                 }
-                cr.clip();
+                None => {
+                    cr.set_source_rgb(0.0, 0.0, 0.0);
+                    cr.rectangle(0.0, 0.0, f64::from(w), f64::from(h));
+                    let _ = cr.fill();
+                }
             }
-            if let Some(s) = sh.surface.borrow().as_ref() {
-                if cr.set_source_surface(s, 0.0, 0.0).is_ok() {
+            if let Some(s) = sh.pixels.borrow().as_ref() {
+                // The surface covers the whole window rectangle.
+                let (ox, oy) = (info.rect.left - content.left, info.rect.top - content.top);
+                if cr
+                    .set_source_surface(s, f64::from(ox), f64::from(oy))
+                    .is_ok()
+                {
                     let _ = cr.paint();
                 }
                 return;
@@ -242,6 +342,28 @@ impl RailWin {
                 }
             });
         });
+    }
+
+    /// Pointer position as desktop coordinates.
+    fn pointer_desktop(&self) -> (u16, u16) {
+        let sh = &self.shared;
+        let content = geom::content_rect(&sh.info.borrow(), sh.local_frame);
+        let local = sh
+            .move_device
+            .borrow()
+            .as_ref()
+            .and_then(|d| {
+                let (surface, x, y) = d.surface_at_position();
+                (surface? == self.window.surface()?).then_some((x, y))
+            })
+            .and_then(|(x, y)| {
+                let p = self
+                    .window
+                    .compute_point(&self.area, &graphene::Point::new(x as f32, y as f32))?;
+                Some((f64::from(p.x()), f64::from(p.y())))
+            })
+            .unwrap_or_else(|| sh.pointer.get());
+        geom::to_desktop(content, local.0, local.1)
     }
 
     fn install_input(&self) {
@@ -282,10 +404,12 @@ impl RailWin {
                     return glib::Propagation::Proceed;
                 };
                 if !pressed && !sh.buttons.borrow_mut().remove(&button) {
-                    return glib::Propagation::Stop;
+                    return glib::Propagation::Stop; // already released (grab broken)
                 }
                 if pressed {
-                    area.grab_focus();
+                    if !sh.passive() {
+                        area.grab_focus();
+                    }
                     sh.buttons.borrow_mut().insert(button);
                     if let (Some(device), Some((x, y))) = (event.device(), event.position()) {
                         *sh.press.borrow_mut() = Some(Press {
@@ -358,16 +482,18 @@ impl RailWin {
                 match pressed {
                     Some(EngineCommand::Key {
                         scancode, extended, ..
-                    }) => send(
-                        &sh.commands,
-                        EngineCommand::Key {
-                            scancode,
-                            extended,
-                            pressed: false,
-                        },
-                    ),
+                    }) => {
+                        send(
+                            &sh.commands,
+                            EngineCommand::Key {
+                                scancode,
+                                extended,
+                                pressed: false,
+                            },
+                        );
+                    }
                     Some(EngineCommand::Unicode { ch, .. }) => {
-                        send(&sh.commands, EngineCommand::Unicode { ch, pressed: false })
+                        send(&sh.commands, EngineCommand::Unicode { ch, pressed: false });
                     }
                     _ => {}
                 }
@@ -378,24 +504,32 @@ impl RailWin {
 
     fn install_window_signals(&self) {
         let sh = &self.shared;
-        // Close: ask the server to close its window; ours goes when the server deletes it.
+        // Close: ask the server to close its window; ours goes when the server deletes it,
+        // or right away when the connection is gone.
         {
             let sh = sh.clone();
             self.window.connect_close_request(move |_| {
-                rail(
+                let sent = rail(
                     &sh.commands,
                     RailCommand::SysCommand {
                         window_id: sh.id,
                         command: RailSysCommand::Close,
                     },
                 );
-                glib::Propagation::Stop
+                if sent {
+                    glib::Propagation::Stop
+                } else {
+                    glib::Propagation::Proceed
+                }
             });
         }
-        // Focus.
+        // Focus. Passive windows never report activation.
         {
             let sh = sh.clone();
             self.window.connect_is_active_notify(move |w| {
+                if sh.passive() {
+                    return;
+                }
                 let enabled = w.is_active();
                 rail(
                     &sh.commands,
@@ -422,10 +556,25 @@ impl RailWin {
                 }
             });
         }
-        // Minimize / maximize / restore by the user (window manager or CSD buttons).
+        // Realize: window type and taskbar hints (before map), input region, state tracking.
         {
             let sh = sh.clone();
+            let me = self.weak_parts();
             self.window.connect_realize(move |w| {
+                let info = sh.info.borrow().clone();
+                let kind = if info.is_no_activate() && info.is_tool_window() {
+                    WindowKind::Tooltip
+                } else if info.is_popup_without_caption() {
+                    WindowKind::PopupMenu
+                } else if info.is_tool_window() {
+                    WindowKind::Utility
+                } else {
+                    WindowKind::Normal
+                };
+                x11::set_hints(w, kind, !info.wants_taskbar_entry());
+                if let Some((win, area)) = me.upgrade_parts() {
+                    update_region(&sh, &win, &area);
+                }
                 let Some(surface) = w.surface() else { return };
                 let sh = sh.clone();
                 surface.connect_notify_local(Some("state"), move |s, _| {
@@ -462,50 +611,99 @@ impl RailWin {
         {
             let sh = sh.clone();
             self.window.connect_map(move |w| {
-                let (x, y, cw, ch) = sh.applied.get();
-                place(w, sh.local_frame, sh.chrome_h, x, y, cw, ch);
+                if sh.local_state.get() == RailShowState::Normal {
+                    let (x, y, cw, ch) = sh.applied.get();
+                    place(w, sh.local_frame, sh.chrome_h, x, y, cw, ch);
+                }
                 // Window managers may place the window after mapping; assert once more.
                 let w = w.clone();
                 let sh = sh.clone();
                 glib::timeout_add_local_once(Duration::from_millis(120), move || {
-                    let (x, y, cw, ch) = sh.applied.get();
-                    place(&w, sh.local_frame, sh.chrome_h, x, y, cw, ch);
+                    if sh.local_state.get() == RailShowState::Normal {
+                        let (x, y, cw, ch) = sh.applied.get();
+                        place(&w, sh.local_frame, sh.chrome_h, x, y, cw, ch);
+                    }
                 });
             });
         }
-        // Local resize by the user: report to the server (debounced).
+        // Keep the input region in step with the size.
         {
             let sh = sh.clone();
             let window = self.window.clone();
-            self.area.connect_resize(move |_, w, h| {
-                if sh.created.elapsed() < SETTLE_TIME || sh.moving.get() {
-                    return;
-                }
-                let (ax, ay, aw, ah) = sh.applied.get();
-                if (aw, ah) == (w, h) {
-                    return;
-                }
-                let token = sh.resize_gen.get().wrapping_add(1);
-                sh.resize_gen.set(token);
-                let sh = sh.clone();
-                let window = window.clone();
-                glib::timeout_add_local_once(RESIZE_DEBOUNCE, move || {
-                    if sh.resize_gen.get() != token {
-                        return;
-                    }
-                    let (x, y) = x11::position(&window).unwrap_or((ax, ay));
-                    sh.applied.set((x, y, w, h));
-                    let rect = geom::server_rect_for(&sh.info.borrow(), sh.local_frame, x, y, w, h);
-                    rail(
-                        &sh.commands,
-                        RailCommand::WindowMove {
-                            window_id: sh.id,
-                            rect,
-                        },
-                    );
-                });
+            self.area.connect_resize(move |a, _, _| {
+                update_region(&sh, &window, a);
             });
         }
+    }
+
+    fn weak_parts(&self) -> WeakParts {
+        WeakParts {
+            window: self.window.downgrade(),
+            area: self.area.downgrade(),
+        }
+    }
+
+    /// Content geometry (x, y, width, height) in desktop pixels as the toolkit has it now:
+    /// the origin of the drawing area, not of the X window, so the title bar and borders do
+    /// not skew it.
+    fn content_geometry(&self) -> Option<(i32, i32, i32, i32)> {
+        let (px, py) = x11::position(&self.window)?;
+        let p = self
+            .area
+            .compute_point(&self.window, &graphene::Point::new(0.0, 0.0))?;
+        Some((
+            px + p.x().round() as i32,
+            py + p.y().round() as i32,
+            self.area.width(),
+            self.area.height(),
+        ))
+    }
+
+    /// Report window manager and user driven position or size changes to the server: a
+    /// changed geometry is sent once it has been seen unchanged on two polls.
+    fn watch_geometry(self: &Rc<Self>) {
+        let me = Rc::downgrade(self);
+        glib::timeout_add_local(GEOMETRY_POLL, move || {
+            let Some(me) = me.upgrade() else {
+                return glib::ControlFlow::Break;
+            };
+            let sh = &me.shared;
+            if !me.window.is_visible()
+                || sh.moving.get()
+                || sh.created.elapsed() < SETTLE_TIME
+                || sh.local_state.get() != RailShowState::Normal
+                || me.area.width() <= 1
+            {
+                sh.pending_geo.set(None);
+                return glib::ControlFlow::Continue;
+            }
+            let (ax, ay, _, _) = sh.applied.get();
+            let geo = me
+                .content_geometry()
+                .unwrap_or((ax, ay, me.area.width(), me.area.height()));
+            if geo == sh.applied.get() {
+                sh.pending_geo.set(None);
+            } else if sh.pending_geo.get() == Some(geo) {
+                sh.pending_geo.set(None);
+                sh.applied.set(geo);
+                me.report_geometry(geo);
+            } else {
+                sh.pending_geo.set(Some(geo));
+            }
+            glib::ControlFlow::Continue
+        });
+    }
+
+    fn report_geometry(&self, (x, y, w, h): (i32, i32, i32, i32)) {
+        let sh = &self.shared;
+        let rect = geom::server_rect_for(&sh.info.borrow(), sh.local_frame, x, y, w, h);
+        rail(
+            &sh.commands,
+            RailCommand::WindowMove {
+                window_id: sh.id,
+                rect,
+            },
+        );
     }
 
     /// Apply a new server snapshot.
@@ -519,8 +717,15 @@ impl RailWin {
             self.window.set_transient_for(owner);
         }
         let want = (content.left, content.top, content.width(), content.height());
-        if want != self.shared.applied.get() {
+        // Minimized or maximized windows keep their local geometry; the server rectangle
+        // of a minimized window is a parking position.
+        let placeable = new.show_state == RailShowState::Normal
+            && self.shared.local_state.get() == RailShowState::Normal
+            && content.left > PARKED
+            && content.top > PARKED;
+        if want != self.shared.applied.get() && placeable {
             self.shared.applied.set(want);
+            self.shared.pending_geo.set(None);
             if want.2 > 0 && want.3 > 0 {
                 place(
                     &self.window,
@@ -536,6 +741,7 @@ impl RailWin {
         if old.show_state != new.show_state || old.cloaked != new.cloaked {
             self.apply_show_state(old.show_state, new.show_state, new.cloaked);
         }
+        update_region(&self.shared, &self.window, &self.area);
         self.area.queue_draw();
     }
 
@@ -576,8 +782,11 @@ impl RailWin {
         self.apply_show_state(RailShowState::Hidden, state, cloaked);
     }
 
-    /// Bring to the front and give focus.
+    /// Bring to the front and give focus (never for passive windows).
     pub fn present(&self) {
+        if self.shared.passive() {
+            return;
+        }
         if self.window.is_visible() && !self.window.is_active() {
             self.window.present();
         }
@@ -597,7 +806,7 @@ impl RailWin {
 
     /// Redraw if a desktop rectangle overlaps this window's content.
     pub fn damage(&self, x: i32, y: i32, w: i32, h: i32) {
-        if self.shared.surface.borrow().is_some() {
+        if self.shared.pixels.borrow().is_some() {
             return;
         }
         let c = geom::content_rect(&self.shared.info.borrow(), self.shared.local_frame);
@@ -629,65 +838,22 @@ impl RailWin {
         }
     }
 
-    /// Paint pixels from a mapped graphics surface into the window's own bitmap.
-    pub fn set_window_pixels(&self, u: &RailSurfaceUpdate) {
-        let (w, h) = (i32::from(u.width), i32::from(u.height));
-        if w <= 0 || h <= 0 {
-            return;
-        }
-        let mut slot = self.shared.surface.borrow_mut();
-        let need_new = slot
-            .as_ref()
-            .is_none_or(|s| s.width() != w || s.height() != h);
-        if need_new {
-            match cairo::ImageSurface::create(cairo::Format::ARgb32, w, h) {
-                Ok(s) => *slot = Some(s),
-                Err(e) => {
-                    tracing::warn!(?e, w, h, "cannot allocate window surface");
-                    return;
-                }
-            }
-        }
-        let Some(s) = slot.as_mut() else { return };
-        let stride = s.stride() as usize;
-        let r = u.region;
-        let (rw, rh) = (r.width().max(0) as usize, r.height().max(0) as usize);
-        if r.left < 0 || r.top < 0 || r.right > w || r.bottom > h || u.rgba.len() < rw * rh * 4 {
-            tracing::warn!(?r, "window surface update out of bounds");
-            return;
-        }
-        if let Ok(mut data) = s.data() {
-            for row in 0..rh {
-                for col in 0..rw {
-                    let src = (row * rw + col) * 4;
-                    let (rr, gg, bb, aa) = (
-                        u32::from(u.rgba[src]),
-                        u32::from(u.rgba[src + 1]),
-                        u32::from(u.rgba[src + 2]),
-                        u32::from(u.rgba[src + 3]),
-                    );
-                    // cairo ARGB32 is premultiplied, native-endian (BGRA bytes on LE).
-                    let pm = |c: u32| ((c * aa + 127) / 255) as u8;
-                    let dst = (r.top as usize + row) * stride + (r.left as usize + col) * 4;
-                    data[dst] = pm(bb);
-                    data[dst + 1] = pm(gg);
-                    data[dst + 2] = pm(rr);
-                    data[dst + 3] = aa as u8;
-                }
-            }
-        }
-        drop(slot);
-        self.area.queue_draw();
-    }
-
     /// Set the cursor shown over this window.
     pub fn set_cursor(&self, cursor: Option<&gdk::Cursor>) {
         self.area.set_cursor(cursor);
     }
 
     /// Start a compositor-driven move or resize requested by the server
-    /// ([`RailMoveType`]); the final rectangle is reported with a Window Move.
+    /// ([`RailMoveType`]). The end is detected by polling and finished with
+    /// [`Self::end_local_move`]; keyboard moves are not supported (logged).
     pub fn begin_local_move(self: &Rc<Self>, kind: RailMoveType) {
+        if matches!(kind, RailMoveType::KeyMove | RailMoveType::KeySize) {
+            tracing::debug!(
+                ?kind,
+                "keyboard move/size requested by the server (unsupported)"
+            );
+            return;
+        }
         let Some(top) = self
             .window
             .surface()
@@ -710,6 +876,8 @@ impl RailWin {
             }
         };
         self.shared.moving.set(true);
+        self.shared.move_kind.set(Some(kind));
+        *self.shared.move_device.borrow_mut() = Some(device.clone());
         match geom::surface_edge(kind) {
             None => top.begin_move(&device, button as i32, x, y, time),
             Some(edge) => top.begin_resize(edge, Some(&device), button as i32, x, y, time),
@@ -717,7 +885,40 @@ impl RailWin {
         self.watch_move_end(device);
     }
 
-    /// Poll until the pointer button is up and the window rests, then send Window Move.
+    /// Finish a server-requested move or resize: the compositor swallowed the button
+    /// release, so replay it to the server (pointer position, then left button up) and drop
+    /// the stale pressed state. Keyboard moves report the final rectangle instead.
+    /// Idempotent; also driven by the server's end-of-move PDU.
+    pub fn end_local_move(&self) {
+        let sh = &self.shared;
+        if !sh.moving.replace(false) {
+            return;
+        }
+        let kind = sh.move_kind.take();
+        if matches!(kind, Some(RailMoveType::KeyMove | RailMoveType::KeySize)) {
+            let (ax, ay, _, _) = sh.applied.get();
+            let geo =
+                self.content_geometry()
+                    .unwrap_or((ax, ay, self.area.width(), self.area.height()));
+            sh.applied.set(geo);
+            self.report_geometry(geo);
+        } else {
+            let (x, y) = self.pointer_desktop();
+            send(&sh.commands, EngineCommand::MouseMove { x, y });
+            send(
+                &sh.commands,
+                EngineCommand::MouseButton {
+                    button: MouseButton::Left,
+                    pressed: false,
+                },
+            );
+            sh.buttons.borrow_mut().remove(&1);
+            // The final geometry is picked up by the geometry watcher.
+        }
+        *sh.move_device.borrow_mut() = None;
+    }
+
+    /// Poll until the pointer button is up and the window rests, then end the move.
     fn watch_move_end(self: &Rc<Self>, device: gdk::Device) {
         let me = Rc::downgrade(self);
         let still = Cell::new(0u32);
@@ -726,14 +927,15 @@ impl RailWin {
             let Some(me) = me.upgrade() else {
                 return glib::ControlFlow::Break;
             };
-            let sh = &me.shared;
+            if !me.shared.moving.get() {
+                return glib::ControlFlow::Break;
+            }
             let buttons_up = !device.modifier_state().intersects(
                 gdk::ModifierType::BUTTON1_MASK
                     | gdk::ModifierType::BUTTON2_MASK
                     | gdk::ModifierType::BUTTON3_MASK,
             );
-            let geo =
-                x11::position(&me.window).map(|(x, y)| (x, y, me.area.width(), me.area.height()));
+            let geo = me.content_geometry();
             if geo == last.get() {
                 still.set(still.get() + 1);
             } else {
@@ -743,20 +945,7 @@ impl RailWin {
             if !(buttons_up && still.get() >= 3) {
                 return glib::ControlFlow::Continue;
             }
-            sh.moving.set(false);
-            if let Some((x, y, w, h)) = geo {
-                sh.applied.set((x, y, w, h));
-                let rect = geom::server_rect_for(&sh.info.borrow(), sh.local_frame, x, y, w, h);
-                rail(
-                    &sh.commands,
-                    RailCommand::WindowMove {
-                        window_id: sh.id,
-                        rect,
-                    },
-                );
-            } else {
-                tracing::debug!("window position unknown (not X11); move not reported");
-            }
+            me.end_local_move();
             glib::ControlFlow::Break
         });
     }
@@ -765,6 +954,44 @@ impl RailWin {
     pub fn destroy(&self) {
         self.window.destroy();
     }
+}
+
+/// Weak references to the widgets of a window, for closures stored on the window itself.
+#[derive(Clone)]
+struct WeakParts {
+    window: glib::WeakRef<gtk::Window>,
+    area: glib::WeakRef<gtk::DrawingArea>,
+}
+
+impl WeakParts {
+    fn upgrade_parts(&self) -> Option<(gtk::Window, gtk::DrawingArea)> {
+        Some((self.window.upgrade()?, self.area.upgrade()?))
+    }
+}
+
+/// Input region for the visible region (free function for use from signal closures).
+fn update_region(sh: &Shared, window: &gtk::Window, area: &gtk::DrawingArea) {
+    if sh.local_frame {
+        return;
+    }
+    let Some(surface) = window.surface() else {
+        return;
+    };
+    let info = sh.info.borrow();
+    let content = geom::content_rect(&info, false);
+    let rects: Vec<cairo::RectangleInt> = match geom::clip_rects(&info, content) {
+        Some(c) => c
+            .iter()
+            .map(|r| cairo::RectangleInt::new(r.left, r.top, r.width(), r.height()))
+            .collect(),
+        None => vec![cairo::RectangleInt::new(
+            0,
+            0,
+            area.width().max(content.width()).max(1),
+            area.height().max(content.height()).max(1),
+        )],
+    };
+    surface.set_input_region(Some(&cairo::Region::create_rectangles(&rects)));
 }
 
 /// Apply content geometry: exact on X11, size only elsewhere.
@@ -776,6 +1003,9 @@ fn place(w: &gtk::Window, local_frame: bool, chrome_h: i32, x: i32, y: i32, cw: 
         // Undecorated: the X window is the content, set both. Framed: size comes from the
         // toolkit (the title bar adds to it), only the position is forced.
         let size = (!local_frame && cw > 0 && ch > 0).then_some((cw as u32, ch as u32));
+        // For framed windows the X window origin is the frame origin, one title bar above
+        // the content.
+        let y = if local_frame { y - chrome_h } else { y };
         x11::move_resize(w, x, y, size);
     } else {
         tracing::trace!("window placement unavailable (not X11)");
@@ -791,9 +1021,4 @@ fn lock_state(display: &gdk::Display) -> (bool, bool, bool) {
         ),
         None => (false, false, false),
     }
-}
-
-/// Rectangle helper for callers.
-pub fn rect_of(r: &RailRect) -> (i32, i32, i32, i32) {
-    (r.left, r.top, r.width(), r.height())
 }

@@ -159,7 +159,16 @@ async fn drive_visible_and_writable_from_server() {
 }
 
 async fn attempt_once() {
-    let share = std::env::temp_dir().join("rdspan_rdpdr_share");
+    // 7 characters: the announced name is its own DOS name, which is what chansrv uses
+    // for the folder under thinclient_drives.
+    let dos = format!(
+        "rdsp{:03x}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos())
+            & 0xfff
+    );
+    let share = std::env::temp_dir().join(&dos);
     let _ = fs::remove_dir_all(&share);
     fs::create_dir_all(&share).expect("create share");
     fs::set_permissions(&share, fs::Permissions::from_mode(0o777)).expect("chmod share");
@@ -177,32 +186,32 @@ async fn attempt_once() {
 
     // chansrv names the folder after the announced drive name.
     let mut found = String::new();
-    let ok = wait_until(Duration::from_secs(10), || {
+    let ok = wait_until(Duration::from_secs(15), || {
         let (_, out) = as_rdptest("ls -1 /home/rdptest/thinclient_drives 2>&1");
         found = out;
-        found.contains("rdspan_rdpdr_share")
+        found.lines().any(|l| l.trim() == dos)
     })
     .await;
     eprintln!("thinclient_drives: {found:?}");
 
     if ok {
-        let (_, p) = as_rdptest("ls -1 /home/rdptest/thinclient_drives/rdspan_rdpdr_share 2>&1");
+        let (_, p) = as_rdptest(&format!("ls -1 /home/rdptest/thinclient_drives/{dos} 2>&1"));
         eprintln!("share listing: {p:?}");
         assert!(
             p.contains("hello_from_client.txt"),
             "client file visible on the server: {p}"
         );
-        let (okc, cat) = as_rdptest(
-            "cat /home/rdptest/thinclient_drives/rdspan_rdpdr_share/hello_from_client.txt 2>&1",
-        );
+        let (okc, cat) = as_rdptest(&format!(
+            "cat /home/rdptest/thinclient_drives/{dos}/hello_from_client.txt 2>&1"
+        ));
         assert!(
             okc && cat.contains("client says hi"),
             "read through the channel: {cat}"
         );
 
-        let (okw, out) = as_rdptest(
-            "echo 'hi from server' > /home/rdptest/thinclient_drives/rdspan_rdpdr_share/from_server.txt 2>&1",
-        );
+        let (okw, out) = as_rdptest(&format!(
+            "echo 'hi from server' > /home/rdptest/thinclient_drives/{dos}/from_server.txt 2>&1"
+        ));
         assert!(okw, "server-side write failed: {out}");
         let landed = wait_until(Duration::from_secs(10), || {
             fs::read_to_string(share.join("from_server.txt"))

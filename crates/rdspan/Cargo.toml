@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["keyring"]
+default = ["keyring", "h264", "smartcard"]
 keyring = ["rdspan-core/keyring"]
 h264 = ["rdspan-core/h264"]
 h264-bundled = ["rdspan-core/h264-bundled"]

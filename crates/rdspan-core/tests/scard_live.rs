@@ -198,7 +198,8 @@ fn live_pcscd_without_readers() {
             readers_size: 0xFFFF_FFFF,
         }),
     );
-    let (status, p) = parts(out.into_iter().next().expect("response"));
+    assert!(out.is_empty(), "ListReaders runs on a worker");
+    let (status, p) = parts(wait_one(&mut be));
     println!(
         "ListReadersW -> io status {status:#x}, return code {:#010x}",
         rc(&p)

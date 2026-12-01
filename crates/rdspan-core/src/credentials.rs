@@ -156,13 +156,9 @@ impl FileCredentialStore {
     }
 
     fn write(&self, data: &FileData) -> Result<(), CredentialError> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            crate::app_state::ensure_private_dir(dir)?;
         }
         let json = serde_json::to_vec_pretty(data)?;
         let mut name = self
@@ -401,7 +397,14 @@ mod tests {
     #[test]
     fn file_store_permissions_and_obfuscation() {
         let path = temp_path("perm");
-        // Pre-existing directory with loose permissions must be tightened.
+        let path = path
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("rdspan")
+            .join("credentials.json");
+        // Pre-existing `rdspan` directory with loose permissions must be tightened.
         fs::create_dir_all(path.parent().unwrap()).unwrap();
         fs::set_permissions(path.parent().unwrap(), fs::Permissions::from_mode(0o755)).unwrap();
         // A stale tmp file must not break saving.

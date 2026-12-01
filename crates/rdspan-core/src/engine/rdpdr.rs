@@ -51,8 +51,8 @@ use ironrdp_pdu::PduResult;
 use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
     DEFAULT_PRINTER_DRIVER_NAME, DeviceControlRequest, DeviceFlushBuffersResponse, DeviceIoRequest,
-    DeviceIoResponse, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse,
-    ServerDriveIoRequest,
+    DeviceIoResponse, FileInformationClassLevel, NtStatus, PrinterIoRequest,
+    ServerDeviceAnnounceResponse, ServerDriveIoRequest,
 };
 use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrPrinter};
@@ -625,6 +625,74 @@ fn path_drive_backend(path: &Path) -> Option<NixRdpdrBackend> {
     }
 }
 
+/// The native backend only answers directory queries in `FileBothDirectoryInformation`,
+/// but xrdp (and Windows) also ask for `FileDirectoryInformation`,
+/// `FileFullDirectoryInformation` and `FileNamesInformation`. Re-encode a successful
+/// both-directory answer into the class the server asked for.
+fn convert_dir_response(
+    msgs: Vec<SvcMessage>,
+    io: &DeviceIoRequest,
+    want: FileInformationClassLevel,
+) -> Vec<SvcMessage> {
+    use ironrdp_core::ReadCursor;
+    use ironrdp_rdpdr::pdu::efs::{
+        ClientDriveQueryDirectoryResponse, FileDirectoryInformation, FileFullDirectoryInformation,
+        FileInformationClass, FileNamesInformation,
+    };
+    msgs.into_iter()
+        .map(|m| {
+            let Ok(bytes) = m.encode_unframed_pdu() else {
+                return m;
+            };
+            // RDPDR header (4) + DeviceId + CompletionId + IoStatus (12), then the body.
+            let ok = bytes.get(12..16) == Some(&[0, 0, 0, 0]);
+            let Some(body) = bytes.get(16..).filter(|_| ok) else {
+                return m;
+            };
+            let mut cur = ReadCursor::new(body);
+            let Ok(resp) = ClientDriveQueryDirectoryResponse::decode_for_class(
+                FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION,
+                DeviceIoResponse::new(io.clone(), NtStatus::SUCCESS),
+                &mut cur,
+            ) else {
+                return m;
+            };
+            let Some(FileInformationClass::BothDirectory(b)) = resp.buffer else {
+                return m;
+            };
+            let converted = if want == FileInformationClassLevel::FILE_DIRECTORY_INFORMATION {
+                FileInformationClass::Directory(FileDirectoryInformation::new(
+                    b.creation_time,
+                    b.last_access_time,
+                    b.last_write_time,
+                    b.change_time,
+                    b.end_of_file,
+                    b.file_attributes,
+                    b.file_name,
+                ))
+            } else if want == FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION {
+                FileInformationClass::FullDirectory(FileFullDirectoryInformation::new(
+                    b.creation_time,
+                    b.last_access_time,
+                    b.last_write_time,
+                    b.change_time,
+                    b.end_of_file,
+                    b.file_attributes,
+                    b.file_name,
+                ))
+            } else {
+                FileInformationClass::Names(FileNamesInformation::new(b.file_name))
+            };
+            SvcMessage::from(RdpdrPdu::ClientDriveQueryDirectoryResponse(
+                ClientDriveQueryDirectoryResponse {
+                    device_io_reply: DeviceIoResponse::new(io.clone(), NtStatus::SUCCESS),
+                    buffer: Some(converted),
+                },
+            ))
+        })
+        .collect()
+}
+
 /// [`RdpdrBackend`] that routes every IRP to the native backend of its device id.
 #[derive(Debug)]
 pub struct DispatchBackend {
@@ -762,7 +830,22 @@ impl RdpdrBackend for DispatchBackend {
         Ok(Vec::new())
     }
 
-    fn handle_drive_io_request(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
+    fn handle_drive_io_request(
+        &mut self,
+        mut req: ServerDriveIoRequest,
+    ) -> PduResult<Vec<SvcMessage>> {
+        // xrdp opens files as "/name"; the protocol separator is `\`. A `/` can never be
+        // part of a Linux file name, so treat it as a separator (`..` is still refused by
+        // the native path parser).
+        match &mut req {
+            ServerDriveIoRequest::ServerCreateDriveRequest(c) if c.path.contains('/') => {
+                c.path = c.path.replace('/', "\\");
+            }
+            ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(q) if q.path.contains('/') => {
+                q.path = q.path.replace('/', "\\");
+            }
+            _ => {}
+        }
         let id = drive_io_device_id(&req);
         // The native backend answers flush with NOT_SUPPORTED, which makes Windows
         // report write errors on FlushFileBuffers; every write is already flushed.
@@ -777,6 +860,23 @@ impl RdpdrBackend for DispatchBackend {
                     ),
                 }),
             )]);
+        }
+        if let ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(q) = &req
+            && let Some(b) = self.drives.get_mut(&id)
+            && [
+                FileInformationClassLevel::FILE_DIRECTORY_INFORMATION,
+                FileInformationClassLevel::FILE_FULL_DIRECTORY_INFORMATION,
+                FileInformationClassLevel::FILE_NAMES_INFORMATION,
+            ]
+            .contains(&q.file_info_class_lvl)
+        {
+            let (io, want) = (q.device_io_request.clone(), q.file_info_class_lvl.clone());
+            let mut q2 = q.clone();
+            q2.file_info_class_lvl = FileInformationClassLevel::FILE_BOTH_DIRECTORY_INFORMATION;
+            let msgs = b.handle_drive_io_request(
+                ServerDriveIoRequest::ServerDriveQueryDirectoryRequest(q2),
+            )?;
+            return Ok(convert_dir_response(msgs, &io, want));
         }
         match self.drives.get_mut(&id) {
             Some(b) => b.handle_drive_io_request(req),
@@ -1700,6 +1800,11 @@ broken line
             assert_ne!(create_status(&mut be, 1, bad), 0, "{bad:?}");
         }
         assert_eq!(create_status(&mut be, 1, "\\f.txt"), 0);
+        assert_eq!(
+            create_status(&mut be, 1, "/f.txt"),
+            0,
+            "xrdp spells paths with /"
+        );
 
         // The root is pinned by descriptor: replacing the path with a symlink to another
         // folder after activation does not redirect the share.

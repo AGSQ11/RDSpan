@@ -314,6 +314,48 @@ fn send(cmds: &UnboundedSender<EngineCommand>, cmd: EngineCommand) {
     }
 }
 
+/// Input state shared by every window of a session (multi monitor sessions have one
+/// window per monitor): key bookkeeping and pointer move throttling.
+pub struct Input {
+    cmds: UnboundedSender<EngineCommand>,
+    cfg: InputConfig,
+    ks: Rc<KeyState>,
+    throttle: Rc<RefCell<MoveThrottle>>,
+    timer_armed: Rc<Cell<bool>>,
+}
+
+impl Input {
+    /// New shared input state sending to `cmds`.
+    pub fn new(cmds: UnboundedSender<EngineCommand>, cfg: InputConfig) -> Rc<Input> {
+        Rc::new(Input {
+            cmds,
+            cfg,
+            ks: Rc::default(),
+            throttle: Rc::new(RefCell::new(MoveThrottle::new(MOVE_INTERVAL))),
+            timer_armed: Rc::new(Cell::new(false)),
+        })
+    }
+
+    /// Install keyboard and mouse controllers on a window and its canvas. Positions are
+    /// mapped by the canvas, so a window showing part of the desktop reports desktop
+    /// coordinates.
+    pub fn install_window(&self, window: &gtk::ApplicationWindow, canvas: &Canvas) {
+        install_keyboard(window, self.cmds.clone(), &self.cfg, self.ks.clone());
+        install_focus(
+            window,
+            self.cmds.clone(),
+            self.cfg.keyboard_hook,
+            self.ks.clone(),
+        );
+        install_mouse(
+            canvas,
+            self.cmds.clone(),
+            self.throttle.clone(),
+            self.timer_armed.clone(),
+        );
+    }
+}
+
 /// Install keyboard and mouse controllers on the window and canvas.
 pub fn install(
     window: &gtk::ApplicationWindow,
@@ -321,19 +363,17 @@ pub fn install(
     cmds: UnboundedSender<EngineCommand>,
     cfg: InputConfig,
 ) {
-    let ks = install_keyboard(window, cmds.clone(), &cfg);
-    install_focus(window, cmds.clone(), cfg.keyboard_hook, ks);
-    install_mouse(canvas, cmds);
+    Input::new(cmds, cfg).install_window(window, canvas);
 }
 
 fn install_keyboard(
     window: &gtk::ApplicationWindow,
     cmds: UnboundedSender<EngineCommand>,
     cfg: &InputConfig,
-) -> Rc<KeyState> {
+    state_rc: Rc<KeyState>,
+) {
     let key = gtk::EventControllerKey::new();
     key.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let state_rc: Rc<KeyState> = Rc::default();
 
     {
         let cmds = cmds.clone();
@@ -389,7 +429,6 @@ fn install_keyboard(
         });
     }
     window.add_controller(key);
-    state_rc
 }
 
 fn lock_state(display: &gdk::Display) -> (bool, bool, bool) {
@@ -479,10 +518,13 @@ struct AutoScroll {
     pointer: Cell<(f64, f64)>,
 }
 
-fn install_mouse(canvas: &Canvas, cmds: UnboundedSender<EngineCommand>) {
+fn install_mouse(
+    canvas: &Canvas,
+    cmds: UnboundedSender<EngineCommand>,
+    throttle: Rc<RefCell<MoveThrottle>>,
+    timer_armed: Rc<Cell<bool>>,
+) {
     let area = canvas.area().clone();
-    let throttle = Rc::new(RefCell::new(MoveThrottle::new(MOVE_INTERVAL)));
-    let timer_armed = Rc::new(Cell::new(false));
 
     // Shared pointer submit: widget coordinates -> remote move, throttled.
     let submit: Rc<dyn Fn(f64, f64)> = {

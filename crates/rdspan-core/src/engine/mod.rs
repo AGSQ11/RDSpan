@@ -40,6 +40,8 @@ pub mod runner;
 #[cfg(feature = "smartcard")]
 pub mod scard;
 pub mod session;
+#[cfg(feature = "usb")]
+pub mod usb;
 
 use crate::settings::{ConnectionSettings, Credentials, MonitorSpec};
 
@@ -291,6 +293,17 @@ pub struct EngineHandle {
 /// (`block_in_place`) while the router task, which delivers the UI's answer, runs on the other.
 /// The engine emits exactly one final [`EngineEvent::Disconnected`].
 pub fn spawn(settings: ConnectionSettings, credentials: Option<Credentials>) -> EngineHandle {
+    spawn_with_monitors(settings, credentials, Vec::new())
+}
+
+/// Like [`spawn`], with the local monitors used for the initial multi monitor layout
+/// (GCC Client Monitor Data; only when `use_multimon` or `span_monitors` is set). The
+/// primary monitor is moved to 0,0 by the engine; other positions stay relative.
+pub fn spawn_with_monitors(
+    settings: ConnectionSettings,
+    credentials: Option<Credentials>,
+    monitors: Vec<MonitorSpec>,
+) -> EngineHandle {
     // rustls cannot pick a provider when both ring and aws-lc-rs are linked (sspi pulls
     // aws-lc-rs); select ring once for the whole process. Fails harmlessly if already set.
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -316,7 +329,7 @@ pub fn spawn(settings: ConnectionSettings, credentials: Option<Credentials>) -> 
             };
             let panic_tx = tx.clone();
             rt.block_on(async move {
-                let task = tokio::spawn(runner::run(settings, credentials, tx, cmd_rx));
+                let task = tokio::spawn(runner::run(settings, credentials, tx, cmd_rx, monitors));
                 if let Err(e) = task.await {
                     let _ = panic_tx
                         .send(EngineEvent::Disconnected(DisconnectReason::Error(format!(

@@ -72,6 +72,8 @@ pub struct EngineContext {
     pub egfx: bool,
     /// Devices to redirect over RDPDR, discovered by `rdpdr::prepare` before connecting.
     pub(crate) rdpdr: Arc<super::rdpdr::RdpdrPlan>,
+    /// Local monitors for the initial multi monitor layout (empty: single monitor).
+    pub monitors: Arc<Vec<crate::settings::MonitorSpec>>,
 }
 
 impl EngineContext {
@@ -104,6 +106,8 @@ pub fn attach_dynamic_channels(drdynvc: &mut DrdynvcClient, ctx: &EngineContext)
         ));
     }
     super::audio::attach_dynamic(drdynvc, ctx); // AUDIO_PLAYBACK_DVC(+lossy), AUDIO_INPUT
+    #[cfg(feature = "usb")]
+    super::usb::attach(drdynvc, ctx); // URBDRC (USB redirection)
 }
 
 /// Hook point: add static virtual channels (cliprdr, rdpdr, rdpsnd) to `connector`.

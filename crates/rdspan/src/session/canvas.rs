@@ -13,6 +13,8 @@ use gtk4::gdk;
 use gtk4::prelude::*;
 use rdspan_core::engine::{FrameUpdate, PointerEvent};
 
+use super::monitors::{Rect, clamp_view};
+
 /// Zoom levels offered by the zoom menu, in percent.
 pub const ZOOM_LEVELS: [u32; 8] = [100, 125, 150, 175, 200, 250, 300, 400];
 
@@ -94,6 +96,16 @@ pub fn widget_to_remote(t: &Transform, x: f64, y: f64, desk_w: u32, desk_h: u32)
     (conv(x, t.off_x, desk_w), conv(y, t.off_y, desk_h))
 }
 
+/// Like [`widget_to_remote`] for a window that shows only `view` of the desktop: the
+/// result is in desktop coordinates, clamped to the view.
+pub fn widget_to_remote_in_view(t: &Transform, x: f64, y: f64, view: Rect) -> (u16, u16) {
+    let (px, py) = widget_to_remote(t, x, y, view.w, view.h);
+    (
+        (view.x.max(0) as u32 + u32::from(px)).min(u32::from(u16::MAX)) as u16,
+        (view.y.max(0) as u32 + u32::from(py)).min(u32::from(u16::MAX)) as u16,
+    )
+}
+
 /// Size of the dynamic resolution request for a viewport (logical units):
 /// device pixels divided by zoom, width forced even, clamped to 200..=8192.
 pub fn dynamic_resize_request(
@@ -154,12 +166,34 @@ pub fn apply_update(
     Ok(())
 }
 
-struct State {
+/// The remote framebuffer, shared by every window of a session.
+struct Fb {
     surface: cairo::ImageSurface,
     desk_w: u32,
     desk_h: u32,
+}
+
+struct State {
+    fb: Rc<RefCell<Fb>>,
+    /// Part of the desktop this canvas shows; `None` shows all of it.
+    view: Option<Rect>,
     mode: ViewMode,
     zoom: u32,
+}
+
+impl State {
+    /// The rect of the framebuffer being shown (clamped to the desktop).
+    fn view_rect(&self) -> Rect {
+        let fb = self.fb.borrow();
+        let full = Rect {
+            x: 0,
+            y: 0,
+            w: fb.desk_w,
+            h: fb.desk_h,
+        };
+        self.view
+            .map_or(full, |v| clamp_view(v, (fb.desk_w, fb.desk_h)))
+    }
 }
 
 /// The drawing widget inside a scrolled window.
@@ -184,6 +218,22 @@ fn new_surface(w: u32, h: u32) -> cairo::ImageSurface {
 impl Canvas {
     /// Create a canvas for a desktop of the given size.
     pub fn new(desk_w: u32, desk_h: u32, smart: bool) -> Canvas {
+        let fb = Rc::new(RefCell::new(Fb {
+            surface: new_surface(desk_w, desk_h),
+            desk_w,
+            desk_h,
+        }));
+        Canvas::build(fb, None, smart)
+    }
+
+    /// A canvas for another window of the same session: it shares the framebuffer of
+    /// `self` and paints only `view` (1:1, no smart sizing).
+    pub fn new_sibling(&self, view: Rect) -> Canvas {
+        let fb = self.state.borrow().fb.clone();
+        Canvas::build(fb, Some(view), false)
+    }
+
+    fn build(fb: Rc<RefCell<Fb>>, view: Option<Rect>, smart: bool) -> Canvas {
         let area = gtk::DrawingArea::new();
         area.set_focusable(true);
         area.set_hexpand(true);
@@ -192,9 +242,8 @@ impl Canvas {
         scrolled.set_overlay_scrolling(false);
         scrolled.set_child(Some(&area));
         let state = Rc::new(RefCell::new(State {
-            surface: new_surface(desk_w, desk_h),
-            desk_w,
-            desk_h,
+            fb,
+            view,
             mode: if smart {
                 ViewMode::Smart
             } else {
@@ -230,11 +279,16 @@ impl Canvas {
                 zoom_percent: st.zoom,
                 device_scale: area.scale_factor(),
             };
-            let t = compute_transform(&p, f64::from(w), f64::from(h), st.desk_w, st.desk_h);
+            let v = st.view_rect();
+            let t = compute_transform(&p, f64::from(w), f64::from(h), v.w, v.h);
             let _ = cr.save();
             cr.translate(t.off_x, t.off_y);
             cr.scale(t.scale, t.scale);
-            if cr.set_source_surface(&st.surface, 0.0, 0.0).is_ok() {
+            let fb = st.fb.borrow();
+            if cr
+                .set_source_surface(&fb.surface, -f64::from(v.x), -f64::from(v.y))
+                .is_ok()
+            {
                 let src = cr.source();
                 src.set_extend(cairo::Extend::Pad);
                 src.set_filter(if (t.scale - 1.0).abs() < 1e-9 {
@@ -242,7 +296,7 @@ impl Canvas {
                 } else {
                     cairo::Filter::Good
                 });
-                cr.rectangle(0.0, 0.0, f64::from(st.desk_w), f64::from(st.desk_h));
+                cr.rectangle(0.0, 0.0, f64::from(v.w), f64::from(v.h));
                 let _ = cr.fill();
             }
             let _ = cr.restore();
@@ -250,12 +304,13 @@ impl Canvas {
     }
 
     /// Re-apply scrollbar policy and content size after a mode, zoom, size or scale change.
-    fn apply_mode(&self) {
+    pub fn apply_mode(&self) {
         // Take what is needed and release the borrow before touching widgets: the
         // setters can re-enter (notify handlers, draw) and borrow the state again.
         let (mode, zoom, dw, dh) = {
             let st = self.state.borrow();
-            (st.mode, st.zoom, st.desk_w, st.desk_h)
+            let v = st.view_rect();
+            (st.mode, st.zoom, v.w, v.h)
         };
         match mode {
             ViewMode::Smart => {
@@ -309,7 +364,38 @@ impl Canvas {
     /// Remote desktop size in pixels.
     pub fn desktop_size(&self) -> (u32, u32) {
         let st = self.state.borrow();
-        (st.desk_w, st.desk_h)
+        let fb = st.fb.borrow();
+        (fb.desk_w, fb.desk_h)
+    }
+
+    /// Size in pixels of the part of the desktop this canvas shows.
+    pub fn view_size(&self) -> (u32, u32) {
+        let v = self.state.borrow().view_rect();
+        (v.w, v.h)
+    }
+
+    /// Show only `view` of the desktop (`None`: all of it) and relayout.
+    pub fn set_view(&self, view: Option<Rect>) {
+        self.state.borrow_mut().view = view;
+        self.apply_mode();
+    }
+
+    /// Queue a redraw (another window changed the shared framebuffer).
+    pub fn invalidate(&self) {
+        self.area.queue_draw();
+    }
+
+    /// Paint the whole framebuffer black.
+    pub fn clear(&self) {
+        {
+            let st = self.state.borrow();
+            let fb = st.fb.borrow();
+            if let Ok(cr) = cairo::Context::new(&fb.surface) {
+                cr.set_source_rgb(0.0, 0.0, 0.0);
+                let _ = cr.paint();
+            }
+        }
+        self.area.queue_draw();
     }
 
     /// Number of draw callbacks executed so far.
@@ -346,28 +432,31 @@ impl Canvas {
             zoom_percent: st.zoom,
             device_scale: self.area.scale_factor(),
         };
+        let v = st.view_rect();
         let t = compute_transform(
             &p,
             f64::from(self.area.width()),
             f64::from(self.area.height()),
-            st.desk_w,
-            st.desk_h,
+            v.w,
+            v.h,
         );
-        widget_to_remote(&t, x, y, st.desk_w, st.desk_h)
+        widget_to_remote_in_view(&t, x, y, v)
     }
 
     /// Copy a dirty rectangle into the framebuffer and queue a redraw.
     pub fn apply_frame(&self, f: &FrameUpdate) {
-        let mut st = self.state.borrow_mut();
-        let (dw, dh) = (st.desk_w, st.desk_h);
-        let stride = st.surface.stride() as usize;
-        let result = match st.surface.data() {
+        let st = self.state.borrow();
+        let mut fb = st.fb.borrow_mut();
+        let (dw, dh) = (fb.desk_w, fb.desk_h);
+        let stride = fb.surface.stride() as usize;
+        let result = match fb.surface.data() {
             Ok(mut data) => apply_update(&mut data, stride, dw, dh, f),
             Err(e) => {
                 tracing::warn!(?e, "framebuffer busy, dropping update");
                 return;
             }
         };
+        drop(fb);
         drop(st);
         match result {
             Ok(()) => self.area.queue_draw(),
@@ -378,13 +467,14 @@ impl Canvas {
     /// Reallocate the framebuffer (black) for a new desktop size.
     pub fn resize_desktop(&self, w: u32, h: u32) {
         {
-            let mut st = self.state.borrow_mut();
-            if st.desk_w == w && st.desk_h == h {
+            let st = self.state.borrow();
+            let mut fb = st.fb.borrow_mut();
+            if fb.desk_w == w && fb.desk_h == h {
                 return;
             }
-            st.surface = new_surface(w, h);
-            st.desk_w = w.max(1);
-            st.desk_h = h.max(1);
+            fb.surface = new_surface(w, h);
+            fb.desk_w = w.max(1);
+            fb.desk_h = h.max(1);
         }
         self.apply_mode();
     }
@@ -499,6 +589,51 @@ mod tests {
         // Pointer in the letterbox clamps to the edge.
         assert_eq!(widget_to_remote(&t, 400.0, 10.0, 1000, 500), (500, 0));
         assert_eq!(widget_to_remote(&t, 799.9, 799.9, 1000, 500), (999, 499));
+    }
+
+    #[test]
+    fn view_mapping_offsets_into_the_desktop() {
+        // Second monitor of a 2048x768 desktop: window-local (100,100) is desktop (1124,100).
+        let view = Rect {
+            x: 1024,
+            y: 0,
+            w: 1024,
+            h: 768,
+        };
+        let t = compute_transform(&p(ViewMode::Native, 100, 1), 1024.0, 768.0, view.w, view.h);
+        assert_eq!(
+            widget_to_remote_in_view(&t, 100.0, 100.0, view),
+            (1124, 100)
+        );
+        // The first window maps 1:1.
+        let first = Rect {
+            x: 0,
+            y: 0,
+            w: 1024,
+            h: 768,
+        };
+        assert_eq!(
+            widget_to_remote_in_view(&t, 100.0, 100.0, first),
+            (100, 100)
+        );
+        // Clamped to the view, not to the desktop.
+        assert_eq!(
+            widget_to_remote_in_view(&t, -9.0, 5000.0, view),
+            (1024, 767)
+        );
+        assert_eq!(
+            widget_to_remote_in_view(&t, 5000.0, 5000.0, view),
+            (2047, 767)
+        );
+        // HiDPI monitor: logical 512x384 shows physical 1024x768 starting at 2048.
+        let hv = Rect {
+            x: 2048,
+            y: 0,
+            w: 1024,
+            h: 768,
+        };
+        let t2 = compute_transform(&p(ViewMode::Native, 100, 2), 512.0, 384.0, hv.w, hv.h);
+        assert_eq!(widget_to_remote_in_view(&t2, 50.0, 50.0, hv), (2148, 100));
     }
 
     #[test]

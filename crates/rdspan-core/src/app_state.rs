@@ -52,9 +52,28 @@ pub struct AppState {
     pub window: Option<WindowGeometry>,
     /// Last `.rdp` file opened or saved.
     pub last_settings_path: Option<PathBuf>,
+    /// Hosts for which the "unknown publisher" consent dialog is skipped
+    /// ("Don't ask me again for connections to this computer").
+    pub trusted_rdp_hosts: Vec<String>,
     /// Where this state is stored; not serialised. `None` means the default path.
     #[serde(skip)]
     path: Option<PathBuf>,
+}
+
+/// Creates `dir` (and parents) with mode 0700 and enforces 0700 only on a
+/// directory this call created or whose final component is `rdspan`; an
+/// arbitrary pre-existing directory (for example `/tmp`) is never chmod-ed.
+pub(crate) fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    let existed = dir.exists();
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    if !existed || dir.file_name().is_some_and(|n| n == "rdspan") {
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
 }
 
 /// `$XDG_CONFIG_HOME/rdspan/state.json`, if a config directory exists.
@@ -120,13 +139,8 @@ impl AppState {
 
     /// Saves to an explicit path (atomic replace; directory created).
     pub fn save_to(&self, path: &Path) -> Result<(), StateError> {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            crate::app_state::ensure_private_dir(dir)?;
         }
         let json = serde_json::to_vec_pretty(self)?;
         let mut name = path
@@ -159,6 +173,22 @@ impl AppState {
         self.mru.truncate(MAX_MRU);
     }
 
+    /// Whether the consent dialog is skipped for `host` (case-insensitive).
+    pub fn is_trusted_rdp_host(&self, host: &str) -> bool {
+        let h = host.trim();
+        self.trusted_rdp_hosts
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case(h))
+    }
+
+    /// Remembers `host` as trusted (no duplicates, empty ignored).
+    pub fn trust_rdp_host(&mut self, host: &str) {
+        let h = host.trim();
+        if !h.is_empty() && !self.is_trusted_rdp_host(h) {
+            self.trusted_rdp_hosts.push(h.to_owned());
+        }
+    }
+
     /// Removes `computer` from the MRU list (case-insensitive).
     pub fn remove_mru(&mut self, computer: &str) {
         self.mru
@@ -174,6 +204,17 @@ mod tests {
         let root = std::env::temp_dir().join(format!("rdspan-state-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         root.join("cfg").join("state.json")
+    }
+
+    #[test]
+    fn trusted_hosts() {
+        let mut s = AppState::default();
+        s.trust_rdp_host(" Srv.Example ");
+        s.trust_rdp_host("srv.example");
+        s.trust_rdp_host("");
+        assert_eq!(s.trusted_rdp_hosts.len(), 1);
+        assert!(s.is_trusted_rdp_host("SRV.example"));
+        assert!(!s.is_trusted_rdp_host("other"));
     }
 
     #[test]
@@ -247,5 +288,41 @@ mod tests {
     fn default_paths_are_under_rdspan() {
         let p = default_rdp_path();
         assert!(p.ends_with("Default.rdp"));
+    }
+
+    #[test]
+    fn preexisting_directory_mode_is_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("rdspan-keepmode-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+        AppState::default()
+            .save_to(&root.join("state.json"))
+            .unwrap();
+        crate::credentials::CredentialStore::set(
+            &crate::credentials::FileCredentialStore::new(root.join("c.json")),
+            "h",
+            "u",
+            "p",
+        )
+        .unwrap();
+        crate::trust::TrustStore::open(root.join("kh"))
+            .remember("h", &"a".repeat(64))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // A directory the store creates itself is private.
+        let sub = root.join("new");
+        AppState::default()
+            .save_to(&sub.join("state.json"))
+            .unwrap();
+        assert_eq!(
+            fs::metadata(&sub).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        fs::remove_dir_all(root).ok();
     }
 }

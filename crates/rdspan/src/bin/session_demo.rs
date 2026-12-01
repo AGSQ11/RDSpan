@@ -31,7 +31,8 @@ use gtk4::prelude::*;
 use rdspan_core::engine::{
     DisconnectReason, EngineCommand, EngineEvent, EngineHandle, FrameUpdate, PointerEvent,
 };
-use rdspan_core::settings::{ConnectionSettings, ScreenMode};
+use rdspan_core::settings::{ConnectionSettings, MonitorSpec, ScreenMode};
+use session::monitors::Rect;
 use tokio::sync::mpsc;
 
 /// Demo flags.
@@ -62,9 +63,43 @@ struct Args {
     /// Start with the connection bar unpinned (auto-hide after 2 s).
     #[arg(long)]
     unpinned: bool,
+    /// Fake monitors "x,y,WxH;x,y,WxH" (multi monitor path: one window per monitor).
+    /// The first one is the primary. Implies use multimon; the desktop is their union.
+    #[arg(long, value_name = "SPEC")]
+    monitors: Option<String>,
+    /// With --monitors: do not fullscreen the per monitor windows.
+    #[arg(long)]
+    no_fullscreen: bool,
+    /// With --monitors: span mode (the server sees one big monitor).
+    #[arg(long)]
+    span: bool,
     /// Throughput benchmark: full-frame updates as fast as the UI takes them, 5 s.
     #[arg(long)]
     bench: bool,
+}
+
+/// Parse `--monitors "0,0,1024x768;1024,0,1024x768"`.
+fn parse_monitors(spec: &str) -> Result<Vec<(Option<usize>, MonitorSpec)>, String> {
+    spec.split(';')
+        .enumerate()
+        .map(|(i, part)| {
+            let bad = || format!("bad monitor '{part}', want x,y,WxH");
+            let (pos, size) = part.trim().rsplit_once(',').ok_or_else(bad)?;
+            let (x, y) = pos.split_once(',').ok_or_else(bad)?;
+            let (w, h) = size.split_once('x').ok_or_else(bad)?;
+            Ok((
+                None,
+                MonitorSpec {
+                    x: x.trim().parse().map_err(|_| bad())?,
+                    y: y.trim().parse().map_err(|_| bad())?,
+                    width: w.trim().parse().map_err(|_| bad())?,
+                    height: h.trim().parse().map_err(|_| bad())?,
+                    scale_percent: 100,
+                    is_primary: i == 0,
+                },
+            ))
+        })
+        .collect()
 }
 
 const BARS: [[u8; 3]; 8] = [
@@ -80,7 +115,7 @@ const BARS: [[u8; 3]; 8] = [
 
 /// Render a full BGRX frame: scrolling colour bars, a border, and the frame
 /// number as 16 binary squares in the top-left corner.
-fn render(w: usize, h: usize, frame: u64, shift: usize) -> Vec<u8> {
+fn render(w: usize, h: usize, frame: u64, shift: usize, marks: &[Rect]) -> Vec<u8> {
     let mut px = vec![0u8; w * h * 4];
     let bar_w = (w / 8).max(1);
     for y in 0..h {
@@ -107,6 +142,17 @@ fn render(w: usize, h: usize, frame: u64, shift: usize) -> Vec<u8> {
     rect(0, 0, 2, h, [255, 255, 255]);
     rect(w.saturating_sub(2), 0, 2, h, [255, 255, 255]);
     rect(8, 8, 16 * 14 + 8, 22, [0, 0, 0]);
+    // Per monitor marker: monitor number N as N big white squares, and a red frame.
+    for (n, m) in marks.iter().enumerate() {
+        let (x0, y0) = (m.x.max(0) as usize, m.y.max(0) as usize);
+        rect(x0, y0, m.w as usize, 4, [0, 0, 255]);
+        rect(x0, y0 + m.h as usize - 4, m.w as usize, 4, [0, 0, 255]);
+        rect(x0, y0, 4, m.h as usize, [0, 0, 255]);
+        rect(x0 + m.w as usize - 4, y0, 4, m.h as usize, [0, 0, 255]);
+        for k in 0..=n {
+            rect(x0 + 100 + k * 60, y0 + 300, 40, 40, [255, 255, 255]);
+        }
+    }
     for bit in 0..16 {
         let on = (frame >> (15 - bit)) & 1 == 1;
         rect(
@@ -155,11 +201,16 @@ fn full(w: u16, h: u16, pixels: Vec<u8>) -> EngineEvent {
     })
 }
 
-fn spawn_engine(args: Args, applied: Arc<AtomicU64>) -> EngineHandle {
+fn spawn_engine(
+    args: Args,
+    applied: Arc<AtomicU64>,
+    marks: Vec<Rect>,
+    size: (u16, u16),
+) -> EngineHandle {
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<EngineCommand>();
     let (ev_tx, ev_rx) = mpsc::channel::<EngineEvent>(rdspan_core::engine::EVENT_CHANNEL_CAPACITY);
     std::thread::spawn(move || {
-        let (mut w, mut h) = (args.width, args.height);
+        let (mut w, mut h) = size;
         let started = Instant::now();
         let _ = ev_tx.blocking_send(EngineEvent::Status(
             "Initiating remote connection...".into(),
@@ -186,7 +237,7 @@ fn spawn_engine(args: Args, applied: Arc<AtomicU64>) -> EngineHandle {
         }
         let bench_cache: Vec<Vec<u8>> = if args.bench {
             (0..4)
-                .map(|i| render(usize::from(w), usize::from(h), i, i as usize * 40))
+                .map(|i| render(usize::from(w), usize::from(h), i, i as usize * 40, &marks))
                 .collect()
         } else {
             Vec::new()
@@ -248,6 +299,7 @@ fn spawn_engine(args: Args, applied: Arc<AtomicU64>) -> EngineHandle {
                 usize::from(h),
                 frame,
                 (frame as usize * 6) % usize::from(w).max(1),
+                &marks,
             );
             if ev_tx.blocking_send(full(w, h, px)).is_err() {
                 return;
@@ -271,10 +323,28 @@ fn main() -> glib::ExitCode {
         .application_id("io.github.agsq11.rdspan.sessiondemo")
         .build();
     app.connect_activate(move |app| {
+        let plan = args.monitors.as_deref().map(|m| {
+            let specs = parse_monitors(m).unwrap_or_else(|e| {
+                eprintln!("{e}");
+                std::process::exit(2)
+            });
+            session::monitors::plan_from_specs(&specs, args.span).expect("at least one monitor")
+        });
+        let (dw, dh) = plan
+            .as_ref()
+            .map_or((u32::from(args.width), u32::from(args.height)), |p| {
+                p.desktop
+            });
+        let marks: Vec<Rect> = plan
+            .as_ref()
+            .map(|p| p.slots.iter().map(|s| s.view).collect())
+            .unwrap_or_default();
         let settings = ConnectionSettings {
+            use_multimon: plan.is_some() && !args.span,
+            span_monitors: plan.is_some() && args.span,
             full_address: "demo.example.com".into(),
-            desktop_width: Some(u32::from(args.width)),
-            desktop_height: Some(u32::from(args.height)),
+            desktop_width: Some(dw),
+            desktop_height: Some(dh),
             screen_mode: if args.fullscreen {
                 ScreenMode::FullScreen
             } else {
@@ -286,9 +356,19 @@ fn main() -> glib::ExitCode {
             ..ConnectionSettings::default()
         };
         let applied = Arc::new(AtomicU64::new(0));
-        let handle = spawn_engine(args.clone(), applied.clone());
+        let handle = spawn_engine(args.clone(), applied.clone(), marks, (dw as u16, dh as u16));
         let quit_app = app.clone();
-        let win = session::open_session(app, &settings, handle, Box::new(move || quit_app.quit()));
+        let multi = plan.map(|plan| session::MultiOptions {
+            plan,
+            fullscreen: !args.no_fullscreen,
+        });
+        let win = session::open_session_with_monitors(
+            app,
+            &settings,
+            handle,
+            Box::new(move || quit_app.quit()),
+            multi,
+        );
         win.present();
         if args.bench {
             let started = Instant::now();

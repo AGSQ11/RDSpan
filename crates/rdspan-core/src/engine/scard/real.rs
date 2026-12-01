@@ -9,7 +9,7 @@
 //!   context are never blocked behind it, and `cancel` cancels the waiters.
 //! * The `\\?PnP?\Notification` pseudo reader follows the Windows contract (a stale or
 //!   `UNAWARE` counter is answered at once) on top of pcsc-lite's different PnP wait; see
-//!   [`reader_list_signature`].
+//!   [`PnpCounter`].
 //! * The wait is sliced (500 ms) so a `cancel` that races with the start of a wait is still
 //!   noticed through the shared flag.
 //! * RDP transactions span several IRPs, but `pcsc::Transaction` is a scope guard borrowing
@@ -37,6 +37,8 @@ use super::api::{
 };
 
 /// Longest single wait handed to pcsc-lite; bounds the latency of a missed cancel.
+/// Pause after a wake-up that reported nothing, so a misbehaving daemon cannot make the wait spin.
+const SPIN_GUARD: Duration = Duration::from_millis(20);
 const SLICE: Duration = Duration::from_millis(500);
 
 /// Map a raw `SCARD_*` code (pcsc-lite and MS-RDPESC share the numeric space) to a
@@ -286,19 +288,48 @@ const ATTRIBUTES: &[Attribute] = &[
     Attribute::EscCancel,
     Attribute::EscAuthrequest,
     Attribute::Maxinput,
-    Attribute::DeviceUnit,
-    Attribute::DeviceInUse,
-    Attribute::DeviceFriendlyName,
-    Attribute::DeviceSystemName,
     Attribute::SupressT1IfsRequest,
 ];
 
-fn attribute_from_id(id: u32) -> Option<Attribute> {
-    ATTRIBUTES.iter().copied().find(|a| {
-        #[allow(clippy::as_conversions)]
-        let v = *a as u32;
-        v == id
-    })
+/// What a server attribute id resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Attr {
+    /// A pcsc attribute passed through.
+    Native(Attribute),
+    /// `SCARD_ATTR_DEVICE_FRIENDLY_NAME` / `_SYSTEM_NAME` (`_A` or `_W`): answered with the
+    /// reader name. The `pcsc-sys` constants of these four system-class attributes lack the
+    /// `0x7FFF` class (`0x0003` instead of `0x7FFF0003`), so they cannot be forwarded.
+    ReaderName {
+        /// UTF-16 (`_W`) instead of ANSI.
+        wide: bool,
+    },
+}
+
+fn attribute_from_id(id: u32) -> Option<Attr> {
+    match id {
+        0x7FFF_0003 | 0x7FFF_0004 => return Some(Attr::ReaderName { wide: false }),
+        0x7FFF_0005 | 0x7FFF_0006 => return Some(Attr::ReaderName { wide: true }),
+        _ => {}
+    }
+    ATTRIBUTES
+        .iter()
+        .copied()
+        .find(|a| {
+            #[allow(clippy::as_conversions)]
+            let v = *a as u32;
+            v == id
+        })
+        .map(Attr::Native)
+}
+
+/// NUL-terminated ANSI text to NUL-terminated UTF-16LE bytes.
+pub fn ansi_to_wide(data: &[u8]) -> Vec<u8> {
+    let end = data.iter().position(|b| *b == 0).unwrap_or(data.len());
+    String::from_utf8_lossy(&data[..end])
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .flat_map(u16::to_le_bytes)
+        .collect()
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -307,6 +338,9 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 
 struct CtxSlot {
     ctx: Context,
+    /// Context for short administrative calls (reader list, liveness) that is never used
+    /// for anything long, so they cannot queue behind pcsc-lite's per-context lock.
+    admin: Context,
     scope: pcsc::Scope,
     /// Waiter contexts of in-flight `get_status_change` calls: (waiter id, context).
     waiters: Mutex<Vec<(u64, Context)>>,
@@ -336,6 +370,7 @@ pub struct RealPcsc {
     next: AtomicU64,
     ctxs: Mutex<HashMap<CtxId, Arc<CtxSlot>>>,
     cards: Mutex<HashMap<CardId, Arc<Mutex<CardInner>>>>,
+    pnp: PnpCounter,
 }
 
 impl std::fmt::Debug for RealPcsc {
@@ -387,11 +422,13 @@ impl PcscApi for RealPcsc {
     fn establish(&self, scope: Scope) -> PcscResult<CtxId> {
         let sc = scope_to_pcsc(scope);
         let ctx = Context::establish(sc).map_err(map_pcsc_error)?;
+        let admin = Context::establish(sc).map_err(map_pcsc_error)?;
         let id = self.mint();
         lock(&self.ctxs).insert(
             id,
             Arc::new(CtxSlot {
                 ctx,
+                admin,
                 scope: sc,
                 waiters: Mutex::new(Vec::new()),
             }),
@@ -412,12 +449,19 @@ impl PcscApi for RealPcsc {
     }
 
     fn is_valid(&self, ctx: CtxId) -> PcscResult<()> {
-        self.ctx(ctx)?.ctx.is_valid().map_err(map_pcsc_error)
+        // A real round trip: the local handle check alone would not notice a dead daemon.
+        // The server then sees NoService / ServiceStopped and establishes a new context.
+        let slot = self.ctx(ctx)?;
+        slot.admin.is_valid().map_err(map_pcsc_error)?;
+        slot.admin
+            .list_readers_owned()
+            .map(|_| ())
+            .map_err(map_pcsc_error)
     }
 
     fn list_readers(&self, ctx: CtxId) -> PcscResult<Vec<String>> {
         let slot = self.ctx(ctx)?;
-        let names = slot.ctx.list_readers_owned().map_err(map_pcsc_error)?;
+        let names = slot.admin.list_readers_owned().map_err(map_pcsc_error)?;
         if names.is_empty() {
             return Err(ReturnCode::NoReadersAvailable);
         }
@@ -438,9 +482,15 @@ impl PcscApi for RealPcsc {
         let waiter = Context::establish(slot.scope).map_err(map_pcsc_error)?;
         let wid = self.mint();
         lock(&slot.waiters).push((wid, waiter.clone()));
-        let result = status_change(&slot.ctx, &waiter, timeout, query, cancel);
-        lock(&slot.waiters).retain(|(id, _)| *id != wid);
-        result
+        // Removes the waiter on every exit, unwinding included.
+        struct WaiterGuard<'a>(&'a CtxSlot, u64);
+        impl Drop for WaiterGuard<'_> {
+            fn drop(&mut self) {
+                lock(&self.0.waiters).retain(|(id, _)| *id != self.1);
+            }
+        }
+        let _guard = WaiterGuard(&slot, wid);
+        status_change(&slot.admin, &self.pnp, &waiter, timeout, query, cancel)
     }
 
     fn cancel(&self, ctx: CtxId) -> PcscResult<()> {
@@ -613,15 +663,31 @@ impl PcscApi for RealPcsc {
     }
 
     fn get_attrib(&self, card: CardId, attr: u32) -> PcscResult<Vec<u8>> {
-        let a = attribute_from_id(attr).ok_or(ReturnCode::UnsupportedFeature)?;
+        let kind = attribute_from_id(attr).ok_or(ReturnCode::UnsupportedFeature)?;
         let slot = self.card(card)?;
         let g = lock(&slot);
-        g.with_card(|c| c.get_attribute_owned(a))?
-            .map_err(map_pcsc_error)
+        match kind {
+            Attr::Native(a) => g
+                .with_card(|c| c.get_attribute_owned(a))?
+                .map_err(map_pcsc_error),
+            Attr::ReaderName { wide } => {
+                let st = g
+                    .with_card(|c| c.status2_owned())?
+                    .map_err(map_pcsc_error)?;
+                let name = st.reader_names().first().ok_or(ReturnCode::UnknownReader)?;
+                let mut bytes = name.as_bytes_with_nul().to_vec();
+                if wide {
+                    bytes = ansi_to_wide(&bytes);
+                }
+                Ok(bytes)
+            }
+        }
     }
 
     fn set_attrib(&self, card: CardId, attr: u32, data: &[u8]) -> PcscResult<()> {
-        let a = attribute_from_id(attr).ok_or(ReturnCode::UnsupportedFeature)?;
+        let Some(Attr::Native(a)) = attribute_from_id(attr) else {
+            return Err(ReturnCode::UnsupportedFeature);
+        };
         let slot = self.card(card)?;
         let g = lock(&slot);
         g.with_card(|c| c.set_attribute(a, data))?
@@ -629,42 +695,82 @@ impl PcscApi for RealPcsc {
     }
 }
 
-/// Signature of the reader list, carried in the high word of the PnP pseudo reader state.
-/// pcsc-lite has no PnP counter (its PnP wait ignores the state passed in and parks until
-/// the next hot-plug event), so the Windows contract is emulated: the counter differs
-/// whenever the set of reader names differs, and is never `0` (`UNAWARE`).
-pub fn reader_list_signature(names: &[String]) -> u32 {
-    let mut sorted: Vec<&str> = names.iter().map(String::as_str).collect();
-    sorted.sort_unstable();
-    let mut h: u32 = 0x811C_9DC5;
-    for n in sorted {
-        for b in n.bytes().chain(std::iter::once(0)) {
-            h = (h ^ u32::from(b)).wrapping_mul(0x0100_0193);
-        }
-    }
-    ((h ^ (h >> 16)) & 0xFFFF).max(1)
+/// Per-backend PnP event counter (high word of the `\\?PnP?\Notification` state).
+///
+/// pcsc-lite has no such counter (its PnP wait ignores the state passed in and parks until the
+/// next hot-plug event), so the Windows contract is emulated: the counter is monotonic, in
+/// `1..=0xFFFF` (never `UNAWARE`), and is bumped whenever the observed reader set differs from
+/// the last observed one or a PnP wake-up fires.
+#[derive(Debug)]
+pub struct PnpCounter {
+    inner: Mutex<(Option<Vec<String>>, u32)>,
 }
 
-fn current_signature(ctx: &Context) -> u32 {
-    let names: Vec<String> = ctx
-        .list_readers_owned()
-        .map(|v| {
-            v.into_iter()
+impl Default for PnpCounter {
+    fn default() -> Self {
+        Self {
+            inner: Mutex::new((None, 1)),
+        }
+    }
+}
+
+impl PnpCounter {
+    fn next(c: u32) -> u32 {
+        if c >= 0xFFFF { 1 } else { c + 1 }
+    }
+
+    /// Record the current reader set; returns the counter.
+    pub fn observe(&self, names: &[String]) -> u32 {
+        let mut sorted = names.to_vec();
+        sorted.sort_unstable();
+        let mut g = lock(&self.inner);
+        match &g.0 {
+            Some(last) if *last == sorted => {}
+            Some(_) => {
+                g.1 = Self::next(g.1);
+                g.0 = Some(sorted);
+            }
+            None => g.0 = Some(sorted),
+        }
+        g.1
+    }
+
+    /// A hot-plug wake-up fired.
+    pub fn bump(&self) -> u32 {
+        let mut g = lock(&self.inner);
+        g.1 = Self::next(g.1);
+        g.1
+    }
+
+    /// The counter without observing anything.
+    pub fn current(&self) -> u32 {
+        lock(&self.inner).1
+    }
+}
+
+fn current_signature(admin: &Context, pnp: &PnpCounter) -> u32 {
+    match admin.list_readers_owned() {
+        Ok(v) => {
+            let names: Vec<String> = v
+                .into_iter()
                 .map(|n| n.to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    reader_list_signature(&names)
+                .collect();
+            pnp.observe(&names)
+        }
+        // Daemon trouble: report no change rather than inventing one.
+        Err(_) => pnp.current(),
+    }
 }
 
 /// The blocking part of `get_status_change`, on the waiter context.
 ///
 /// Real readers go to pcsc-lite. `PNP_READER` entries are answered from
-/// [`reader_list_signature`]: at once when the caller's counter is stale (a first poll with
-/// `UNAWARE` included, like Windows), otherwise the pcsc-lite PnP wait is used to sleep until
-/// the next hot-plug event and the signature is re-checked.
+/// [`PnpCounter`]: at once when the caller's counter is stale (a first poll with `UNAWARE`
+/// included, like Windows), otherwise the pcsc-lite PnP wait is used to sleep until the next
+/// hot-plug event, which bumps the counter. `admin` is only used for the reader list.
 fn status_change(
-    main: &Context,
+    admin: &Context,
+    pnp: &PnpCounter,
     waiter: &Context,
     timeout: Option<Duration>,
     query: &[ReaderQuery],
@@ -726,7 +832,11 @@ fn status_change(
         if cancel.load(Ordering::Acquire) {
             return Err(ReturnCode::Cancelled);
         }
-        let sig = if has_pnp { current_signature(main) } else { 0 };
+        let sig = if has_pnp {
+            current_signature(admin, pnp)
+        } else {
+            0
+        };
         if has_pnp && pnp_stale(sig) {
             // Answer now; sample the real readers without waiting.
             match waiter.get_status_change(Duration::ZERO, &mut states) {
@@ -739,14 +849,24 @@ fn status_change(
         let slice = remaining.map_or(SLICE, |r| r.min(SLICE));
         match waiter.get_status_change(slice, &mut states) {
             Ok(()) => {
-                let sig = if has_pnp { current_signature(main) } else { 0 };
-                if others_changed(&states) || (has_pnp && pnp_stale(sig)) {
+                let other = others_changed(&states);
+                if !has_pnp {
+                    // pcsc-lite reports the change itself.
+                    return Ok(build(&states, 0));
+                }
+                if !other {
+                    // The PnP wait fired: a hot-plug event, even if the names are the same.
+                    pnp.bump();
+                }
+                let sig = current_signature(admin, pnp);
+                if other || pnp_stale(sig) {
                     return Ok(build(&states, sig));
                 }
-                // A hot-plug wake-up that did not change the reader list: keep waiting.
+                // Nothing to report: do not spin if pcsc-lite keeps returning at once.
                 if remaining.is_some_and(|r| r.is_zero()) {
                     return Err(ReturnCode::Timeout);
                 }
+                std::thread::sleep(remaining.map_or(SPIN_GUARD, |r| r.min(SPIN_GUARD)));
             }
             Err(pcsc::Error::Timeout) => {
                 if remaining.is_some_and(|r| r <= SLICE) {
@@ -926,22 +1046,45 @@ mod tests {
     }
 
     #[test]
-    fn reader_list_signature_tracks_the_reader_set() {
+    fn pnp_counter_is_monotonic_and_never_unaware() {
+        let pnp = PnpCounter::default();
         let a = vec!["Reader A".to_owned(), "Reader B".to_owned()];
         let b = vec!["Reader B".to_owned(), "Reader A".to_owned()];
         let c = vec!["Reader A".to_owned()];
+        let first = pnp.observe(&a);
         assert_eq!(
-            reader_list_signature(&a),
-            reader_list_signature(&b),
-            "order does not matter"
+            pnp.observe(&b),
+            first,
+            "same set in another order: unchanged"
         );
-        assert_ne!(reader_list_signature(&a), reader_list_signature(&c));
-        for set in [&a, &b, &c, &Vec::new()] {
-            let sig = reader_list_signature(set);
-            assert!(
-                (1..=0xFFFF).contains(&sig),
-                "never UNAWARE, fits the high word"
-            );
-        }
+        let second = pnp.observe(&c);
+        assert_eq!(second, first + 1, "a different set bumps");
+        assert_eq!(pnp.bump(), second + 1, "a wake-up bumps");
+        assert_eq!(
+            pnp.observe(&c),
+            second + 1,
+            "observing the same set does not"
+        );
+        let mut x = PnpCounter::next(0xFFFF);
+        assert_eq!(x, 1, "wraps past UNAWARE");
+        x = PnpCounter::next(x);
+        assert_eq!(x, 2);
+    }
+
+    #[test]
+    fn wide_attribute_ids_and_text() {
+        let w = Some(Attr::ReaderName { wide: true });
+        assert_eq!(attribute_from_id(0x7FFF_0005), w);
+        assert_eq!(attribute_from_id(0x7FFF_0006), w);
+        assert_eq!(
+            attribute_from_id(0x7FFF_0003),
+            Some(Attr::ReaderName { wide: false })
+        );
+        assert_eq!(
+            attribute_from_id(0x0003),
+            None,
+            "the broken pcsc-sys value is not accepted"
+        );
+        assert_eq!(ansi_to_wide(b"ab\0junk"), vec![b'a', 0, b'b', 0, 0, 0]);
     }
 }

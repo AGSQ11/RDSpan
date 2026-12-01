@@ -252,13 +252,26 @@ fn merge(w: &mut RailWindow, s: &WindowState) {
         w.title.clone_from(v);
     }
     if let Some(p) = s.window_offset {
+        let (dx, dy) = (p.x - w.rect.left, p.y - w.rect.top);
         w.rect = moved(w.rect, p.x, p.y);
+        // The client area keeps its place inside the window when only the window moves.
+        if s.client_offset.is_none() && s.client_delta.is_none() {
+            w.client_rect = w.client_rect.translated(dx, dy);
+        }
     }
     if let Some(sz) = s.window_size {
         w.rect = RailRect::from_origin_size(w.rect.left, w.rect.top, sz.width, sz.height);
     }
     if let Some(p) = s.client_offset {
         w.client_rect = moved(w.client_rect, p.x, p.y);
+    }
+    if let Some(d) = s.client_delta {
+        // Client area origin relative to the window origin.
+        w.client_rect = moved(
+            w.client_rect,
+            w.rect.left.saturating_add(d.x),
+            w.rect.top.saturating_add(d.y),
+        );
     }
     if let Some(sz) = s.client_area_size {
         w.client_rect =
@@ -530,5 +543,27 @@ mod tests {
             matches!(&ev[0], RailEvent::WindowCreated(w) if w.title == "Terminal" && w.id == 11)
         );
         assert_eq!(ev[1], RailEvent::ActiveWindow(Some(11)));
+    }
+
+    #[test]
+    fn client_delta_and_window_move() {
+        let mut t = WindowTracker::new();
+        let mut st = full_state();
+        st.client_offset = None;
+        st.client_delta = Some(WindowPoint { x: 4, y: 30 });
+        let ev = t.apply_all(vec![state_order(2, true, st)]);
+        let RailEvent::WindowCreated(w) = &ev[0] else {
+            panic!("create")
+        };
+        assert_eq!(w.client_rect, r(14, 50, 306, 216));
+        let upd = WindowState {
+            window_offset: Some(WindowPoint { x: 110, y: 120 }),
+            ..WindowState::default()
+        };
+        let ev = t.apply_all(vec![state_order(2, false, upd)]);
+        let RailEvent::WindowUpdated(w) = &ev[0] else {
+            panic!("upd")
+        };
+        assert_eq!(w.client_rect, r(114, 150, 406, 316));
     }
 }

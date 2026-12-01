@@ -657,6 +657,11 @@ impl Active<'_> {
         if (w, h) != self.announced {
             debug!(w, h, "desktop size changed");
             self.announced = (w, h);
+            // RemoteApp: new work area / display size for the server (no-op otherwise).
+            let rail_bytes = super::rail::on_desktop_resized(&mut self.stage, w, h);
+            if !rail_bytes.is_empty() {
+                let _ = self.write(&rail_bytes).await;
+            }
             self.emit(EngineEvent::DesktopResized {
                 width: w,
                 height: h,
@@ -824,6 +829,10 @@ impl Active<'_> {
         let (w, h) = (self.image.width(), self.image.height());
         if (w, h) != self.announced {
             self.announced = (w, h);
+            let rail_bytes = super::rail::on_desktop_resized(&mut self.stage, w, h);
+            if !rail_bytes.is_empty() {
+                self.write(&rail_bytes).await?;
+            }
             self.emit(EngineEvent::DesktopResized {
                 width: w,
                 height: h,

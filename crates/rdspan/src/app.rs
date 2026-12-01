@@ -28,6 +28,9 @@ pub struct Startup {
     pub file_error: Option<String>,
     /// File being edited or connected to.
     pub file: Option<std::path::PathBuf>,
+    /// The connection came from a file or URI, not the dialog: the consent
+    /// dialog applies before connecting.
+    pub needs_consent: bool,
 }
 
 /// Build the initial settings from the command line.
@@ -47,6 +50,20 @@ pub fn startup_from_cli(cli: &CliArgs) -> Startup {
                 auto_connect = cli.edit.is_none();
             }
             Err(e) => file_error = Some(format!("{}: {e}", path.display())),
+        }
+    }
+    let mut needs_consent = auto_connect;
+    if let Some(uri) = &cli.uri {
+        match crate::uri::parse_uri(uri) {
+            Ok((s, ignored)) => {
+                if !ignored.is_empty() {
+                    tracing::warn!("ignored rdp: URI keys: {}", ignored.join(", "));
+                }
+                settings = s;
+                auto_connect = true;
+                needs_consent = true;
+            }
+            Err(e) => file_error = Some(format!("{uri}: {e}")),
         }
     }
     if let Some(h) = &cli.host {
@@ -70,6 +87,9 @@ pub fn startup_from_cli(cli: &CliArgs) -> Startup {
     settings.span_monitors |= cli.span;
     settings.administrative_session |= cli.admin;
     settings.public_mode |= cli.public;
+    settings.restricted_admin |= cli.restricted_admin;
+    settings.remote_guard |= cli.remote_guard;
+    settings.prompt_for_credentials |= cli.prompt;
     if file_error.is_some() {
         auto_connect = false;
     }
@@ -78,6 +98,7 @@ pub fn startup_from_cli(cli: &CliArgs) -> Startup {
         auto_connect,
         file_error,
         file,
+        needs_consent: needs_consent && auto_connect,
     }
 }
 
@@ -101,6 +122,7 @@ pub fn run(cli: CliArgs) -> gtk::glib::ExitCode {
         load_css();
         let startup = startup_from_cli(&cli);
         let app_state = Rc::new(RefCell::new(AppState::load()));
+        let consent_state = app_state.clone();
 
         let controller = connect::Controller::new(app, startup.auto_connect);
         let dialog =
@@ -120,8 +142,21 @@ pub fn run(cli: CliArgs) -> gtk::glib::ExitCode {
         });
 
         if startup.auto_connect {
-            // Same path as the Connect button (saved credentials, prompt).
-            dialog.connect_settings(startup.settings, true);
+            let app = app.clone();
+            let needs_consent = startup.needs_consent;
+            let settings = startup.settings;
+            gtk::glib::spawn_future_local(async move {
+                let reviewed = if needs_consent {
+                    crate::consent_dialog::review(&app, settings, &consent_state).await
+                } else {
+                    Some(settings)
+                };
+                match reviewed {
+                    // Same path as the Connect button (saved credentials, prompt).
+                    Some(s) => dialog.connect_settings(s, true),
+                    None => dialog.window().destroy(),
+                }
+            });
             return;
         }
         dialog.present();
@@ -170,6 +205,25 @@ mod tests {
         let s = startup_from_cli(&cli);
         assert!(!s.auto_connect);
         assert_eq!(s.settings.screen_mode, ScreenMode::FullScreen);
+    }
+
+    #[test]
+    fn uri_auto_connects_with_consent() {
+        let cli = CliArgs {
+            uri: Some("rdp://full%20address=s:srv&redirectclipboard=i:0".into()),
+            prompt: true,
+            restricted_admin: true,
+            ..Default::default()
+        };
+        let s = startup_from_cli(&cli);
+        assert!(s.auto_connect && s.needs_consent && s.file_error.is_none());
+        assert_eq!(s.settings.host(), "srv");
+        assert!(s.settings.prompt_for_credentials && s.settings.restricted_admin);
+        let bad = startup_from_cli(&CliArgs {
+            uri: Some("rdp://".into()),
+            ..Default::default()
+        });
+        assert!(bad.file_error.is_some() && !bad.auto_connect);
     }
 
     #[test]

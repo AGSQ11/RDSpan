@@ -23,6 +23,8 @@
 //! * After handling any server data, the session loop calls [`drain_events`] and emits the
 //!   result. UI commands go through [`handle_command`].
 
+use std::sync::{Arc, Mutex, Weak};
+
 use ironrdp_connector::ClientConnector;
 use ironrdp_session::ActiveStage;
 use ironrdp_svc::SvcProcessorMessages;
@@ -45,20 +47,60 @@ pub use tracker::WindowTracker;
 
 use super::EngineEvent;
 use super::channels::EngineContext;
+use crate::settings::ConnectionSettings;
+
+/// Sessions (by settings allocation) that already started their RemoteApp program.
+static STARTED: Mutex<Vec<Weak<ConnectionSettings>>> = Mutex::new(Vec::new());
+
+/// `true` the first time it is called for a session. The settings `Arc` is shared by all
+/// connection attempts of one session (including auto-reconnects), so a later call for the
+/// same `Arc` is a reconnection: the program is already running there.
+fn first_connection(settings: &Arc<ConnectionSettings>) -> bool {
+    let Ok(mut started) = STARTED.lock() else {
+        return true;
+    };
+    started.retain(|w| w.strong_count() > 0);
+    if started.iter().any(|w| w.as_ptr() == Arc::as_ptr(settings)) {
+        return false;
+    }
+    started.push(Arc::downgrade(settings));
+    true
+}
 
 /// Register the RAIL channel on `connector` (only in RemoteApp mode).
+///
+/// Client Execute is sent on the first connection of a session only; after an
+/// auto-reconnect the program is still running and the UI receives [`RailEvent::Reset`].
 pub fn attach(connector: &mut ClientConnector, ctx: &EngineContext) {
     if !ctx.settings.remote_application_mode {
         return;
     }
     let size = connector.config.desktop_size;
-    let cfg = RailConfig::new(&ctx.settings, (size.width, size.height));
+    let reconnect = !first_connection(&ctx.settings);
+    let cfg = RailConfig::new(&ctx.settings, (size.width, size.height), reconnect);
     if ctx.settings.disable_remote_app_caps_check {
         info!(
             "disableremoteappcapscheck is set; the RemoteApp capability check cannot be skipped by this client"
         );
     }
     connector.attach_static_channel(RailProcessor::new(cfg));
+}
+
+/// The desktop size changed: re-send work area and display size; returns the bytes to write.
+pub fn on_desktop_resized(stage: &mut ActiveStage, width: u16, height: u16) -> Vec<u8> {
+    let Some(p) = stage.get_svc_processor_mut::<RailProcessor>() else {
+        return Vec::new();
+    };
+    let msgs = p.desktop_resized(width, height);
+    if msgs.is_empty() {
+        return Vec::new();
+    }
+    stage
+        .process_svc_processor_messages(SvcProcessorMessages::<RailProcessor>::new(msgs))
+        .unwrap_or_else(|e| {
+            tracing::warn!("RAIL: cannot encode display change: {}", e.report());
+            Vec::new()
+        })
 }
 
 /// Apply a UI command; returns the bytes to write to the server (possibly empty).

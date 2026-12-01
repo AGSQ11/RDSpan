@@ -55,7 +55,11 @@ impl Controller {
         creds: Option<Credentials>,
     ) {
         let snapshot = settings.borrow().clone();
-        let handle = rdspan_core::engine::spawn(snapshot.clone(), creds.clone());
+        let handle = rdspan_core::engine::spawn_with_monitors(
+            snapshot.clone(),
+            creds.clone(),
+            session::monitors::engine_monitors(&snapshot),
+        );
         // Keeps the application alive for the whole session.
         let guard = RefCell::new(Some(self.app.hold()));
         let slot: Rc<RefCell<Option<SessionWindow>>> = Rc::default();

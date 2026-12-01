@@ -19,7 +19,7 @@ use clap::Parser;
 use gtk4::glib;
 use gtk4::prelude::*;
 use rdspan_core::engine::rail::{
-    RailEvent, RailExecResult, RailRect, RailShowState, RailWindow, style,
+    RailEvent, RailExecResult, RailMoveType, RailRect, RailShowState, RailWindow, style,
 };
 use rdspan_core::engine::{self, EngineCommand, EngineEvent, FrameUpdate};
 use rdspan_core::settings::{AuthenticationLevel, ConnectionSettings, Credentials};
@@ -158,7 +158,7 @@ fn run(app: &gtk4::Application, args: &Args) {
         mgr.handle_frame(&demo_desktop(1024, 768));
         mgr.handle_event(RailEvent::Handshake {
             build_number: 9600,
-            extended: true,
+            extended: false, // not a Windows server: bare windows get local frames
         });
         mgr.handle_event(RailEvent::ExecResult {
             result: RailExecResult::Ok,
@@ -177,6 +177,16 @@ fn run(app: &gtk4::Application, args: &Args) {
             w.client_rect = w.rect;
             w.title = "Bare window (moved by server)".into();
             m.handle_event(RailEvent::WindowUpdated(w));
+        });
+        let m = mgr.clone();
+        glib::timeout_add_local_once(Duration::from_millis(2500), move || {
+            // Server asks for a local move while the user holds the button (xdotool).
+            m.handle_event(RailEvent::LocalMoveSize {
+                window_id: 1,
+                started: true,
+                move_type: RailMoveType::Move,
+                pos: (0, 0),
+            });
         });
         let m = mgr.clone();
         glib::timeout_add_local_once(Duration::from_secs(4), move || {

@@ -7,6 +7,7 @@ pub mod canvas;
 pub mod connection_bar;
 pub mod dialogs;
 pub mod input;
+pub mod monitors;
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -23,6 +24,7 @@ use tokio::sync::mpsc::UnboundedSender;
 
 use canvas::{Canvas, ViewMode, ZOOM_LEVELS};
 use connection_bar::{BarActions, BarConfig, ConnectionBar};
+use monitors::{Plan, Slot};
 
 /// Debounce for dynamic resolution requests.
 const RESIZE_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -49,9 +51,30 @@ enum CloseState {
     Closed,
 }
 
+/// How a multi monitor session is opened.
+pub struct MultiOptions {
+    /// What to send to the server and which windows to open.
+    pub plan: Plan,
+    /// Fullscreen each window on its monitor (false in the demo).
+    pub fullscreen: bool,
+}
+
+/// State of a session with one window per monitor.
+struct Multi {
+    plan: Plan,
+    primary_slot: Slot,
+    others: Vec<(Slot, gtk::ApplicationWindow, Canvas)>,
+    /// Per monitor windows are shown (false after Ctrl+Alt+Break: one desktop window).
+    active: Cell<bool>,
+    fullscreen: bool,
+}
+
 struct Inner {
     window: gtk::ApplicationWindow,
     canvas: Canvas,
+    multi: Option<Multi>,
+    need_refresh: Cell<bool>,
+    layout_sent: Cell<bool>,
     commands: UnboundedSender<EngineCommand>,
     initial_credentials: Credentials,
     settings: ConnectionSettings,
@@ -136,18 +159,62 @@ pub fn open_session(
     handle: EngineHandle,
     on_close: Box<dyn Fn()>,
 ) -> SessionWindow {
+    let multi = monitors::discover(settings).map(|plan| MultiOptions {
+        plan,
+        fullscreen: true,
+    });
+    open_session_with_monitors(app, settings, handle, on_close, multi)
+}
+
+/// Fullscreen `window` on monitor `index` of the display list (current monitor when unknown).
+fn fullscreen_on(window: &gtk::ApplicationWindow, index: Option<usize>) {
+    let monitor = index.and_then(|i| {
+        WidgetExt::display(window)
+            .monitors()
+            .item(u32::try_from(i).ok()?)?
+            .downcast::<gtk::gdk::Monitor>()
+            .ok()
+    });
+    match monitor {
+        Some(m) => window.fullscreen_on_monitor(&m),
+        None => window.fullscreen(),
+    }
+}
+
+/// Like [`open_session`] with an explicit multi monitor plan (`None`: one window, the
+/// behaviour of a single monitor session).
+pub fn open_session_with_monitors(
+    app: &gtk::Application,
+    settings: &ConnectionSettings,
+    handle: EngineHandle,
+    on_close: Box<dyn Fn()>,
+    multi_opts: Option<MultiOptions>,
+) -> SessionWindow {
     install_css();
     let EngineHandle {
         commands,
         mut events,
     } = handle;
-    let smart = settings.smart_sizing;
-    let dynamic = settings.dynamic_resolution && !smart;
-    let (dw, dh) = (
-        settings.desktop_width.unwrap_or(1024),
-        settings.desktop_height.unwrap_or(768),
-    );
+    // One monitor selected: the single window path, but fullscreen at the monitor size.
+    let single_monitor = multi_opts.as_ref().is_some_and(|o| o.plan.slots.len() == 1);
+    let is_multi = multi_opts.as_ref().is_some_and(|o| o.plan.slots.len() > 1);
+    let smart = settings.smart_sizing && multi_opts.is_none();
+    let dynamic = settings.dynamic_resolution && !smart && multi_opts.is_none();
+    let (dw, dh) = match &multi_opts {
+        Some(o) => o.plan.desktop,
+        None => (
+            settings.desktop_width.unwrap_or(1024),
+            settings.desktop_height.unwrap_or(768),
+        ),
+    };
     let canvas = Canvas::new(dw, dh, smart);
+    let primary_slot = multi_opts
+        .as_ref()
+        .filter(|_| is_multi)
+        .map(|o| *o.plan.primary());
+    if let Some(slot) = &primary_slot {
+        canvas.set_view(Some(slot.view));
+    }
 
     let title = if settings.full_address.is_empty() {
         "Remote Desktop".to_string()
@@ -194,14 +261,22 @@ pub fn open_session(
     // Window size: fit the desktop when it fits the monitor, else scroll.
     let sf = window.scale_factor().max(1);
     let (ww, wh) = (dw as i32 / sf, dh as i32 / sf);
-    match first_monitor_size(&WidgetExt::display(&window)) {
-        Some((mw, mh)) if !smart && (ww > mw - 40 || wh > mh - 140) => {
-            window.set_default_size((ww).min(mw - 40), (wh).min(mh - 140));
-        }
-        _ if smart => window.set_default_size(ww.min(1280), wh.min(800)),
-        _ => {
-            canvas.widget().set_propagate_natural_width(true);
-            canvas.widget().set_propagate_natural_height(true);
+    if let Some(slot) = &primary_slot {
+        let s = slot.scale.max(1);
+        window.set_default_size(
+            (slot.view.w as i32 / s).max(1),
+            (slot.view.h as i32 / s).max(1),
+        );
+    } else {
+        match first_monitor_size(&WidgetExt::display(&window)) {
+            Some((mw, mh)) if !smart && (ww > mw - 40 || wh > mh - 140) => {
+                window.set_default_size((ww).min(mw - 40), (wh).min(mh - 140));
+            }
+            _ if smart => window.set_default_size(ww.min(1280), wh.min(800)),
+            _ => {
+                canvas.widget().set_propagate_natural_width(true);
+                canvas.widget().set_propagate_natural_height(true);
+            }
         }
     }
 
@@ -243,9 +318,47 @@ pub fn open_session(
     };
     bar.attach(&overlay, &window);
 
+    let multi = match (&multi_opts, primary_slot) {
+        (Some(o), Some(primary_slot)) => {
+            let others = o
+                .plan
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, sl)| !sl.is_primary)
+                .map(|(n, sl)| {
+                    let c = canvas.new_sibling(sl.view);
+                    let w = gtk::ApplicationWindow::builder()
+                        .application(app)
+                        .title(format!("{title} (monitor {})", n + 1))
+                        .build();
+                    w.set_child(Some(c.widget()));
+                    let s = sl.scale.max(1);
+                    w.set_default_size(
+                        (sl.view.w as i32 / s).max(1),
+                        (sl.view.h as i32 / s).max(1),
+                    );
+                    w.connect_fullscreened_notify(|w| w.set_decorated(!w.is_fullscreen()));
+                    (*sl, w, c)
+                })
+                .collect();
+            Some(Multi {
+                plan: o.plan.clone(),
+                primary_slot,
+                others,
+                active: Cell::new(true),
+                fullscreen: o.fullscreen,
+            })
+        }
+        _ => None,
+    };
+
     let inner = Rc::new(Inner {
         window: window.clone(),
         canvas: canvas.clone(),
+        multi,
+        need_refresh: Cell::new(false),
+        layout_sent: Cell::new(false),
         commands: commands.clone(),
         initial_credentials: Credentials {
             username: settings.username.clone(),
@@ -282,23 +395,34 @@ pub fn open_session(
     // Input.
     let toggle: Rc<dyn Fn()> = {
         let w = window.clone();
+        let weak = Rc::downgrade(&inner);
         Rc::new(move || {
-            if w.is_fullscreen() {
+            if let Some(i) = weak.upgrade()
+                && i.multi.is_some()
+            {
+                // Multi monitor: leave per monitor full screen for one windowed desktop
+                // view with scrollbars, and back (mstsc).
+                i.toggle_multi();
+            } else if w.is_fullscreen() {
                 w.unfullscreen();
             } else {
                 w.fullscreen();
             }
         })
     };
-    input::install(
-        &window,
-        &canvas,
+    let input = input::Input::new(
         commands,
         input::InputConfig {
             keyboard_hook: settings.keyboard_hook,
             toggle_fullscreen: toggle,
         },
     );
+    input.install_window(&window, &canvas);
+    if let Some(m) = &inner.multi {
+        for (_, w, c) in &m.others {
+            input.install_window(w, c);
+        }
+    }
 
     // Full screen handling.
     {
@@ -314,11 +438,18 @@ pub fn open_session(
             }
         });
     }
-    if settings.screen_mode == ScreenMode::FullScreen {
+    if let Some(m) = &inner.multi {
+        if m.fullscreen {
+            fullscreen_on(&window, m.primary_slot.monitor);
+            for (slot, w, _) in &m.others {
+                fullscreen_on(w, slot.monitor);
+            }
+        }
+    } else if single_monitor {
+        window.fullscreen();
+    } else if settings.screen_mode == ScreenMode::FullScreen {
         if settings.span_monitors || settings.use_multimon {
-            tracing::warn!(
-                "multi-monitor spanning is not implemented: using full screen on the current monitor"
-            );
+            tracing::warn!("no monitors found: using full screen on the current monitor");
         }
         window.fullscreen();
     }
@@ -333,26 +464,29 @@ pub fn open_session(
         });
     }
 
-    // Close handling.
-    {
-        let inner = inner.clone();
-        window.connect_close_request(move |_| {
+    // Close handling (every window of the session closes the whole session).
+    let all_windows = std::iter::once(window.clone()).chain(
+        inner
+            .multi
+            .iter()
+            .flat_map(|m| m.others.iter().map(|(_, w, _)| w.clone())),
+    );
+    for w in all_windows {
+        let inner2 = inner.clone();
+        w.connect_close_request(move |_| {
             if matches!(
-                inner.state.get(),
+                inner2.state.get(),
                 CloseState::Disconnected | CloseState::Closed
             ) {
-                inner.finish_close();
+                inner2.finish_close();
                 return glib::Propagation::Proceed;
             }
-            inner.begin_close();
+            inner2.begin_close();
             glib::Propagation::Stop
         });
-    }
-
-    // Safety net: a destroy that bypasses close-request still disconnects and calls on_close.
-    {
+        // Safety net: a destroy that bypasses close-request still disconnects and calls on_close.
         let weak = Rc::downgrade(&inner);
-        window.connect_destroy(move |_| {
+        w.connect_destroy(move |_| {
             if let Some(i) = weak.upgrade() {
                 i.finish_close();
             }
@@ -386,8 +520,26 @@ impl SessionWindow {
         self.inner.window.upcast_ref()
     }
 
+    /// Every window of the session, primary first (one per monitor in multi monitor mode).
+    pub fn windows(&self) -> Vec<gtk::Window> {
+        let mut v = vec![self.inner.window.clone().upcast::<gtk::Window>()];
+        if let Some(m) = &self.inner.multi {
+            v.extend(
+                m.others
+                    .iter()
+                    .map(|(_, w, _)| w.clone().upcast::<gtk::Window>()),
+            );
+        }
+        v
+    }
+
     /// Show the window and focus the canvas.
     pub fn present(&self) {
+        if let Some(m) = &self.inner.multi {
+            for (_, w, _) in &m.others {
+                w.present();
+            }
+        }
         self.inner.window.present();
         self.inner.canvas.area().grab_focus();
     }
@@ -461,10 +613,22 @@ impl Inner {
                 tracing::info!(width, height, server_name, "session connected");
                 self.canvas
                     .resize_desktop(u32::from(width), u32::from(height));
+                self.relayout_views();
                 self.connected.set(true);
                 self.last_resize.set(Some((width, height)));
                 if self.dynamic {
                     self.schedule_resize();
+                }
+                // Display Control is up soon after connecting: the engine queues the
+                // layout until then.
+                if let Some(m) = &self.multi
+                    && !self.layout_sent.replace(true)
+                {
+                    self.send(EngineCommand::MonitorLayout(m.plan.specs.clone()));
+                }
+                // After a reconnect the canvas was cleared: ask for the whole screen.
+                if self.need_refresh.replace(false) {
+                    self.send(EngineCommand::RefreshScreen);
                 }
             }
             EngineEvent::Frame(f) => {
@@ -472,14 +636,27 @@ impl Inner {
                     self.status.set_visible(false);
                 }
                 self.canvas.apply_frame(&f);
+                if let Some(m) = &self.multi {
+                    for (_, _, c) in &m.others {
+                        c.invalidate();
+                    }
+                }
                 self.frames_applied.set(self.frames_applied.get() + 1);
             }
             EngineEvent::DesktopResized { width, height } => {
                 self.canvas
                     .resize_desktop(u32::from(width), u32::from(height));
+                self.relayout_views();
                 self.last_resize.set(Some((width, height)));
             }
-            EngineEvent::Pointer(p) => self.canvas.set_pointer(&p),
+            EngineEvent::Pointer(p) => {
+                self.canvas.set_pointer(&p);
+                if let Some(m) = &self.multi {
+                    for (_, _, c) in &m.others {
+                        c.set_pointer(&p);
+                    }
+                }
+            }
             EngineEvent::TrustRequest {
                 request_id,
                 host,
@@ -568,6 +745,15 @@ impl Inner {
             EngineEvent::Rail(_) => {}
             EngineEvent::LogonMessage(m) => self.show_banner(&m),
             EngineEvent::Reconnecting { attempt, max } => {
+                // Blank canvas under the status overlay; the next Connected asks for a
+                // full redraw.
+                self.canvas.clear();
+                if let Some(m) = &self.multi {
+                    for (_, _, c) in &m.others {
+                        c.invalidate();
+                    }
+                }
+                self.need_refresh.set(true);
                 self.got_frame.set(false);
                 self.show_status(&format!("Attempting to reconnect ({attempt} of {max})"));
             }
@@ -657,6 +843,11 @@ impl Inner {
         if let Some(c) = &self.clipboard {
             c.detach();
         }
+        if let Some(m) = &self.multi {
+            for (_, w, _) in &m.others {
+                w.destroy();
+            }
+        }
         self.window.destroy();
         (self.on_close)();
         // Break the self reference; everything is freed once GTK drops the window.
@@ -666,6 +857,7 @@ impl Inner {
 
     /// Restore button: leave full screen and size the window to the desktop plus header.
     fn restore_window(&self) {
+        self.set_multi_active(false);
         self.window.unfullscreen();
         self.header.set_visible(true);
         let (_, header_h, _, _) = self.header.measure(gtk::Orientation::Vertical, -1);
@@ -678,6 +870,62 @@ impl Inner {
             h = h.min(mh - 100);
         }
         self.window.set_default_size(w, h);
+    }
+
+    /// Re-derive the viewport of every window after the desktop size changed and
+    /// redraw the sibling windows.
+    fn relayout_views(&self) {
+        let Some(m) = &self.multi else { return };
+        if !m.active.get() {
+            return;
+        }
+        let views = m.plan.views_for(self.canvas.desktop_size());
+        for (n, slot) in m.plan.slots.iter().enumerate() {
+            if slot.is_primary {
+                self.canvas.set_view(Some(views[n]));
+            } else if let Some((_, _, c)) = m.others.iter().find(|(s, _, _)| s == slot) {
+                c.set_view(Some(views[n]));
+            }
+        }
+    }
+
+    /// Show or hide the per monitor windows. Off: one windowed desktop view (the caller
+    /// resizes the primary window).
+    fn set_multi_active(&self, on: bool) {
+        let Some(m) = &self.multi else { return };
+        if m.active.replace(on) == on {
+            return;
+        }
+        if on {
+            self.canvas.set_view(Some(m.primary_slot.view));
+            for (slot, w, c) in &m.others {
+                c.set_view(Some(slot.view));
+                w.set_visible(true);
+                if m.fullscreen {
+                    fullscreen_on(w, slot.monitor);
+                }
+                w.present();
+            }
+            if m.fullscreen {
+                fullscreen_on(&self.window, m.primary_slot.monitor);
+            }
+            self.relayout_views();
+        } else {
+            for (_, w, _) in &m.others {
+                w.unfullscreen();
+                w.set_visible(false);
+            }
+            self.canvas.set_view(None);
+        }
+    }
+
+    fn toggle_multi(&self) {
+        let Some(m) = &self.multi else { return };
+        if m.active.get() {
+            self.restore_window();
+        } else {
+            self.set_multi_active(true);
+        }
     }
 
     fn schedule_resize(self: &Rc<Self>) {

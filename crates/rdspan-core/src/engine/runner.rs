@@ -78,17 +78,20 @@ pub async fn run(
     credentials: Option<Credentials>,
     events: mpsc::Sender<EngineEvent>,
     cmd_rx: mpsc::UnboundedReceiver<EngineCommand>,
+    monitors: Vec<crate::settings::MonitorSpec>,
 ) {
     let (session_tx, mut session_rx) = mpsc::unbounded_channel();
     let (pending, cancel) = router::start(cmd_rx, session_tx.clone());
     // Blocking device discovery (stat, lpstat, PC/SC) off the async threads, 5 s at most.
     let rdpdr = Arc::new(super::rdpdr::prepare(&settings).await);
+    super::audio::warm_probe(&settings).await;
     let ctx = EngineContext {
         egfx: EngineContext::egfx_allowed(&settings),
         rdpdr,
         settings: Arc::new(settings),
         events,
         session_tx,
+        monitors: Arc::new(monitors),
     };
     let reason = drive(&ctx, credentials, &pending, cancel, &mut session_rx).await;
     info!(%reason, "engine finished");
@@ -124,7 +127,13 @@ async fn drive(
 
     let base_creds = creds.clone();
     let original_target = Target::from_settings(&settings);
-    let initial = initial_desktop(&settings);
+    let initial = if super::config::wants_monitors(&settings)
+        && let Some((_, size)) = super::config::initial_monitor_layout(&ctx.monitors)
+    {
+        size
+    } else {
+        initial_desktop(&settings)
+    };
     let max = reconnect::max_retries(settings.autoreconnect_max_retries);
     let mut state = SessionState::default();
     let mut target = original_target.clone();

@@ -15,19 +15,24 @@ pub enum Decorations {
     Never,
 }
 
-/// Whether `w` should get a local title bar and borders.
+/// Whether `w` should get a local title bar and borders. `windows_server` is `true` when
+/// the server used HandshakeEx, which only Windows does.
 ///
 /// The server normally draws the non-client area itself (then the window rectangle is
 /// larger than the client rectangle and a local frame would be a second one). A server that
 /// sends bare client windows (xrdp) needs the local frame for move, resize and close.
-pub fn local_decorations(w: &RailWindow, mode: Decorations) -> bool {
+pub fn local_decorations(w: &RailWindow, mode: Decorations, windows_server: bool) -> bool {
     if w.is_popup_without_caption() {
         return false;
     }
     match mode {
         Decorations::Never => false,
         Decorations::Always => true,
-        Decorations::Auto => !w.has_server_frame() && !(w.is_tool_window() && !has_caption(w)),
+        // A Windows server (it used the extended handshake) always draws its own frames;
+        // a bare window from any other server needs a local frame to be movable.
+        Decorations::Auto => {
+            !windows_server && !w.has_server_frame() && !(w.is_tool_window() && !has_caption(w))
+        }
     }
 }
 
@@ -111,6 +116,12 @@ pub fn server_rect_for(
     }
 }
 
+/// Windows that must never take focus or report activation: popups without caption (menus,
+/// drop-downs), tool windows without caption and `WS_EX_NOACTIVATE` windows.
+pub fn is_passive(w: &RailWindow) -> bool {
+    w.is_no_activate() || w.is_popup_without_caption() || (w.is_tool_window() && !has_caption(w))
+}
+
 /// Style bit helper used for tooltips in logs.
 pub fn describe(w: &RailWindow) -> String {
     format!(
@@ -150,20 +161,21 @@ mod tests {
     #[test]
     fn decoration_policy() {
         let framed = win();
-        assert!(!local_decorations(&framed, Decorations::Auto));
-        assert!(local_decorations(&framed, Decorations::Always));
-        assert!(!local_decorations(&framed, Decorations::Never));
+        assert!(!local_decorations(&framed, Decorations::Auto, false));
+        assert!(local_decorations(&framed, Decorations::Always, false));
+        assert!(!local_decorations(&framed, Decorations::Never, false));
         let bare = RailWindow {
             client_rect: framed.rect,
             ..framed.clone()
         };
-        assert!(local_decorations(&bare, Decorations::Auto));
+        assert!(local_decorations(&bare, Decorations::Auto, false));
+        assert!(!local_decorations(&bare, Decorations::Auto, true));
         let popup = RailWindow {
             style: style::POPUP,
             client_rect: framed.rect,
             ..framed
         };
-        assert!(!local_decorations(&popup, Decorations::Always));
+        assert!(!local_decorations(&popup, Decorations::Always, false));
     }
 
     #[test]

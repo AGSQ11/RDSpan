@@ -254,11 +254,11 @@ fn establish_list_connect_transmit_disconnect_round_trip() {
     let ctx = r.establish();
 
     // ListReadersW: the name arrives as a UTF-16 multistring.
-    let o = r.now(ScardIoCtlCode::ListReadersW, list_readers(ctx));
+    let o = r.later(ScardIoCtlCode::ListReadersW, list_readers(ctx));
     assert_eq!((o.io_status, o.rc()), (0, 0));
     assert!(o.contains(&utf16(READER)));
     // ANSI variant answers in ANSI.
-    let o = r.now(ScardIoCtlCode::ListReadersA, list_readers(ctx));
+    let o = r.later(ScardIoCtlCode::ListReadersA, list_readers(ctx));
     assert!(o.contains(READER.as_bytes()) && !o.contains(&utf16(READER)));
     // A zero-length buffer is a size probe.
     let probe = ScardCall::ListReadersCall(ListReadersCall {
@@ -269,7 +269,7 @@ fn establish_list_connect_transmit_disconnect_round_trip() {
             _ => unreachable!(),
         }
     });
-    let o = r.now(ScardIoCtlCode::ListReadersW, probe);
+    let o = r.later(ScardIoCtlCode::ListReadersW, probe);
     assert_eq!(o.rc(), 0);
     assert_eq!(
         o.u32_at(4) as usize,
@@ -437,6 +437,11 @@ fn status_change_timeout_is_reported() {
         gsc(ctx, 120, vec![state_for(READER, ev)]),
     );
     assert_eq!(o.rc(), 0x8010_000A, "SCARD_E_TIMEOUT");
+    // Like the Windows backend, the timeout still carries the sampled states: nothing
+    // changed, so event = current without CHANGED, counter kept.
+    assert_eq!(o.u32_at(4), 1, "one reader state");
+    assert_eq!(o.u32_at(16), ev, "current state echoed");
+    assert_eq!(o.u32_at(20), ev, "event state = current, CHANGED cleared");
     assert!(t0.elapsed() >= Duration::from_millis(100));
 }
 
@@ -507,7 +512,7 @@ fn errors_become_return_codes_never_dropped_requests() {
 
     // No readers: SCARD_E_NO_READERS_AVAILABLE, io status still success.
     let ctx = r.establish();
-    let o = r.now(ScardIoCtlCode::ListReadersW, list_readers(ctx));
+    let o = r.later(ScardIoCtlCode::ListReadersW, list_readers(ctx));
     assert_eq!((o.io_status, o.rc()), (0, 0x8010_002E));
 
     // Unknown context handle.
@@ -630,7 +635,7 @@ fn fixed_answers_for_cache_icon_groups_type_and_admin() {
     assert_eq!(o.rc(), 0);
     assert!(o.contains(&utf16(DEFAULT_GROUP)));
 
-    let o = r.now(
+    let o = r.later(
         ScardIoCtlCode::GetDeviceTypeId,
         ScardCall::GetDeviceTypeIdCall(GetDeviceTypeIdCall {
             context: ctx,
@@ -639,7 +644,7 @@ fn fixed_answers_for_cache_icon_groups_type_and_admin() {
         }),
     );
     assert_eq!((o.rc(), o.u32_at(4)), (0, 0x20));
-    let o = r.now(
+    let o = r.later(
         ScardIoCtlCode::GetDeviceTypeId,
         ScardCall::GetDeviceTypeIdCall(GetDeviceTypeIdCall {
             context: ctx,
@@ -689,7 +694,7 @@ fn fixed_answers_for_cache_icon_groups_type_and_admin() {
     assert_eq!(o.rc(), 0);
     let o = r.now(ScardIoCtlCode::ReleaseTartedEvent, ScardCall::Unsupported);
     assert_eq!(o.rc(), 0);
-    let o = r.now(
+    let o = r.later(
         ScardIoCtlCode::IsValidContext,
         ScardCall::ContextCall(ContextCall { context: ctx }),
     );
@@ -823,4 +828,152 @@ fn atr_mask_matching() {
     assert!(atr_matches(&[0x3B, 0x8F, 0x01], &m));
     assert!(!atr_matches(&[0x3B, 0x7F, 0x01], &m));
     assert!(!atr_matches(&[0x3B, 0x80], &m));
+}
+
+#[test]
+fn release_and_disconnect_survive_a_full_worker_pool() {
+    let mut r = rig();
+    r.fake.add_reader(READER);
+    r.fake.insert_card(READER, &ATR);
+    let ctx = r.establish();
+    let (_, h) = r.connect(ctx, READER, 2);
+    let h = h.expect("handle");
+
+    // The pool is full: ordinary calls fail with NoMemory ...
+    fill_pool(&r);
+    let o = r.now(ScardIoCtlCode::ListReadersW, list_readers(ctx));
+    assert_eq!(o.rc(), 0x8010_0006, "SCARD_E_NO_MEMORY");
+    // ... but Disconnect still releases the card in PC/SC, on a cleanup thread.
+    fill_pool(&r);
+    let o = r.now(ScardIoCtlCode::Disconnect, hcard(h, 0));
+    assert_eq!(o.rc(), 0);
+    wait_until(|| r.fake.card_count() == 0, "card released");
+    wait_until(
+        || lock(&r.be.shared.tables).cards.is_empty(),
+        "handle forgotten",
+    );
+    // And so does ReleaseContext.
+    fill_pool(&r);
+    let o = r.now(
+        ScardIoCtlCode::ReleaseContext,
+        ScardCall::ContextCall(ContextCall { context: ctx }),
+    );
+    assert_eq!(o.rc(), 0);
+    wait_until(|| r.fake.context_count() == 0, "context released");
+    wait_until(
+        || lock(&r.be.shared.tables).contexts.is_empty(),
+        "context forgotten",
+    );
+}
+
+fn fill_pool(r: &Rig) {
+    r.be.shared.live.store(MAX_PENDING, Ordering::SeqCst);
+}
+
+fn wait_until(mut f: impl FnMut() -> bool, what: &str) {
+    let end = Instant::now() + Duration::from_secs(3);
+    while !f() {
+        assert!(Instant::now() < end, "timed out: {what}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn live_worker_count_returns_to_zero() {
+    let mut r = rig();
+    r.fake.add_reader(READER);
+    let ctx = r.establish();
+    for _ in 0..5 {
+        r.later(ScardIoCtlCode::ListReadersW, list_readers(ctx));
+    }
+    wait_until(
+        || r.be.shared.live.load(Ordering::SeqCst) == 0,
+        "workers finished",
+    );
+}
+
+#[test]
+fn disconnect_failure_with_dead_service_still_forgets_the_handle() {
+    let mut r = rig();
+    r.fake.add_reader(READER);
+    r.fake.insert_card(READER, &ATR);
+    let ctx = r.establish();
+    let (_, h) = r.connect(ctx, READER, 2);
+    let h = h.expect("handle");
+    r.fake.fail_next("disconnect", ReturnCode::NoService);
+    let o = r.later(ScardIoCtlCode::Disconnect, hcard(h, 0));
+    assert_eq!(o.rc(), 0x8010_001D);
+    assert!(lock(&r.be.shared.tables).cards.is_empty());
+}
+
+#[test]
+fn connect_reply_must_fit_before_the_card_is_touched() {
+    let mut r = rig();
+    r.fake.add_reader(READER);
+    r.fake.insert_card(READER, &ATR);
+    let ctx = r.establish();
+    let req = r.req(ScardIoCtlCode::ConnectW, 8);
+    let v = r.be.handle_call(
+        req,
+        ScardCall::ConnectCall(ConnectCall {
+            reader: READER.into(),
+            common: ConnectCommon {
+                context: ctx,
+                share_mode: 2,
+                preferred_protocols: CardProtocol::from_bits_retain(3),
+            },
+        }),
+    );
+    assert_eq!(
+        decode(v.into_iter().next().expect("reply")).io_status,
+        0xC000_0023
+    );
+    assert_eq!(r.fake.card_count(), 0, "no connected card leaked");
+}
+
+#[test]
+fn transmit_checks_protocol_and_control_reports_length() {
+    let mut r = rig();
+    r.fake.add_reader(READER);
+    r.fake.insert_card(READER, &ATR);
+    r.fake.script_control(0x0031_3520, &[1, 2, 3, 4, 5]);
+    let ctx = r.establish();
+    let (_, h) = r.connect(ctx, READER, 2);
+    let h = h.expect("handle");
+
+    // Active protocol is T=1; an I/O request for T=0 is a mismatch and never reaches the card.
+    let mut c = match xmit(h, &[0x00, 0xA4], 258) {
+        ScardCall::TransmitCall(c) => c,
+        _ => unreachable!(),
+    };
+    c.send_pci.protocol = CardProtocol::from_bits_retain(1);
+    let o = r.later(ScardIoCtlCode::Transmit, ScardCall::TransmitCall(c.clone()));
+    assert_eq!(o.rc(), 0x8010_000F, "SCARD_E_PROTO_MISMATCH");
+    assert!(r.fake.transmitted().is_empty());
+    // With a receive PCI the active protocol is echoed.
+    c.send_pci.protocol = CardProtocol::from_bits_retain(2);
+    c.recv_pci = Some(SCardIORequest {
+        protocol: CardProtocol::from_bits_retain(2),
+        extra_bytes_length: 0,
+        extra_bytes: Vec::new(),
+    });
+    let o = r.later(ScardIoCtlCode::Transmit, ScardCall::TransmitCall(c));
+    assert_eq!(o.rc(), 0);
+    assert!(o.contains(&2u32.to_le_bytes()));
+
+    // Control with a buffer that is too small reports the real length.
+    for (null, size) in [(false, 2u32), (true, 0)] {
+        let o = r.later(
+            ScardIoCtlCode::Control,
+            ScardCall::ControlCall(ControlCall {
+                handle: h,
+                control_code: 0x0031_3520,
+                in_buffer: vec![],
+                out_buffer_is_null: null,
+                out_buffer_size: size,
+            }),
+        );
+        assert_eq!(o.rc(), if null { 0 } else { 0x8010_0008 });
+        assert_eq!(o.u32_at(4), 5, "required length");
+    }
 }

@@ -28,8 +28,10 @@
 //! Limitation: binary (`:b:`) lines are ignored when reading and therefore not
 //! preserved when the file is saved again.
 //!
-//! Input is normalised before parsing: keys, type tags and integer values are
-//! trimmed. A no-BOM file that is not valid UTF-8 is decoded as Latin-1.
+//! Input is normalised before parsing: line endings (CRLF, LF, lone CR, CR CR LF)
+//! are unified, keys, type tags and integer values are trimmed, and a key that
+//! repeats an earlier key in another letter case is folded onto the first
+//! spelling (last value wins). A no-BOM file that is not valid UTF-8 is decoded as Latin-1.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -165,17 +167,31 @@ pub fn decode_rdp_bytes(bytes: &[u8]) -> Result<String, RdpFileError> {
     }
 }
 
+/// Canonicalises line endings: `\r\n`, lone `\r` and `\r\r\n` all become `\n`
+/// (a doubled `\r` yields one extra blank line, which is skipped later).
+fn canonical_eol(text: &str) -> String {
+    text.replace("\r\n", "\n").replace('\r', "\n")
+}
+
 /// Trims keys, type tags and integer values on every line (mstsc tolerates
 /// `screen mode id:i:1 `). Line count is preserved so error line numbers stay
-/// valid. String values are kept verbatim.
+/// valid. String values are kept verbatim. A key that repeats an earlier key
+/// with different letter case is rewritten to the first spelling, so the
+/// property set sees one key and the last value wins deterministically; unknown
+/// keys therefore keep the spelling of their first occurrence.
 fn normalize_lines(text: &str) -> String {
+    let mut first_spelling: HashMap<String, String> = HashMap::new();
     let mut out = String::with_capacity(text.len());
     for line in text.lines() {
         let mut parts = line.splitn(3, ':');
         match (parts.next(), parts.next(), parts.next()) {
             (Some(k), Some(ty), Some(v)) => {
                 let ty = ty.trim();
-                out.push_str(k.trim());
+                let k = k.trim();
+                let k = first_spelling
+                    .entry(k.to_ascii_lowercase())
+                    .or_insert_with(|| k.to_owned());
+                out.push_str(k);
                 out.push(':');
                 out.push_str(ty);
                 out.push(':');
@@ -220,7 +236,8 @@ pub fn parse_rdp_strict(text: &str) -> Result<ConnectionSettings, RdpFileError> 
 /// (`:b:`) lines are not reported.
 pub fn parse_rdp_report(text: &str) -> (ConnectionSettings, Vec<String>) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let parsed = ironrdp_rdpfile::parse(&normalize_lines(text));
+    let text = canonical_eol(text);
+    let parsed = ironrdp_rdpfile::parse(&normalize_lines(&text));
     let lines: Vec<&str> = text.lines().collect();
     let mut bad = Vec::new();
     for err in &parsed.errors {
@@ -678,6 +695,9 @@ pub fn to_rdp_string(settings: &ConnectionSettings) -> String {
     let port = embedded.unwrap_or(s.server_port);
     let address = if port == DEFAULT_PORT {
         host.to_owned()
+    } else if host.contains(':') && !host.starts_with('[') {
+        // Bare IPv6 literal: `::1:3390` would be ambiguous.
+        format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
@@ -810,11 +830,17 @@ pub fn to_rdp_string(settings: &ConnectionSettings) -> String {
         });
     }
 
+    // Keys are case-insensitive for mstsc: keep the first entry per key (known
+    // settings are pushed before `extra`, so they win).
+    let mut seen = std::collections::HashSet::new();
     let mut entries: Vec<Entry> = w
         .entries
         .into_iter()
         .filter(|e| {
             let lower = e.key.to_ascii_lowercase();
+            if !seen.insert(lower.clone()) {
+                return false;
+            }
             // A rewritten file would carry a stale signature: drop it.
             if lower == "signature" || lower == "signscope" {
                 return false;

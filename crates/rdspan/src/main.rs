@@ -8,12 +8,14 @@ use gtk4::glib;
 mod app;
 mod clipboard;
 mod connect;
+mod consent_dialog;
 mod credentials_dialog;
 mod dialog;
 // The demo binary and tests use the parts of the session API the app does not.
 #[allow(dead_code)]
 mod session;
 mod ui_util;
+mod uri;
 
 /// Command line, accepting mstsc style `/v:host` switches and GNU long options.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Parser)]
@@ -50,6 +52,27 @@ pub struct CliArgs {
     /// Edit the given .rdp file instead of connecting (mstsc: /edit file.rdp).
     #[arg(long = "edit", value_name = "FILE")]
     pub edit: Option<PathBuf>,
+    /// Use the restricted admin mode (mstsc: /restrictedAdmin). The engine only warns.
+    #[arg(long = "restricted-admin")]
+    pub restricted_admin: bool,
+    /// Use Remote Guard (mstsc: /remoteGuard).
+    #[arg(long = "remote-guard")]
+    pub remote_guard: bool,
+    /// Always ask for credentials (mstsc: /prompt).
+    #[arg(long = "prompt")]
+    pub prompt: bool,
+    /// Migrate legacy connection files (mstsc: /migrate). Not applicable on Linux.
+    #[arg(long = "migrate")]
+    pub migrate: bool,
+    /// Take control of a session (mstsc: /control). Not supported.
+    #[arg(long = "control")]
+    pub control: bool,
+    /// Shadow a session (mstsc: /shadow:ID). Not supported.
+    #[arg(long = "shadow", value_name = "ID")]
+    pub shadow: Option<String>,
+    /// An `rdp://` URI to connect to (also accepted as the positional argument).
+    #[arg(long = "uri", value_name = "URI")]
+    pub uri: Option<String>,
     /// Print the parsed arguments and continue (debug aid).
     #[arg(long = "dump-args")]
     pub dump_args: bool,
@@ -62,6 +85,10 @@ pub struct CliArgs {
 fn translate_mstsc_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
     let mut out = Vec::new();
     for a in args {
+        if uri::is_rdp_uri(&a) {
+            out.push(format!("--uri={a}"));
+            continue;
+        }
         // Only switches look like "/x" followed by nothing or ':'; absolute
         // paths such as /home/u/a.rdp stay positional.
         let rest = match a.strip_prefix('/') {
@@ -76,6 +103,9 @@ fn translate_mstsc_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> 
             None => (rest, None),
         };
         let long = match name.to_ascii_lowercase().as_str() {
+            "?" => "--help",
+            // mstsc has no bare /h (it is /h:HEIGHT); treat it as help.
+            "h" if value.is_none() => "--help",
             "v" => "--host",
             "f" => "--fullscreen",
             "w" => "--width",
@@ -85,6 +115,12 @@ fn translate_mstsc_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> 
             "admin" => "--admin",
             "public" => "--public",
             "edit" => "--edit",
+            "restrictedadmin" => "--restricted-admin",
+            "remoteguard" => "--remote-guard",
+            "prompt" => "--prompt",
+            "migrate" => "--migrate",
+            "control" => "--control",
+            "shadow" => "--shadow",
             _ => {
                 out.push(a);
                 continue;
@@ -96,6 +132,17 @@ fn translate_mstsc_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> 
         }
     }
     out
+}
+
+/// Switches that exit before any window opens: `(exit code, message)`.
+fn early_exit(cli: &CliArgs) -> Option<(u8, &'static str)> {
+    if cli.migrate {
+        return Some((0, "/migrate is not applicable on Linux"));
+    }
+    if cli.control || cli.shadow.is_some() {
+        return Some((2, "shadowing is not supported"));
+    }
+    None
 }
 
 fn main() -> glib::ExitCode {
@@ -112,6 +159,14 @@ fn main() -> glib::ExitCode {
         println!("{cli:#?}");
     }
     tracing::debug!(?cli, "parsed command line");
+    if let Some((code, msg)) = early_exit(&cli) {
+        if code == 0 {
+            println!("{msg}");
+        } else {
+            eprintln!("rdspan: {msg}");
+        }
+        return glib::ExitCode::from(code);
+    }
 
     app::run(cli)
 }
@@ -132,5 +187,72 @@ mod tests {
         );
         assert_eq!(t(&["/edit", "a.rdp"]), ["--edit", "a.rdp"]);
         assert_eq!(t(&["/home/u/a.rdp"]), ["/home/u/a.rdp"]);
+    }
+
+    #[test]
+    fn translates_extended_switches() {
+        assert_eq!(
+            t(&[
+                "/restrictedAdmin",
+                "/remoteGuard",
+                "/PROMPT",
+                "/multimon",
+                "/span",
+                "/admin",
+                "/public"
+            ]),
+            [
+                "--restricted-admin",
+                "--remote-guard",
+                "--prompt",
+                "--multimon",
+                "--span",
+                "--admin",
+                "--public"
+            ]
+        );
+        assert_eq!(t(&["/?"]), ["--help"]);
+        assert_eq!(t(&["/h"]), ["--help"]);
+        assert_eq!(t(&["/h:600"]), ["--height=600"]);
+        assert_eq!(t(&["/shadow:3", "/control"]), ["--shadow=3", "--control"]);
+        assert_eq!(
+            t(&["rdp://full%20address=s:h"]),
+            ["--uri=rdp://full%20address=s:h"]
+        );
+    }
+
+    fn parse(args: &[&str]) -> CliArgs {
+        let v = t(args);
+        CliArgs::try_parse_from(std::iter::once("rdspan".to_string()).chain(v)).unwrap()
+    }
+
+    #[test]
+    fn full_command_line() {
+        let c = parse(&[
+            "/v:srv:3390",
+            "/f",
+            "/w:800",
+            "/h:600",
+            "/restrictedAdmin",
+            "/prompt",
+            "a.rdp",
+        ]);
+        assert_eq!(c.host.as_deref(), Some("srv:3390"));
+        assert!(c.fullscreen && c.restricted_admin && c.prompt);
+        assert_eq!((c.width, c.height), (Some(800), Some(600)));
+        assert_eq!(c.file, Some("a.rdp".into()));
+        let c = parse(&["/edit", "x.rdp"]);
+        assert_eq!(c.edit, Some("x.rdp".into()));
+        let c = parse(&["rdp://srv:3390"]);
+        assert_eq!(c.uri.as_deref(), Some("rdp://srv:3390"));
+        assert!(CliArgs::try_parse_from(["rdspan", "--help"]).is_err());
+    }
+
+    #[test]
+    fn early_exits() {
+        assert_eq!(early_exit(&parse(&["/migrate"])).map(|e| e.0), Some(0));
+        assert_eq!(early_exit(&parse(&["/control"])).map(|e| e.0), Some(2));
+        assert_eq!(early_exit(&parse(&["/shadow:1"])).map(|e| e.0), Some(2));
+        assert!(early_exit(&parse(&["/v:h"])).is_none());
     }
 }

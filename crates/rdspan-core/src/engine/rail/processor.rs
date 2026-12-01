@@ -31,7 +31,10 @@ use super::events::{
 use super::tracker::WindowTracker;
 use crate::settings::ConnectionSettings;
 
-/// Build number the client reports (Windows 7 SP1, as other RAIL clients do).
+/// Build number the client reports. 7601 (Windows 7 SP1) is what FreeRDP reports; servers
+/// only use it to pick between old and new behaviours and 7601 is accepted everywhere,
+/// while claiming a newer build would promise features (for example Windows 10 RAIL
+/// extensions) this client does not implement.
 pub const CLIENT_BUILD_NUMBER: u32 = 7601;
 
 /// Client status flags: local move/size, auto-reconnect, resize margins in window orders.
@@ -110,15 +113,24 @@ pub struct RailConfig {
     pub exec: Option<ExecRequest>,
     /// Client status flags.
     pub status_flags: u32,
+    /// This is a reconnection of an existing session (auto-reconnect): the program is
+    /// already running, so Client Execute is skipped and the UI gets a
+    /// [`RailEvent::Reset`] to drop stale windows before the server resends its state.
+    pub reconnect: bool,
 }
 
 impl RailConfig {
     /// Configuration for `settings` on a desktop of `desktop` size.
-    pub fn new(settings: &ConnectionSettings, desktop: (u16, u16)) -> Self {
+    pub fn new(settings: &ConnectionSettings, desktop: (u16, u16), reconnect: bool) -> Self {
         Self {
             desktop,
-            exec: ExecRequest::from_settings(settings),
+            exec: if reconnect {
+                None
+            } else {
+                ExecRequest::from_settings(settings)
+            },
             status_flags: CLIENT_STATUS_FLAGS,
+            reconnect,
         }
     }
 }
@@ -151,14 +163,41 @@ impl RailProcessor {
 
     /// New processor.
     pub fn new(cfg: RailConfig) -> Self {
+        let events = if cfg.reconnect {
+            vec![RailEvent::Reset]
+        } else {
+            Vec::new()
+        };
         Self {
             cfg,
             phase: Phase::AwaitHandshake,
             server_build: None,
             server_flags: 0,
             tracker: WindowTracker::new(),
-            events: Vec::new(),
+            events,
         }
+    }
+
+    /// The desktop size changed: tell the server the new work area and display size.
+    pub fn desktop_resized(&mut self, width: u16, height: u16) -> Vec<SvcMessage> {
+        self.cfg.desktop = (width, height);
+        if !self.is_running() {
+            return Vec::new();
+        }
+        let screen = SystemParameterRectangle {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        let pdus = [
+            ClientSystemParameter::WorkArea(screen),
+            ClientSystemParameter::DisplayChange(screen),
+        ]
+        .into_iter()
+        .map(|parameter| RailPdu::ClientSystemParameters(ClientSystemParametersPdu { parameter }))
+        .collect();
+        self.encode_all(pdus)
     }
 
     /// Whether the handshake is complete.
@@ -572,6 +611,7 @@ mod tests {
                 arguments: "-e top".into(),
             }),
             status_flags: CLIENT_STATUS_FLAGS,
+            reconnect: false,
         }
     }
 
@@ -933,5 +973,44 @@ mod tests {
         let t = RailExecResult::FileNotFound.describe("||xterm");
         assert!(t.starts_with("The remote computer could not start the program ||xterm"));
         assert!(RailExecResult::Ok.is_ok());
+    }
+
+    #[test]
+    fn reconnect_skips_execute_and_resets() {
+        let mut c = cfg();
+        c.reconnect = true;
+        c.exec = None;
+        let mut p = RailProcessor::new(c);
+        assert_eq!(p.take_events(), vec![RailEvent::Reset]);
+        let out = feed(
+            &mut p,
+            &RailPdu::Handshake(HandshakePdu { build_number: 1 }),
+        );
+        assert!(!out.iter().any(|p| matches!(p, RailPdu::Execute(_))));
+        let s = ConnectionSettings {
+            remote_application_program: "x".into(),
+            ..ConnectionSettings::default()
+        };
+        assert!(RailConfig::new(&s, (1, 1), true).exec.is_none());
+        assert!(RailConfig::new(&s, (1, 1), false).exec.is_some());
+    }
+
+    #[test]
+    fn desktop_resize_resends_work_area() {
+        let mut p = RailProcessor::new(cfg());
+        assert!(p.desktop_resized(800, 600).is_empty());
+        feed(
+            &mut p,
+            &RailPdu::Handshake(HandshakePdu { build_number: 1 }),
+        );
+        let msgs = p.desktop_resized(800, 600);
+        assert_eq!(msgs.len(), 2);
+        let raw = msgs[0].encode_unframed_pdu().expect("enc");
+        assert!(matches!(
+            decode::<RailPdu>(&raw).expect("dec"),
+            RailPdu::ClientSystemParameters(ClientSystemParametersPdu {
+                parameter: ClientSystemParameter::WorkArea(r)
+            }) if r.right == 800 && r.bottom == 600
+        ));
     }
 }

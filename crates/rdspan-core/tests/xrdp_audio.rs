@@ -71,10 +71,10 @@ async fn playback_and_capture_stay_connected() {
     let start = Instant::now();
     let mut connected_at = None;
     while start.elapsed() < Duration::from_secs(90) {
-        if let Some(t) = connected_at {
-            if Instant::now().duration_since(t) > Duration::from_secs(12) {
-                break;
-            }
+        if let Some(t) = connected_at
+            && Instant::now().duration_since(t) > Duration::from_secs(12)
+        {
+            break;
         }
         let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), h.events.recv()).await
         else {

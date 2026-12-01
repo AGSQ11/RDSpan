@@ -16,6 +16,7 @@ use ironrdp_pdu::rdp::client_info::{
 use crate::keymap;
 use crate::settings::{
     AudioCaptureMode, AudioMode, ColorDepth, ConnectionSettings, ConnectionType, Credentials,
+    MonitorSpec,
 };
 
 /// Smallest and largest desktop dimension the protocol accepts.
@@ -79,6 +80,8 @@ pub struct ConfigOptions {
     pub client_name: String,
     /// Windows keyboard layout id.
     pub keyboard_layout: u32,
+    /// Local monitors for the initial GCC layout (used only for multimon / span).
+    pub monitors: Vec<MonitorSpec>,
 }
 
 impl ConfigOptions {
@@ -90,8 +93,57 @@ impl ConfigOptions {
             timezone: local_timezone_info(),
             client_name: client_name(),
             keyboard_layout: keyboard_layout_or_default(),
+            monitors: Vec::new(),
         }
     }
+}
+
+/// Whether the settings ask for a multi monitor session (`use multimon` / `span monitors`).
+pub fn wants_monitors(settings: &ConnectionSettings) -> bool {
+    settings.use_multimon || settings.span_monitors
+}
+
+/// The GCC Client Monitor Data for `specs` and the bounding virtual desktop size.
+///
+/// The primary monitor (or the first) is moved to 0,0 and the others keep their relative
+/// positions. Returns `None` for no monitors or a layout of more than 16.
+pub fn initial_monitor_layout(
+    specs: &[MonitorSpec],
+) -> Option<(ironrdp_pdu::gcc::ClientMonitorData, (u16, u16))> {
+    use ironrdp_pdu::gcc::{ClientMonitorData, Monitor, MonitorFlags};
+    if specs.is_empty() || specs.len() > 16 {
+        return None;
+    }
+    let pi = specs.iter().position(|m| m.is_primary).unwrap_or(0);
+    let (ox, oy) = (specs[pi].x, specs[pi].y);
+    let edge = |v: u32| i32::try_from(v).unwrap_or(i32::MAX);
+    let mut monitors: Vec<Monitor> = specs
+        .iter()
+        .enumerate()
+        .map(|(i, m)| {
+            let (l, t) = (m.x.saturating_sub(ox), m.y.saturating_sub(oy));
+            Monitor {
+                left: l,
+                top: t,
+                right: l.saturating_add(edge(m.width.max(1)) - 1),
+                bottom: t.saturating_add(edge(m.height.max(1)) - 1),
+                flags: if i == pi {
+                    MonitorFlags::PRIMARY
+                } else {
+                    MonitorFlags::empty()
+                },
+            }
+        })
+        .collect();
+    let primary = monitors.remove(pi);
+    monitors.insert(0, primary);
+    let minx = monitors.iter().map(|m| m.left).min()?;
+    let miny = monitors.iter().map(|m| m.top).min()?;
+    let maxx = monitors.iter().map(|m| m.right).max()?;
+    let maxy = monitors.iter().map(|m| m.bottom).max()?;
+    let w = u32::try_from(maxx - minx + 1).ok()?;
+    let h = u32::try_from(maxy - miny + 1).ok()?;
+    Some((ClientMonitorData { monitors }, clamp_desktop(w, h)))
 }
 
 fn keyboard_layout_or_default() -> u32 {
@@ -300,19 +352,9 @@ pub fn build_config(
         BitmapCodecs(Vec::new())
     };
 
-    let alternate_shell = if !settings.alternate_shell.is_empty() {
-        settings.alternate_shell.clone()
-    } else if settings.remote_application_mode && !settings.remote_application_program.is_empty() {
-        // `remoteapplicationprogram` may already be an alias (`||alias`).
-        let p = &settings.remote_application_program;
-        if p.starts_with("||") {
-            p.clone()
-        } else {
-            format!("||{p}")
-        }
-    } else {
-        String::new()
-    };
+    // In RemoteApp mode the connector sends empty shell data; the program goes over the
+    // RAIL channel (`rail::ExecRequest`).
+    let alternate_shell = settings.alternate_shell.clone();
 
     let autologon =
         !settings.prompt_for_credentials && (!username.is_empty() || creds.password.is_some());
@@ -323,13 +365,18 @@ pub fn build_config(
         RequestData::LoadBalance(_) | RequestData::None => None,
     };
 
+    let layout = wants_monitors(settings)
+        .then(|| initial_monitor_layout(&opts.monitors))
+        .flatten();
     Ok(Config {
         desktop_size: {
-            let (width, height) =
-                clamp_desktop(u32::from(opts.desktop.0), u32::from(opts.desktop.1));
+            let (width, height) = match &layout {
+                Some((_, size)) => *size,
+                None => clamp_desktop(u32::from(opts.desktop.0), u32::from(opts.desktop.1)),
+            };
             DesktopSize { width, height }
         },
-        monitor_layout: None,
+        monitor_layout: layout.map(|(l, _)| l),
         desktop_scale_factor: settings.desktop_scale_factor.unwrap_or(100),
         desktop_physical_size: None,
         desktop_orientation: None,
@@ -363,11 +410,6 @@ pub fn build_config(
         remote_application_mode: settings.remote_application_mode,
         rail_support_level: if settings.remote_application_mode {
             RailSupportLevel::SUPPORTED
-                | RailSupportLevel::DOCKED_LANGBAR_SUPPORTED
-                | RailSupportLevel::SHELL_INTEGRATION_SUPPORTED
-                | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED
-                | RailSupportLevel::SERVER_TO_CLIENT_IME_SYNC_SUPPORTED
-                | RailSupportLevel::HIDE_MINIMIZED_APPS_SUPPORTED
                 | RailSupportLevel::WINDOW_CLOAKING_SUPPORTED
                 | RailSupportLevel::HANDSHAKE_EX_SUPPORTED
         } else {
@@ -401,7 +443,55 @@ mod tests {
             timezone: TimezoneInfo::default(),
             client_name: "a-very-long-hostname-indeed".into(),
             keyboard_layout: 0x0409,
+            monitors: Vec::new(),
         }
+    }
+
+    fn ms(x: i32, y: i32, w: u32, h: u32, primary: bool) -> MonitorSpec {
+        MonitorSpec {
+            x,
+            y,
+            width: w,
+            height: h,
+            scale_percent: 100,
+            is_primary: primary,
+        }
+    }
+
+    #[test]
+    fn initial_layout_rebases_primary_and_bounds() {
+        // Primary is the right monitor; the left one ends up at negative x.
+        let (l, size) =
+            initial_monitor_layout(&[ms(0, 0, 1024, 768, false), ms(1024, 0, 1280, 1024, true)])
+                .unwrap();
+        assert_eq!(l.monitors.len(), 2);
+        assert_eq!((l.monitors[0].left, l.monitors[0].top), (0, 0));
+        assert!(
+            l.monitors[0]
+                .flags
+                .contains(ironrdp_pdu::gcc::MonitorFlags::PRIMARY)
+        );
+        assert_eq!((l.monitors[0].right, l.monitors[0].bottom), (1279, 1023));
+        assert_eq!(l.monitors[1].left, -1024);
+        assert_eq!(size, (2304, 1024));
+        assert!(initial_monitor_layout(&[]).is_none());
+    }
+
+    #[test]
+    fn config_uses_layout_only_for_multimon() {
+        let mut o = opts();
+        o.monitors = vec![ms(0, 0, 1024, 768, true), ms(1024, 0, 1024, 768, false)];
+        let mut s = ConnectionSettings {
+            full_address: "h".into(),
+            ..Default::default()
+        };
+        let c = build_config(&s, &creds(), &o).unwrap();
+        assert!(c.monitor_layout.is_none());
+        assert_eq!((c.desktop_size.width, c.desktop_size.height), (1280, 720));
+        s.use_multimon = true;
+        let c = build_config(&s, &creds(), &o).unwrap();
+        assert_eq!(c.monitor_layout.unwrap().monitors.len(), 2);
+        assert_eq!((c.desktop_size.width, c.desktop_size.height), (2048, 768));
     }
 
     fn creds() -> Credentials {
@@ -587,7 +677,7 @@ mod tests {
             ..ConnectionSettings::default()
         };
         let c = build_config(&s, &creds(), &opts()).unwrap();
-        assert_eq!(c.alternate_shell, "||notepad");
+        assert!(c.alternate_shell.is_empty());
         assert_eq!(c.work_dir, "C:\\w");
         assert!(c.remote_application_mode);
         assert!(c.rail_support_level.contains(RailSupportLevel::SUPPORTED));
@@ -601,7 +691,7 @@ mod tests {
             ..ConnectionSettings::default()
         };
         let c = build_config(&alias, &creds(), &opts()).unwrap();
-        assert_eq!(c.alternate_shell, "||calc");
+        assert!(c.alternate_shell.is_empty());
         let off = build_config(&ConnectionSettings::default(), &creds(), &opts()).unwrap();
         assert!(!off.remote_application_mode);
         assert!(off.rail_support_level.is_empty());

@@ -202,14 +202,10 @@ impl TrustStore {
     }
 
     fn write_lines(&self, lines: &[String]) -> Result<(), TrustError> {
-        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+        use std::os::unix::fs::OpenOptionsExt;
         let path = self.path.as_ref().ok_or(TrustError::Unavailable)?;
         if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(dir)?;
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+            crate::app_state::ensure_private_dir(dir)?;
         }
         let mut text = lines.join("\n");
         text.push('\n');

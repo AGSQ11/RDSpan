@@ -62,7 +62,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -107,6 +107,8 @@ const AUTOALLOCATE: u32 = 0xFFFF_FFFF;
 const INFINITE: u32 = 0xFFFF_FFFF;
 /// MS-RDPESC limit of `GetAttrib_Return`.
 const MAX_ATTR: usize = 65_536;
+/// How long `reset` waits for the cleanup thread.
+const CLEANUP_WAIT: Duration = Duration::from_millis(250);
 /// Most operations in flight at once; further ones fail with `SCARD_E_NO_MEMORY`.
 const MAX_PENDING: usize = 64;
 /// Most readers one `GetStatusChange` / `LocateCards` may name.
@@ -140,6 +142,8 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 struct CardEntry {
     ctx: CtxId,
     transmits: u32,
+    /// Active protocol (`None` for direct connections).
+    protocol: Option<api::Protocol>,
 }
 
 #[derive(Debug, Default)]
@@ -159,6 +163,76 @@ struct Shared {
     tables: Mutex<Tables>,
     done: Mutex<Vec<Done>>,
     notify: Notify,
+    /// Worker threads still running, across epochs: bounds blocked threads.
+    live: AtomicUsize,
+}
+
+/// Decrements [`Shared::live`] when a worker ends, however it ends.
+struct LiveGuard(Arc<Shared>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.live.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+impl Shared {
+    /// Forget a context and its cards, then release them in PC/SC. The tables are only
+    /// touched here, on the thread that does the release.
+    fn release_context(&self, ctx: CtxId) -> ReturnCode {
+        let cards: Vec<CardId> = {
+            let mut t = lock(&self.tables);
+            t.contexts.remove(&ctx);
+            let ids: Vec<CardId> = t
+                .cards
+                .iter()
+                .filter(|(_, e)| e.ctx == ctx)
+                .map(|(id, _)| *id)
+                .collect();
+            for id in &ids {
+                t.cards.remove(id);
+            }
+            ids
+        };
+        let _ = self.api.cancel(ctx);
+        for card in cards {
+            let _ = self.api.disconnect(card, Disposition::Leave);
+        }
+        result_code(self.api.release(ctx))
+    }
+
+    /// Disconnect a card. The handle is forgotten on success and also when the card or the
+    /// service is gone (nothing is left to retry against).
+    fn disconnect_card(&self, card: CardId, disp: Disposition) -> ReturnCode {
+        let r = self.api.disconnect(card, disp);
+        let gone = matches!(
+            r,
+            Ok(())
+                | Err(ReturnCode::InvalidHandle
+                    | ReturnCode::NoService
+                    | ReturnCode::ServiceStopped
+                    | ReturnCode::RemovedCard
+                    | ReturnCode::ReaderUnavailable)
+        );
+        if gone {
+            lock(&self.tables).cards.remove(&card);
+        }
+        result_code(r)
+    }
+}
+
+/// Run `f` on a cleanup thread (inline if no thread can be started): used when a release
+/// must happen although no worker slot is available.
+fn cleanup_async(sh: &Arc<Shared>, f: impl Fn(&Shared) + Send + Sync + 'static) {
+    let f = Arc::new(f);
+    let (sh2, f2) = (Arc::clone(sh), Arc::clone(&f));
+    if thread::Builder::new()
+        .name("scard-cleanup".into())
+        .spawn(move || f2(&sh2))
+        .is_err()
+    {
+        f(sh);
+    }
 }
 
 #[derive(Debug)]
@@ -210,6 +284,7 @@ impl ScardBackend {
                 tables: Mutex::new(Tables::default()),
                 done: Mutex::new(Vec::new()),
                 notify,
+                live: AtomicUsize::new(0),
             }),
             epoch: 0,
             next_op: 1,
@@ -255,6 +330,7 @@ impl ScardBackend {
             return;
         }
         let api = Arc::clone(&self.shared.api);
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
         let spawned = thread::Builder::new()
             .name("scard-cleanup".into())
             .spawn(move || {
@@ -267,9 +343,15 @@ impl ScardBackend {
                 for c in ctxs {
                     let _ = api.release(c);
                 }
+                let _ = tx.send(());
             });
-        if let Err(e) = spawned {
-            warn!(error = %e, "cannot start the smart card cleanup thread");
+        match spawned {
+            // Give the release a moment so a new session's first Connect does not meet the
+            // old exclusive connection.
+            Ok(_) => {
+                let _ = rx.recv_timeout(CLEANUP_WAIT);
+            }
+            Err(e) => warn!(error = %e, "cannot start the smart card cleanup thread"),
         }
     }
 
@@ -299,7 +381,7 @@ impl ScardBackend {
             ScardCall::AccessStartedEventCall(_) => vec![long(req, ReturnCode::Success)],
             ScardCall::EstablishContextCall(c) => vec![self.establish_context(req, &err, &c)],
             ScardCall::ListReaderGroupsCall(c) => vec![self.list_groups(req, &err, ioctl, &c)],
-            ScardCall::ListReadersCall(c) => vec![self.list_readers(req, &err, ioctl, &c)],
+            ScardCall::ListReadersCall(c) => self.list_readers(req, &err, ioctl, &c),
             ScardCall::GetStatusChangeCall(c) => self.get_status_change(req, &err, c),
             ScardCall::LocateCardsCall(c) => self.locate(req, &err, c.context, c.states, None),
             ScardCall::LocateCardsByAtrCall(c) => {
@@ -316,7 +398,7 @@ impl ScardBackend {
             ScardCall::GetAttribCall(c) => self.get_attrib(req, &err, &c),
             ScardCall::SetAttribCall(c) => self.set_attrib(req, &err, c),
             ScardCall::GetTransmitCountCall(c) => vec![self.transmit_count(req, &err, &c)],
-            ScardCall::GetDeviceTypeIdCall(c) => vec![self.device_type(req, &err, &c)],
+            ScardCall::GetDeviceTypeIdCall(c) => self.device_type(req, &err, &c),
             ScardCall::ReadCacheCall(c) => vec![self.read_cache(req, &err, &c)],
             ScardCall::WriteCacheCall(c) => {
                 vec![match self.ctx(c.common.context) {
@@ -361,14 +443,34 @@ impl ScardBackend {
     where
         F: FnOnce(&Shared, &AtomicBool, Req) -> Resp + Send + 'static,
     {
-        if self.pending.len() >= MAX_PENDING {
+        match self.try_defer(req, err, ctx, work) {
+            Ok(()) => Vec::new(),
+            Err((req, code)) => vec![err.error_response(req, code)],
+        }
+    }
+
+    /// Like [`Self::defer`], but hands the request back when no worker could be started.
+    fn try_defer<F>(
+        &mut self,
+        req: Req,
+        err: &ScardCall,
+        ctx: Option<CtxId>,
+        work: F,
+    ) -> Result<(), (Req, ReturnCode)>
+    where
+        F: FnOnce(&Shared, &AtomicBool, Req) -> Resp + Send + 'static,
+    {
+        // Counts workers of every epoch, so resets cannot pile up blocked threads.
+        if self.shared.live.fetch_add(1, Ordering::AcqRel) >= MAX_PENDING {
+            self.shared.live.fetch_sub(1, Ordering::AcqRel);
             warn!("too many smart card operations in flight");
-            return vec![err.error_response(req, ReturnCode::NoMemory)];
+            return Err((req, ReturnCode::NoMemory));
         }
         let op = self.next_op;
         self.next_op = self.next_op.wrapping_add(1).max(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let shared = Arc::clone(&self.shared);
+        let guard = LiveGuard(Arc::clone(&self.shared));
         let epoch = self.epoch;
         let flag = Arc::clone(&cancel);
         let backup = req.clone();
@@ -376,6 +478,7 @@ impl ScardBackend {
         let spawned = thread::Builder::new()
             .name("scard-op".into())
             .spawn(move || {
+                let _guard = guard;
                 let resp = catch_unwind(AssertUnwindSafe(|| work(&shared, &flag, req)))
                     .unwrap_or_else(|_| {
                         warn!("smart card worker panicked");
@@ -389,11 +492,12 @@ impl ScardBackend {
         match spawned {
             Ok(_) => {
                 self.pending.insert(op, Pending { ctx, cancel });
-                Vec::new()
+                Ok(())
             }
             Err(e) => {
+                // The closure (and its guard) was dropped with the failed spawn.
                 warn!(error = %e, "cannot start a smart card worker");
-                vec![err.error_response(backup, ReturnCode::InternalError)]
+                Err((backup, ReturnCode::InternalError))
             }
         }
     }
@@ -437,10 +541,9 @@ impl ScardBackend {
             Err(code) => return vec![err.error_response(req, code)],
         };
         match ioctl {
-            ScardIoCtlCode::IsValidContext => {
-                let code = result_code(self.shared.api.is_valid(ctx));
-                vec![long(req, code)]
-            }
+            ScardIoCtlCode::IsValidContext => self.defer(req, err, Some(ctx), move |sh, _, req| {
+                long(req, result_code(sh.api.is_valid(ctx)))
+            }),
             ScardIoCtlCode::Cancel => {
                 self.cancel_ctx(ctx);
                 let code = result_code(self.shared.api.cancel(ctx));
@@ -448,27 +551,19 @@ impl ScardBackend {
             }
             ScardIoCtlCode::ReleaseContext => {
                 self.cancel_ctx(ctx);
-                let cards: Vec<CardId> = {
-                    let mut t = lock(&self.shared.tables);
-                    t.contexts.remove(&ctx);
-                    let ids: Vec<CardId> = t
-                        .cards
-                        .iter()
-                        .filter(|(_, e)| e.ctx == ctx)
-                        .map(|(id, _)| *id)
-                        .collect();
-                    for id in &ids {
-                        t.cards.remove(id);
+                // The tables are cleared by the release itself; if no worker is available
+                // it still runs, on a cleanup thread.
+                match self.try_defer(req, err, None, move |sh, _, req| {
+                    long(req, sh.release_context(ctx))
+                }) {
+                    Ok(()) => Vec::new(),
+                    Err((req, _)) => {
+                        cleanup_async(&self.shared, move |sh| {
+                            sh.release_context(ctx);
+                        });
+                        vec![long(req, ReturnCode::Success)]
                     }
-                    ids
-                };
-                let _ = self.shared.api.cancel(ctx);
-                self.defer(req, err, None, move |sh, _, req| {
-                    for card in cards {
-                        let _ = sh.api.disconnect(card, Disposition::Leave);
-                    }
-                    long(req, result_code(sh.api.release(ctx)))
-                })
+                }
             }
             _ => vec![long(req, ReturnCode::UnsupportedFeature)],
         }
@@ -501,15 +596,15 @@ impl ScardBackend {
     }
 
     fn list_readers(
-        &self,
+        &mut self,
         req: Req,
         err: &ScardCall,
         ioctl: ScardIoCtlCode,
         c: &ListReadersCall,
-    ) -> Resp {
+    ) -> Vec<Resp> {
         let ctx = match self.ctx(c.context) {
             Ok(id) => id,
-            Err(code) => return err.error_response(req, code),
+            Err(code) => return vec![err.error_response(req, code)],
         };
         let cs = if ioctl == ScardIoCtlCode::ListReadersA {
             CharacterSet::Ansi
@@ -521,27 +616,35 @@ impl ScardBackend {
                 .iter()
                 .any(|g| ALL_GROUPS.iter().any(|a| a.eq_ignore_ascii_case(g)));
         if !known_group {
-            return err.error_response(req, ReturnCode::NoReadersAvailable);
+            return vec![err.error_response(req, ReturnCode::NoReadersAvailable)];
         }
-        match self.shared.api.list_readers(ctx) {
-            Ok(v) => finish_list(req, c.readers_is_null, c.readers_size, v, cs),
-            Err(code) => err.error_response(req, code),
-        }
+        let (is_null, size) = (c.readers_is_null, c.readers_size);
+        let bad = err.clone();
+        self.defer(req, err, Some(ctx), move |sh, _, req| {
+            match sh.api.list_readers(ctx) {
+                Ok(v) => finish_list(req, is_null, size, v, cs),
+                Err(code) => bad.error_response(req, code),
+            }
+        })
     }
 
-    fn device_type(&self, req: Req, err: &ScardCall, c: &GetDeviceTypeIdCall) -> Resp {
+    fn device_type(&mut self, req: Req, err: &ScardCall, c: &GetDeviceTypeIdCall) -> Vec<Resp> {
         let ctx = match self.ctx(c.context) {
             Ok(id) => id,
-            Err(code) => return err.error_response(req, code),
+            Err(code) => return vec![err.error_response(req, code)],
         };
-        match self.shared.api.list_readers(ctx) {
-            Ok(v) if v.contains(&c.reader_name) => rpce_resp(
-                req,
-                GetDeviceTypeIdReturn::new(ReturnCode::Success, READER_TYPE_USB),
-            ),
-            Ok(_) => err.error_response(req, ReturnCode::UnknownReader),
-            Err(code) => err.error_response(req, code),
-        }
+        let name = c.reader_name.clone();
+        let bad = err.clone();
+        self.defer(req, err, Some(ctx), move |sh, _, req| {
+            match sh.api.list_readers(ctx) {
+                Ok(v) if v.contains(&name) => rpce_resp(
+                    req,
+                    GetDeviceTypeIdReturn::new(ReturnCode::Success, READER_TYPE_USB),
+                ),
+                Ok(_) => bad.error_response(req, ReturnCode::UnknownReader),
+                Err(code) => bad.error_response(req, code),
+            }
+        })
     }
 
     fn read_cache(&self, req: Req, err: &ScardCall, c: &ReadCacheCall) -> Resp {
@@ -591,6 +694,7 @@ impl ScardBackend {
         self.defer(req, err, Some(ctx), move |sh, cancel, req| {
             match sh.api.get_status_change(ctx, timeout, &query, cancel) {
                 Ok(updates) => gsc_response(req, &c.states, &updates, None, false),
+                Err(ReturnCode::Timeout) => gsc_timeout(req, &c.states),
                 Err(code) => rpce_resp(req, GetStatusChangeReturn::new(code, Vec::new())),
             }
         })
@@ -625,6 +729,7 @@ impl ScardBackend {
                 .get_status_change(ctx, Some(Duration::ZERO), &query, cancel)
             {
                 Ok(updates) => gsc_response(req, &states, &updates, masks.as_deref(), true),
+                Err(ReturnCode::Timeout) => gsc_timeout(req, &states),
                 Err(code) => rpce_resp(req, GetStatusChangeReturn::new(code, Vec::new())),
             }
         })
@@ -642,6 +747,16 @@ impl ScardBackend {
         };
         let mask = ProtocolMask::from_wire(c.common.preferred_protocols.bits());
         let wire_ctx = c.common.context;
+        // The reply has a fixed size: refuse before connecting, so a reply that cannot be
+        // delivered never leaves a connected card behind.
+        let probe = ConnectReturn::new(
+            ReturnCode::Success,
+            card_wire(wire_ctx, 0),
+            CardProtocol::SCARD_PROTOCOL_UNDEFINED,
+        );
+        if probe.size() > usize_from(req.output_buffer_length) {
+            return vec![buffer_too_small(req)];
+        }
         self.defer(req, err, Some(ctx), move |sh, _, req| {
             let fail = |req: Req, code: ReturnCode| {
                 rpce_resp(
@@ -661,7 +776,14 @@ impl ScardBackend {
                         let _ = sh.api.disconnect(conn.card, Disposition::Leave);
                         return fail(req, ReturnCode::InvalidHandle);
                     }
-                    t.cards.insert(conn.card, CardEntry { ctx, transmits: 0 });
+                    t.cards.insert(
+                        conn.card,
+                        CardEntry {
+                            ctx,
+                            transmits: 0,
+                            protocol: conn.protocol,
+                        },
+                    );
                     drop(t);
                     rpce_resp(
                         req,
@@ -691,10 +813,15 @@ impl ScardBackend {
         let mask = ProtocolMask::from_wire(c.preferred_protocols.bits());
         self.defer(req, err, Some(ctx), move |sh, _, req| {
             match sh.api.reconnect(card, share, mask, init) {
-                Ok(p) => rpce_resp(
-                    req,
-                    ReconnectReturn::new(ReturnCode::Success, protocol_wire(p)),
-                ),
+                Ok(p) => {
+                    if let Some(e) = lock(&sh.tables).cards.get_mut(&card) {
+                        e.protocol = p;
+                    }
+                    rpce_resp(
+                        req,
+                        ReconnectReturn::new(ReturnCode::Success, protocol_wire(p)),
+                    )
+                }
                 Err(code) => rpce_resp(
                     req,
                     ReconnectReturn::new(code, CardProtocol::SCARD_PROTOCOL_UNDEFINED),
@@ -717,21 +844,30 @@ impl ScardBackend {
         let Some(disp) = Disposition::from_wire(c.disposition) else {
             return vec![err.error_response(req, ReturnCode::InvalidValue)];
         };
-        self.defer(req, err, Some(ctx), move |sh, _, req| {
+        let work = move |sh: &Shared, _: &AtomicBool, req: Req| {
             let r = match ioctl {
                 ScardIoCtlCode::BeginTransaction => sh.api.begin_transaction(card),
                 ScardIoCtlCode::EndTransaction => sh.api.end_transaction(card, disp),
-                ScardIoCtlCode::Disconnect => {
-                    let r = sh.api.disconnect(card, disp);
-                    if r.is_ok() {
-                        lock(&sh.tables).cards.remove(&card);
-                    }
-                    r
-                }
+                ScardIoCtlCode::Disconnect => match sh.disconnect_card(card, disp) {
+                    ReturnCode::Success => Ok(()),
+                    code => Err(code),
+                },
                 _ => Err(ReturnCode::UnsupportedFeature),
             };
             long(req, result_code(r))
-        })
+        };
+        match self.try_defer(req, err, Some(ctx), work) {
+            Ok(()) => Vec::new(),
+            Err((req, _)) if ioctl == ScardIoCtlCode::Disconnect => {
+                // No worker: the disconnect still has to happen, so the handle is not
+                // forgotten before PC/SC released it.
+                cleanup_async(&self.shared, move |sh| {
+                    sh.disconnect_card(card, disp);
+                });
+                vec![long(req, ReturnCode::Success)]
+            }
+            Err((req, code)) => vec![err.error_response(req, code)],
+        }
     }
 
     fn transmit(&mut self, req: Req, err: &ScardCall, c: TransmitCall) -> Vec<Resp> {
@@ -739,18 +875,46 @@ impl ScardBackend {
             Ok(v) => v,
             Err(code) => return vec![err.error_response(req, code)],
         };
-        let cap = match usize_from(c.recv_length) {
+        let mut cap = match usize_from(c.recv_length) {
             0 => MAX_RECV,
             n => n.min(MAX_RECV),
         };
+        // Never ask the card for more than the reply can carry: a reply that does not fit
+        // would be BUFFER_TOO_SMALL after the APDU already ran. (Residual corner: a response
+        // larger than the caller's buffer is `InsufficientBuffer` after execution, as with
+        // Windows; the server's retry executes the command again.)
+        let overhead = TransmitReturn::new(
+            ReturnCode::Success,
+            c.recv_pci.as_ref().map(|_| SCardIORequest {
+                protocol: CardProtocol::SCARD_PROTOCOL_UNDEFINED,
+                extra_bytes_length: 0,
+                extra_bytes: Vec::new(),
+            }),
+            Vec::new(),
+        )
+        .size()
+            + 8;
+        cap = cap.min(usize_from(req.output_buffer_length).saturating_sub(overhead));
+        if cap < 2 {
+            return vec![buffer_too_small(req)];
+        }
         self.defer(req, err, Some(ctx), move |sh, _, req| {
+            let active = lock(&sh.tables).cards.get(&card).and_then(|e| e.protocol);
+            if let Some(a) = active
+                && c.send_pci.protocol.bits() != a.to_wire()
+            {
+                return rpce_resp(
+                    req,
+                    TransmitReturn::recv_probe(ReturnCode::ProtoMismatch, None, 0),
+                );
+            }
             match sh.api.transmit(card, &c.send_buffer, cap) {
                 Ok(data) => {
                     if let Some(e) = lock(&sh.tables).cards.get_mut(&card) {
                         e.transmits = e.transmits.saturating_add(1);
                     }
                     let pci = c.recv_pci.as_ref().map(|_| SCardIORequest {
-                        protocol: c.send_pci.protocol.clone(),
+                        protocol: protocol_wire(active),
                         extra_bytes_length: 0,
                         extra_bytes: Vec::new(),
                     });
@@ -814,16 +978,21 @@ impl ScardBackend {
             Ok(v) => v,
             Err(code) => return vec![err.error_response(req, code)],
         };
-        let cap = if c.out_buffer_is_null {
-            0
-        } else {
-            usize_from(c.out_buffer_size).min(MAX_RECV)
-        };
+        // The command always runs with the largest buffer, so the real response length is
+        // known: it is compared with what the caller (and its reply buffer) can take, and
+        // reported when it does not fit. The command is never repeated.
+        let room = usize_from(req.output_buffer_length)
+            .saturating_sub(ControlReturn::new(ReturnCode::Success, Vec::new()).size() + 8);
+        let limit = usize_from(c.out_buffer_size).min(room);
         self.defer(req, err, Some(ctx), move |sh, _, req| {
-            match sh.api.control(card, c.control_code, &c.in_buffer, cap) {
+            match sh.api.control(card, c.control_code, &c.in_buffer, MAX_RECV) {
                 Ok(data) if c.out_buffer_is_null => rpce_resp(
                     req,
                     ControlReturn::out_probe(ReturnCode::Success, len32(data.len())),
+                ),
+                Ok(data) if data.len() > limit => rpce_resp(
+                    req,
+                    ControlReturn::out_probe(ReturnCode::InsufficientBuffer, len32(data.len())),
                 ),
                 Ok(data) => rpce_resp(req, ControlReturn::new(ReturnCode::Success, data)),
                 Err((code, need)) => {
@@ -1047,6 +1216,22 @@ fn atr_matches(atr: &[u8], mask: &LocateCardsAtrMask) -> bool {
             .iter()
             .zip(mask.atr.iter().zip(mask.mask.iter()))
             .all(|(a, (m_atr, m))| a & m == m_atr & m)
+}
+
+/// `SCARD_E_TIMEOUT` still carries the sampled states, like the Windows backend: nothing
+/// changed, so each event state is the caller's current state without `CHANGED` (the
+/// counters are kept).
+fn gsc_timeout(req: Req, asked: &[ReaderState]) -> Resp {
+    let out = asked
+        .iter()
+        .map(|a| {
+            let mut c = a.common.clone();
+            c.event_state =
+                CardStateFlags::from_bits_retain(c.current_state.bits() & !state::CHANGED);
+            c
+        })
+        .collect();
+    rpce_resp(req, GetStatusChangeReturn::new(ReturnCode::Timeout, out))
 }
 
 /// Build the `GetStatusChange_Return`. For `LocateCards*` (`locate`), the state was

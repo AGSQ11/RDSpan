@@ -8,7 +8,7 @@
 //! the engine turns into [`RailEvent`]s. [`RailManager`] owns that bitmap ([`Framebuffer`])
 //! and one [`window::RailWin`] per remote window; a local window paints its rectangle of
 //! the bitmap clipped to the visible region, and forwards input in desktop coordinates.
-//! Local move, resize, minimize, maximize and close go back as [`RailCommand`]s.
+//! Local move, resize, minimize, maximize and close go back as [`rdspan_core::engine::rail::RailCommand`]s.
 //!
 //! # Integration (session code)
 //!
@@ -52,14 +52,14 @@ use gtk4 as gtk;
 use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
-use rdspan_core::engine::rail::{RailCommand, RailEvent, RailWindow};
+use rdspan_core::engine::rail::{RailEvent, RailWindow};
 use rdspan_core::engine::{EngineCommand, FrameUpdate, PointerEvent};
 use rdspan_core::settings::ConnectionSettings;
 use tokio::sync::mpsc::UnboundedSender;
 
 pub use fb::Framebuffer;
 pub use geom::Decorations;
-use window::RailWin;
+use window::{Pixels, RailWin};
 
 /// How long the window set must stay empty before the session is considered finished.
 const EMPTY_GRACE: Duration = Duration::from_millis(1500);
@@ -69,6 +69,10 @@ struct Inner {
     commands: UnboundedSender<EngineCommand>,
     fb: Framebuffer,
     windows: RefCell<HashMap<u32, Rc<RailWin>>>,
+    /// Window pixels from the graphics pipeline, kept even before the local window exists.
+    pixels: RefCell<HashMap<u32, Pixels>>,
+    /// The server used HandshakeEx (a Windows server that draws its own window frames).
+    windows_server: Cell<bool>,
     decorations: Cell<Decorations>,
     cursor: RefCell<Option<gdk::Cursor>>,
     had_windows: Cell<bool>,
@@ -103,7 +107,7 @@ fn install_css() {
 
 /// Create the manager for a RemoteApp session.
 ///
-/// `commands` is the engine command sender (input and [`RailCommand`]s go through it) and
+/// `commands` is the engine command sender (input and [`rdspan_core::engine::rail::RailCommand`]s go through it) and
 /// `framebuffer` the desktop bitmap the manager paints windows from; feed it with
 /// [`RailManager::handle_frame`].
 pub fn attach(
@@ -124,6 +128,8 @@ pub fn attach(
             commands,
             fb: framebuffer,
             windows: RefCell::default(),
+            pixels: RefCell::default(),
+            windows_server: Cell::new(false),
             decorations: Cell::new(Decorations::Auto),
             cursor: RefCell::new(None),
             had_windows: Cell::new(false),
@@ -238,6 +244,7 @@ impl RailManager {
 
     /// Close every local window (session over).
     pub fn close_all(&self) {
+        self.inner.pixels.borrow_mut().clear();
         let wins: Vec<Rc<RailWin>> = self
             .inner
             .windows
@@ -256,7 +263,10 @@ impl RailManager {
             RailEvent::Handshake {
                 build_number,
                 extended,
-            } => tracing::info!(build_number, extended, "RemoteApp handshake complete"),
+            } => {
+                self.inner.windows_server.set(extended);
+                tracing::info!(build_number, extended, "RemoteApp handshake complete");
+            }
             RailEvent::ExecResult { result, executable } => {
                 if result.is_ok() {
                     tracing::info!(%executable, "remote program started");
@@ -272,8 +282,17 @@ impl RailManager {
             }
             RailEvent::WindowDeleted(id) => self.remove(id),
             RailEvent::WindowSurface(u) => {
-                if let Some(win) = self.get(u.window_id) {
-                    win.set_window_pixels(&u);
+                let pixels = self
+                    .inner
+                    .pixels
+                    .borrow_mut()
+                    .entry(u.window_id)
+                    .or_default()
+                    .clone();
+                if window::update_pixels(&pixels, &u)
+                    && let Some(win) = self.get(u.window_id)
+                {
+                    win.queue_draw();
                 }
             }
             RailEvent::NotifyIcon(n) => {
@@ -285,14 +304,18 @@ impl RailManager {
                 move_type,
                 pos,
             } => {
-                if started && let Some(win) = self.get(window_id) {
-                    tracing::debug!(
-                        window_id,
-                        ?move_type,
-                        ?pos,
-                        "server asks for a local move/size"
-                    );
-                    win.begin_local_move(move_type);
+                if let Some(win) = self.get(window_id) {
+                    if started {
+                        tracing::debug!(
+                            window_id,
+                            ?move_type,
+                            ?pos,
+                            "server asks for a local move/size"
+                        );
+                        win.begin_local_move(move_type);
+                    } else {
+                        win.end_local_move();
+                    }
                 }
             }
             RailEvent::MinMaxInfo { window_id, info } => {
@@ -352,10 +375,21 @@ impl RailManager {
             &self.inner.app,
             w,
             &self.inner.fb,
+            self.inner
+                .pixels
+                .borrow_mut()
+                .entry(w.id)
+                .or_default()
+                .clone(),
             &self.inner.commands,
             self.inner.decorations.get(),
+            self.inner.windows_server.get(),
             self.owner_window(w.owner).as_ref(),
         );
+        // A window destroyed by anyone (failed close, toolkit) leaves the table.
+        let me = self.clone();
+        let id = w.id;
+        win.gtk().connect_destroy(move |_| me.forget(id));
         if let Some(c) = self.inner.cursor.borrow().as_ref() {
             win.set_cursor(Some(c));
         }
@@ -364,23 +398,23 @@ impl RailManager {
         self.inner
             .empty_gen
             .set(self.inner.empty_gen.get().wrapping_add(1));
-        if w.active {
-            let _ = self
-                .inner
-                .commands
-                .send(EngineCommand::Rail(RailCommand::Activate {
-                    window_id: w.id,
-                    enabled: true,
-                }));
-        }
     }
 
     fn remove(&self, id: u32) {
         let Some(win) = self.inner.windows.borrow_mut().remove(&id) else {
             return;
         };
+        self.inner.pixels.borrow_mut().remove(&id);
         win.destroy();
         if self.inner.windows.borrow().is_empty() && self.inner.had_windows.get() {
+            self.schedule_all_closed();
+        }
+    }
+
+    /// Drop the table entry of a window that is already being destroyed.
+    fn forget(&self, id: u32) {
+        let removed = self.inner.windows.borrow_mut().remove(&id).is_some();
+        if removed && self.inner.windows.borrow().is_empty() && self.inner.had_windows.get() {
             self.schedule_all_closed();
         }
     }

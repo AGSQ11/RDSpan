@@ -225,14 +225,15 @@ enum Outcome {
     Redirected(Box<ServerRedirectionPdu>),
 }
 
-/// Connect, following up to [`MAX_REDIRECTS`] redirections. The security policy comes
+/// Connect, following up to `MAX_REDIRECTS` (3) redirections. The security policy comes
 /// from the settings only (see [`config::security_policy`]); there is no retry with a
 /// weaker policy.
 pub async fn connect(args: ConnectArgs<'_>) -> Result<Established, ConnectError> {
     let settings = Arc::clone(&args.ctx.settings);
     let mut target = args.target.clone();
     let mut creds = args.creds.clone();
-    let opts = ConfigOptions::detect(&settings, args.desktop, args.ctx.egfx);
+    let mut opts = ConfigOptions::detect(&settings, args.desktop, args.ctx.egfx);
+    opts.monitors = args.ctx.monitors.to_vec();
     for _ in 0..=MAX_REDIRECTS {
         match guarded(&args, &target, &creds, &opts).await? {
             Outcome::Connected(e) => return Ok(*e),

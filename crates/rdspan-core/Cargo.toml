@@ -7,7 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [features]
-default = ["keyring"]
+default = ["keyring", "h264", "smartcard"]
 # H.264 (AVC420/444) through EGFX, loading Cisco's openh264 binary at runtime.
 h264 = ["ironrdp-egfx/openh264-libloading"]
 # H.264 with openh264 compiled from source (needs C compiler and NASM).
