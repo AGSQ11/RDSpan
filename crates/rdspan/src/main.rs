@@ -6,6 +6,7 @@ use clap::Parser;
 use gtk4::glib;
 
 mod app;
+mod clipboard;
 mod connect;
 mod credentials_dialog;
 mod dialog;

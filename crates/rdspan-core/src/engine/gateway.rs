@@ -29,12 +29,13 @@
 //! else goes through the same trust policy and prompt as the RDP host, keyed by
 //! `gateway-host:port` in the trust store.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -139,8 +140,17 @@ pub fn classify_error(gateway: &str, kind: &GwErrorKind, text: &str) -> GatewayE
         GwErrorKind::Connect | GwErrorKind::PacketEof | GwErrorKind::HttpStatus(_) => {
             GatewayError::Network { gateway: g, detail }
         }
+        GwErrorKind::Custom if custom_is_network(text) => {
+            GatewayError::Network { gateway: g, detail }
+        }
         _ => GatewayError::Other { gateway: g, detail },
     }
+}
+
+/// `Custom` crate errors that are really TLS / transport failures.
+fn custom_is_network(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    t.starts_with("tls connect") || t.contains("handshake")
 }
 
 /// HRESULT / Win32 codes from MS-TSGU that mean "not allowed / bad logon".
@@ -185,6 +195,12 @@ impl GatewayEndpoint {
         let s = input.trim();
         let s = s.strip_prefix("https://").unwrap_or(s);
         let s = s.trim_end_matches('/');
+        if s.contains('@') {
+            return Err(bad("user information (user@) is not allowed"));
+        }
+        if s.contains(['/', '?', '#']) {
+            return Err(bad("a path, query or fragment is not allowed"));
+        }
         if s.is_empty() {
             return Err(bad("empty"));
         }
@@ -283,26 +299,15 @@ pub enum GatewayPlan {
 
 impl GatewayPlan {
     /// Decide the transport from the settings (see the module docs for the matrix).
-    /// `target_host` is only used for diagnostics.
+    /// `target_host` is currently unused (reserved for local-address detection).
     pub fn from_settings(s: &ConnectionSettings, target_host: &str) -> Result<Self, GatewayError> {
         let host = s.gateway_hostname.trim();
         if host.is_empty() {
             return Ok(Self::Direct);
         }
-        if s.gateway_profile_usage_method == 0 {
-            if matches!(
-                s.gateway_usage_method,
-                GatewayUsageMethod::Always | GatewayUsageMethod::AutoDetect
-            ) {
-                warn!(
-                    gateway = host,
-                    target = target_host,
-                    "gatewayprofileusagemethod is 0 (automatic profile): the RD Gateway settings are \
-                     ignored; connecting directly"
-                );
-            }
-            return Ok(Self::Direct);
-        }
+        // gatewayprofileusagemethod is deliberately ignored: third-party .rdp files omit it
+        // and FreeRDP decides on the usage method alone; usage 3 (policy) has no policy here.
+        let _ = target_host;
         let bypass = match s.gateway_usage_method {
             GatewayUsageMethod::Never
             | GatewayUsageMethod::DefaultSettings
@@ -476,49 +481,87 @@ struct CertFlags {
 }
 
 /// Trust callback for the gateway certificate (called only when strict validation
-/// failed): same policy, store, prompt and "remember" behaviour as the RDP host
-/// callback in `connect.rs`, keyed by `gateway-host:port`.
+/// failed), keyed by `gateway-host:port`; see [`make_trust_callback`].
 fn gateway_trust_callback(
     prompt: &GatewayPrompt<'_>,
     endpoint: &GatewayEndpoint,
     flags: Arc<CertFlags>,
 ) -> CertificateValidationCallback {
-    let pending = Arc::clone(prompt.pending);
-    let events = prompt.events.clone();
-    let level = prompt.level;
-    let host = endpoint.host.clone();
-    let key = endpoint.authority();
+    make_trust_callback(
+        Arc::clone(prompt.pending),
+        prompt.events.clone(),
+        prompt.level,
+        endpoint.host.clone(),
+        endpoint.authority(),
+        "RD Gateway server certificate: ",
+        TrustStore::open_default,
+        move |_policy| flags.rejected.store(true, Ordering::SeqCst),
+    )
+}
+
+/// The engine's certificate trust policy as a rustls validation callback: apply
+/// [`trust_outcome`] with the store from `open_store`, ask the UI when the policy says
+/// so and save a "remember" answer. The user's answer is memoised per fingerprint for
+/// the lifetime of the callback, so several transports tried in one connect (WebSocket,
+/// legacy HTTP, RPC) never prompt twice for the same certificate. `on_reject(policy)` is
+/// called on a refusal; `policy` is true when authentication level 1 refused without
+/// asking. `err_prefix` is prepended to the TLS error shown to the user. The wait for
+/// the UI uses `block_in_place`, so a multi-thread runtime is required.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn make_trust_callback(
+    pending: Arc<Pending>,
+    events: mpsc::Sender<EngineEvent>,
+    level: AuthenticationLevel,
+    host: String,
+    key: String,
+    err_prefix: &'static str,
+    open_store: impl Fn() -> TrustStore + Send + Sync + 'static,
+    on_reject: impl Fn(bool) + Send + Sync + 'static,
+) -> CertificateValidationCallback {
+    let memo: Mutex<HashMap<String, bool>> = Mutex::new(HashMap::new());
     Arc::new(move |der: &[u8], _endpoint: &str, err: &str| {
         let fp = fingerprint_sha256(der);
-        let store = TrustStore::open_default();
-        let err = format!("RD Gateway server certificate: {err}");
-        match trust_outcome(level, &store, &key, &fp, &err) {
+        if let Some(v) = memo.lock().unwrap_or_else(|e| e.into_inner()).get(&fp) {
+            debug!(%fp, %key, accepted = *v, "reusing the earlier certificate decision");
+            if !*v {
+                on_reject(false);
+            }
+            return *v;
+        }
+        let store = open_store();
+        let err = format!("{err_prefix}{err}");
+        let accepted = match trust_outcome(level, &store, &key, &fp, &err) {
             TrustOutcome::Accept => {
-                info!(%fp, gateway = %key, "accepting RD Gateway certificate");
+                info!(%fp, %key, reason = %err, "accepting server certificate");
                 true
             }
             TrustOutcome::Reject => {
-                warn!(%fp, gateway = %key, "rejecting untrusted RD Gateway certificate (authentication level 1)");
-                flags.rejected.store(true, Ordering::SeqCst);
+                warn!(%fp, %key, "rejecting untrusted server certificate (authentication level 1)");
+                on_reject(true);
                 false
             }
             TrustOutcome::Ask { reason } => {
-                info!(%fp, gateway = %key, "asking the user to trust the RD Gateway certificate");
+                info!(%fp, %key, "asking the user to trust the server certificate");
                 let answer = tokio::task::block_in_place(|| {
                     pending.request_trust_blocking(&events, &host, der, &reason)
                 });
                 if !answer.accept {
-                    flags.rejected.store(true, Ordering::SeqCst);
-                    return false;
+                    on_reject(false);
+                    false
+                } else {
+                    if answer.remember
+                        && let Err(e) = store.remember(&key, &fp)
+                    {
+                        warn!("cannot save the certificate fingerprint: {e}");
+                    }
+                    true
                 }
-                if answer.remember
-                    && let Err(e) = store.remember(&key, &fp)
-                {
-                    warn!("cannot save the gateway certificate fingerprint: {e}");
-                }
-                true
             }
-        }
+        };
+        memo.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(fp, accepted);
+        accepted
     })
 }
 
@@ -563,27 +606,68 @@ pub async fn connect_gateway(
             "smart card gateway logon is not implemented".into(),
         ));
     }
-    let creds = match credentials_choice(use_remote_creds, logon) {
-        GatewayCredentialsChoice::Reuse => logon.clone(),
-        GatewayCredentialsChoice::Prompt => prompt
-            .pending
-            .request_gateway_credentials(
-                prompt.events,
+    let flags = Arc::new(CertFlags::default());
+    let cb = gateway_trust_callback(prompt, endpoint, Arc::clone(&flags));
+    let mut creds = match credentials_choice(use_remote_creds, logon) {
+        GatewayCredentialsChoice::Reuse => None,
+        GatewayCredentialsChoice::Prompt => Some(
+            ask_credentials(
+                prompt,
                 &gateway,
                 &format!("Enter your credentials for the RD Gateway server {gateway}."),
             )
-            .await
-            .ok_or(GatewayError::Cancelled)?,
+            .await?,
+        ),
     };
-    let gw_target = GwConnectTarget {
-        gw_endpoint: gateway.clone(),
-        gw_user: gateway_user(&creds),
-        gw_pass: creds.password.clone().unwrap_or_default(),
-        smart_card: None,
-        server: server.to_owned(),
-    };
-    let flags = Arc::new(CertFlags::default());
-    let cb = gateway_trust_callback(prompt, endpoint, Arc::clone(&flags));
+    let mut attempt = 1;
+    loop {
+        let used = creds.as_ref().unwrap_or(logon);
+        let gw_target = GwConnectTarget {
+            gw_endpoint: gateway.clone(),
+            gw_user: gateway_user(used),
+            gw_pass: used.password.clone().unwrap_or_default(),
+            smart_card: None,
+            server: server.to_owned(),
+        };
+        match open_tunnel(&gw_target, &gateway, server_port, &cb, &flags).await {
+            // Only credentials the user typed are worth asking for again.
+            Err(GatewayError::Auth { .. }) if creds.is_some() && attempt < MAX_AUTH_ATTEMPTS => {
+                attempt += 1;
+                creds = Some(
+                    ask_credentials(prompt, &gateway, "The user name or password is incorrect")
+                        .await?,
+                );
+            }
+            r => return r,
+        }
+    }
+}
+
+/// Logon attempts with prompted credentials before giving up.
+pub const MAX_AUTH_ATTEMPTS: u32 = 3;
+
+async fn ask_credentials(
+    prompt: &GatewayPrompt<'_>,
+    gateway: &str,
+    reason: &str,
+) -> Result<Credentials, GatewayError> {
+    prompt
+        .pending
+        .request_gateway_credentials(prompt.events, gateway, reason)
+        .await
+        .ok_or(GatewayError::Cancelled)
+}
+
+/// One tunnel attempt: `GwClient` (WebSocket, legacy HTTP), then RPC-over-HTTP.
+async fn open_tunnel(
+    gw_target: &GwConnectTarget,
+    gateway: &str,
+    server_port: u16,
+    cb: &CertificateValidationCallback,
+    flags: &Arc<CertFlags>,
+) -> Result<(Transport, SocketAddr), GatewayError> {
+    let gateway = gateway.to_owned();
+    let gw_target = gw_target.clone();
     let client_name = config::client_name();
     let rejected = |flags: &CertFlags| flags.rejected.load(Ordering::SeqCst);
 
@@ -592,7 +676,7 @@ pub async fn connect_gateway(
         &client_name,
         server_port,
         CertificateValidation::Strict,
-        Some(Arc::clone(&cb)),
+        Some(Arc::clone(cb)),
     )
     .await;
     let first_err = match first {
@@ -601,7 +685,7 @@ pub async fn connect_gateway(
             return Ok((Transport::Gateway(Box::new(client)), addr));
         }
         Err(e) => {
-            if rejected(&flags) {
+            if rejected(flags) {
                 return Err(GatewayError::CertificateRejected { gateway });
             }
             if !rpch_fallback_allowed(e.kind()) {
@@ -616,7 +700,7 @@ pub async fn connect_gateway(
         gw_target,
         client_name,
         server_port,
-        cb,
+        Arc::clone(cb),
         gateway.clone(),
         first_err.to_string(),
     )
@@ -626,7 +710,7 @@ pub async fn connect_gateway(
             info!(%gateway, "RD Gateway tunnel established (RPC-over-HTTP)");
             Ok((Transport::Rpch(Box::new(stream)), addr))
         }
-        Err(_) if rejected(&flags) => Err(GatewayError::CertificateRejected { gateway }),
+        Err(_) if rejected(flags) => Err(GatewayError::CertificateRejected { gateway }),
         Err(e) => Err(e),
     }
 }
@@ -784,33 +868,34 @@ mod tests {
         for usage in all_usage {
             for src in all_src {
                 for once in [true, false] {
-                    // profile 0: automatic detection, no policy: always direct
-                    assert_eq!(
-                        GatewayPlan::from_settings(&settings(0, usage, src, once), "h").unwrap(),
-                        GatewayPlan::Direct,
-                        "profile 0 {usage:?}"
-                    );
                     let auth = match src {
                         Src::NtlmPassword => GatewayAuth::Password,
                         Src::SmartCard => GatewayAuth::SmartCard,
                         _ => GatewayAuth::AskLater,
                     };
-                    let plan =
-                        GatewayPlan::from_settings(&settings(1, usage, src, once), "h").unwrap();
-                    let want = match usage {
-                        Use::Always => GatewayPlan::Gateway {
-                            endpoint: ep("gw.example.com", 443),
-                            auth,
-                            use_remote_creds: once,
-                        },
-                        Use::AutoDetect => GatewayPlan::BypassLocalThenGateway {
-                            endpoint: ep("gw.example.com", 443),
-                            auth,
-                            use_remote_creds: once,
-                        },
-                        _ => GatewayPlan::Direct,
-                    };
-                    assert_eq!(plan, want, "profile 1 {usage:?} {src:?} once={once}");
+                    // the profile key is ignored (third-party .rdp files omit it)
+                    for profile in [0u8, 1] {
+                        let plan =
+                            GatewayPlan::from_settings(&settings(profile, usage, src, once), "h")
+                                .unwrap();
+                        let want = match usage {
+                            Use::Always => GatewayPlan::Gateway {
+                                endpoint: ep("gw.example.com", 443),
+                                auth,
+                                use_remote_creds: once,
+                            },
+                            Use::AutoDetect => GatewayPlan::BypassLocalThenGateway {
+                                endpoint: ep("gw.example.com", 443),
+                                auth,
+                                use_remote_creds: once,
+                            },
+                            _ => GatewayPlan::Direct,
+                        };
+                        assert_eq!(
+                            plan, want,
+                            "profile {profile} {usage:?} {src:?} once={once}"
+                        );
+                    }
                 }
             }
         }
@@ -861,7 +946,23 @@ mod tests {
         assert_eq!(ok("10.0.0.1:1").authority(), "10.0.0.1:1");
         assert_eq!(ok("[::1]:9").authority(), "[::1]:9");
         for bad in [
-            "", " ", ":443", "gw:", "gw:0", "gw:65536", "[]", "[::1", "[::1]x", "[::1]:", "a b",
+            "",
+            " ",
+            ":443",
+            "gw:",
+            "gw:0",
+            "gw:65536",
+            "[]",
+            "[::1",
+            "[::1]x",
+            "[::1]:",
+            "a b",
+            "gw/path",
+            "gw:443/rpc",
+            "user@gw",
+            "https://u:p@gw",
+            "gw?x=1",
+            "gw#f",
         ] {
             assert!(GatewayEndpoint::parse(bad).is_err(), "{bad:?}");
         }
@@ -958,6 +1059,16 @@ mod tests {
             c(GwErrorKind::ConsentDeclined),
             GatewayError::Other { .. }
         ));
+        let cu = |t: &str| classify_error("gw:443", &GwErrorKind::Custom, t);
+        assert!(matches!(
+            cu("tls connect failed"),
+            GatewayError::Network { .. }
+        ));
+        assert!(matches!(
+            cu("websocket handshake: eof"),
+            GatewayError::Network { .. }
+        ));
+        assert!(matches!(cu("something else"), GatewayError::Other { .. }));
         assert!(matches!(
             c(GwErrorKind::UnsupportedFeature),
             GatewayError::Unsupported(_)
@@ -1070,5 +1181,115 @@ mod tests {
             panic!("must fail")
         };
         assert_eq!(e, GatewayError::Cancelled);
+    }
+
+    type Fixture = (
+        CertificateValidationCallback,
+        Arc<Pending>,
+        mpsc::Receiver<EngineEvent>,
+        Arc<AtomicBool>,
+        std::path::PathBuf,
+    );
+
+    fn cb_fixture(level: AuthenticationLevel, name: &str) -> Fixture {
+        let path =
+            std::env::temp_dir().join(format!("rdspan-gw-trust-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let pending = Arc::new(Pending::default());
+        let (tx, rx) = mpsc::channel(8);
+        let rejected = Arc::new(AtomicBool::new(false));
+        let (r, p) = (Arc::clone(&rejected), path.clone());
+        let cb = make_trust_callback(
+            Arc::clone(&pending),
+            tx,
+            level,
+            "gw.example.com".into(),
+            "gw.example.com:443".into(),
+            "RD Gateway server certificate: ",
+            move || TrustStore::open(p.clone()),
+            move |_| r.store(true, Ordering::SeqCst),
+        );
+        (cb, pending, rx, rejected, path)
+    }
+
+    async fn call(cb: &CertificateValidationCallback, der: &'static [u8]) -> bool {
+        let cb = Arc::clone(cb);
+        tokio::task::spawn_blocking(move || cb(der, "gw.example.com:443", "self signed"))
+            .await
+            .unwrap()
+    }
+
+    /// Answer the next trust prompt on a helper task.
+    fn answer_next(
+        pending: Arc<Pending>,
+        mut rx: mpsc::Receiver<EngineEvent>,
+        accept: bool,
+        remember: bool,
+    ) -> tokio::task::JoinHandle<(mpsc::Receiver<EngineEvent>, String)> {
+        tokio::spawn(async move {
+            let Some(EngineEvent::TrustRequest {
+                request_id,
+                reason,
+                host,
+                ..
+            }) = rx.recv().await
+            else {
+                panic!("expected a trust prompt")
+            };
+            assert_eq!(host, "gw.example.com");
+            pending.resolve_trust(
+                request_id,
+                crate::engine::router::TrustAnswer { accept, remember },
+            );
+            (rx, reason)
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn gateway_cert_accept_reject_remember() {
+        // accept + remember: one prompt (memo), a fresh callback then accepts silently
+        let (cb, pending, rx, rejected, path) = cb_fixture(AuthenticationLevel::Warn, "ar");
+        let h = answer_next(Arc::clone(&pending), rx, true, true);
+        assert!(call(&cb, b"cert-der").await);
+        let (mut rx, reason) = h.await.unwrap();
+        assert!(
+            reason.starts_with("RD Gateway server certificate: self signed"),
+            "{reason}"
+        );
+        assert!(call(&cb, b"cert-der").await, "memoised accept");
+        assert!(rx.try_recv().is_err(), "no second prompt");
+        assert!(!rejected.load(Ordering::SeqCst));
+        let p2 = path.clone();
+        let (tx, mut rx2) = mpsc::channel(4);
+        let fresh = make_trust_callback(
+            Arc::clone(&pending),
+            tx,
+            AuthenticationLevel::Warn,
+            "gw.example.com".into(),
+            "gw.example.com:443".into(),
+            "",
+            move || TrustStore::open(p2.clone()),
+            |_| {},
+        );
+        assert!(call(&fresh, b"cert-der").await, "remembered in the store");
+        assert!(rx2.try_recv().is_err());
+        let _ = std::fs::remove_file(path);
+
+        // reject: false, flag set, memoised (no second prompt)
+        let (cb, pending, rx, rejected, path) = cb_fixture(AuthenticationLevel::Warn, "rej");
+        let h = answer_next(pending, rx, false, false);
+        assert!(!call(&cb, b"other").await);
+        let (mut rx, _) = h.await.unwrap();
+        assert!(rejected.load(Ordering::SeqCst));
+        assert!(!call(&cb, b"other").await);
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_file(path);
+
+        // level 1: refused without a prompt
+        let (cb, _p, mut rx, rejected, path) = cb_fixture(AuthenticationLevel::DoNotConnect, "l1");
+        assert!(!call(&cb, b"z").await);
+        assert!(rx.try_recv().is_err());
+        assert!(rejected.load(Ordering::SeqCst));
+        let _ = std::fs::remove_file(path);
     }
 }

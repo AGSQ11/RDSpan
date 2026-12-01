@@ -70,85 +70,80 @@ impl Wire {
     }
 }
 
-/// Remote formats (id and optional registered name) mapped to the wire representation to
-/// request for each kind.
+/// Remote formats (id and optional registered name) mapped, per kind, to the wire
+/// representations that can be requested, best first (e.g. image: PNG, DIBV5, DIB; a server
+/// may advertise a format and still fail to serve it, so callers fall back down the list).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RemoteFormats {
-    /// Best text format.
-    pub text: Option<(u32, Wire)>,
+    /// Text formats.
+    pub text: Vec<(u32, Wire)>,
     /// `HTML Format`.
-    pub html: Option<(u32, Wire)>,
-    /// Best image format (PNG, then DIBV5, then DIB).
-    pub image: Option<(u32, Wire)>,
+    pub html: Vec<(u32, Wire)>,
+    /// Image formats.
+    pub image: Vec<(u32, Wire)>,
     /// `FileGroupDescriptorW`.
-    pub files: Option<(u32, Wire)>,
+    pub files: Vec<(u32, Wire)>,
+}
+
+fn rank(w: Wire) -> u8 {
+    match w {
+        Wire::Png => 0,
+        Wire::DibV5 => 1,
+        Wire::Dib => 2,
+        Wire::UnicodeText => 0,
+        Wire::AnsiText => 1,
+        Wire::Html | Wire::FileList => 0,
+    }
 }
 
 impl RemoteFormats {
     /// Map a remote format list `(id, name)`.
     pub fn from_list(list: &[(u32, Option<String>)]) -> Self {
         let mut r = Self::default();
-        let mut rank_text = 0u8;
-        let mut rank_img = 0u8;
         for (id, name) in list {
             let id = *id;
             match name.as_deref() {
-                Some(ids::HTML_NAME) => r.html = Some((id, Wire::Html)),
-                Some(ids::PNG_NAME) | Some("image/png") => {
-                    rank_img = 3;
-                    r.image = Some((id, Wire::Png));
-                }
-                Some(ids::FILE_LIST_NAME) => r.files = Some((id, Wire::FileList)),
+                Some(ids::HTML_NAME) => r.html.push((id, Wire::Html)),
+                Some(ids::PNG_NAME) | Some("image/png") => r.image.push((id, Wire::Png)),
+                Some(ids::FILE_LIST_NAME) => r.files.push((id, Wire::FileList)),
                 Some(_) => {}
                 None => match id {
-                    ids::CF_UNICODETEXT => {
-                        rank_text = 2;
-                        r.text = Some((id, Wire::UnicodeText));
-                    }
-                    ids::CF_TEXT if rank_text < 1 => {
-                        rank_text = 1;
-                        r.text = Some((id, Wire::AnsiText));
-                    }
-                    ids::CF_DIBV5 if rank_img < 2 => {
-                        rank_img = 2;
-                        r.image = Some((id, Wire::DibV5));
-                    }
-                    ids::CF_DIB if rank_img < 1 => {
-                        rank_img = 1;
-                        r.image = Some((id, Wire::Dib));
-                    }
+                    ids::CF_UNICODETEXT => r.text.push((id, Wire::UnicodeText)),
+                    ids::CF_TEXT => r.text.push((id, Wire::AnsiText)),
+                    ids::CF_DIBV5 => r.image.push((id, Wire::DibV5)),
+                    ids::CF_DIB => r.image.push((id, Wire::Dib)),
                     _ => {}
                 },
             }
         }
+        r.text.sort_by_key(|(_, w)| rank(*w));
+        r.image.sort_by_key(|(_, w)| rank(*w));
         r
     }
 
     /// Kinds that can be requested, in a stable order.
     pub fn kinds(&self) -> Vec<ClipKind> {
         let mut v = Vec::new();
-        if self.files.is_some() {
-            v.push(ClipKind::Files);
-        }
-        if self.text.is_some() {
-            v.push(ClipKind::Text);
-        }
-        if self.html.is_some() {
-            v.push(ClipKind::Html);
-        }
-        if self.image.is_some() {
-            v.push(ClipKind::Image);
+        for (kind, list) in [
+            (ClipKind::Files, &self.files),
+            (ClipKind::Text, &self.text),
+            (ClipKind::Html, &self.html),
+            (ClipKind::Image, &self.image),
+        ] {
+            if !list.is_empty() {
+                v.push(kind);
+            }
         }
         v
     }
 
-    /// Format to request for `kind`.
-    pub fn get(&self, kind: ClipKind) -> Option<(u32, Wire)> {
+    /// Candidate formats to request for `kind`, best first.
+    pub fn get(&self, kind: ClipKind) -> &[(u32, Wire)] {
         match kind {
-            ClipKind::Text => self.text,
-            ClipKind::Html => self.html,
-            ClipKind::Image => self.image,
-            ClipKind::Files => self.files,
+            ClipKind::Text => &self.text,
+            ClipKind::Html => &self.html,
+            ClipKind::Image => &self.image,
+            ClipKind::Files => &self.files,
         }
     }
 }
@@ -213,9 +208,20 @@ pub fn unicode_to_text(data: &[u8]) -> String {
 
 /// `CF_TEXT` payload (ANSI, treated as Latin-1) to text with LF.
 pub fn ansi_to_text(data: &[u8]) -> String {
+    /// Windows-1252 0x80..=0x9F.
+    const CP1252: [char; 32] = [
+        '\u{20AC}', '\u{81}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}',
+        '\u{2021}', '\u{02C6}', '\u{2030}', '\u{0160}', '\u{2039}', '\u{0152}', '\u{8D}',
+        '\u{017D}', '\u{8F}', '\u{90}', '\u{2018}', '\u{2019}', '\u{201C}', '\u{201D}', '\u{2022}',
+        '\u{2013}', '\u{2014}', '\u{02DC}', '\u{2122}', '\u{0161}', '\u{203A}', '\u{0153}',
+        '\u{9D}', '\u{017E}', '\u{0178}',
+    ];
     data.iter()
         .take_while(|b| **b != 0)
-        .map(|b| char::from(*b))
+        .map(|b| match *b {
+            0x80..=0x9F => CP1252[usize::from(*b - 0x80)],
+            b => char::from(b),
+        })
         .collect::<String>()
         .replace("\r\n", "\n")
 }
@@ -270,40 +276,15 @@ pub fn to_wire(wire: Wire, data: &[u8]) -> Result<Vec<u8>, ConvertError> {
     }
 }
 
-/// Which side produced a clipboard change.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    /// The RDP server.
-    Remote,
-    /// The local desktop.
-    Local,
-}
-
-/// Window in which an identical change from the opposite side is treated as an echo.
-pub const LOOP_WINDOW_MS: u64 = 1500;
-
-/// Suppresses copy ping-pong: a change whose kinds equal the opposite side's last change
-/// within [`LOOP_WINDOW_MS`] is an echo of our own propagation.
-#[derive(Debug, Default)]
-pub struct LoopGuard {
-    last: Option<(Side, Vec<ClipKind>, u64)>,
-}
-
-impl LoopGuard {
-    /// Record a change from `side` and return `true` if it must be propagated, `false`
-    /// when it is an echo of the opposite side's change.
-    pub fn admit(&mut self, side: Side, kinds: &[ClipKind], now_ms: u64) -> bool {
-        let mut sorted = kinds.to_vec();
-        sorted.sort_by_key(|k| *k as u8);
-        let echo = matches!(&self.last, Some((s, k, t))
-            if *s != side && *k == sorted && now_ms.saturating_sub(*t) <= LOOP_WINDOW_MS);
-        if echo {
-            // Keep the original record so a third bounce is also caught.
-            return false;
-        }
-        self.last = Some((side, sorted, now_ms));
-        true
-    }
+/// Content fingerprint used to recognise our own clipboard data coming back: hash of the
+/// first 4 KiB, the total length and the kind.
+pub fn fingerprint(kind: ClipKind, data: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    (kind as u8).hash(&mut h);
+    data.len().hash(&mut h);
+    data[..data.len().min(4096)].hash(&mut h);
+    h.finish()
 }
 
 #[cfg(test)]
@@ -324,10 +305,10 @@ mod tests {
             named(0xC123, "HTML Format"),
             named(0xC124, "FileGroupDescriptorW"),
         ]);
-        assert_eq!(r.text, Some((13, Wire::UnicodeText)));
-        assert_eq!(r.image, Some((17, Wire::DibV5)));
-        assert_eq!(r.html, Some((0xC123, Wire::Html)));
-        assert_eq!(r.files, Some((0xC124, Wire::FileList)));
+        assert_eq!(r.text, vec![(13, Wire::UnicodeText), (1, Wire::AnsiText)]);
+        assert_eq!(r.image, vec![(17, Wire::DibV5), (8, Wire::Dib)]);
+        assert_eq!(r.html, vec![(0xC123, Wire::Html)]);
+        assert_eq!(r.files, vec![(0xC124, Wire::FileList)]);
         assert_eq!(
             r.kinds(),
             vec![
@@ -338,8 +319,9 @@ mod tests {
             ]
         );
         let r = RemoteFormats::from_list(&[(ids::CF_DIB, None), named(0xC200, "PNG"), (1, None)]);
-        assert_eq!(r.image, Some((0xC200, Wire::Png)));
-        assert_eq!(r.text, Some((1, Wire::AnsiText)));
+        assert_eq!(r.image, vec![(0xC200, Wire::Png), (8, Wire::Dib)]);
+        assert_eq!(r.text, vec![(1, Wire::AnsiText)]);
+        assert_eq!(r.get(ClipKind::Image)[0].1, Wire::Png);
         assert_eq!(
             RemoteFormats::from_list(&[(2, None), (15, None)]).kinds(),
             vec![]
@@ -404,24 +386,11 @@ mod tests {
     }
 
     #[test]
-    fn loop_guard() {
-        let mut g = LoopGuard::default();
-        let t = [ClipKind::Text];
-        assert!(g.admit(Side::Remote, &t, 0));
-        assert!(!g.admit(Side::Local, &t, 100), "echo of the remote copy");
-        assert!(
-            g.admit(Side::Local, &[ClipKind::Image], 200),
-            "different content"
-        );
-        assert!(g.admit(Side::Remote, &t, 300), "other side, other content");
-        assert!(
-            g.admit(Side::Local, &t, 300 + LOOP_WINDOW_MS + 1),
-            "outside window"
-        );
-        assert!(
-            g.admit(Side::Local, &t, 5000),
-            "same side twice is not a loop"
-        );
-        assert!(!g.admit(Side::Remote, &t, 5100));
+    fn fingerprints() {
+        let a = fingerprint(ClipKind::Text, b"hello");
+        assert_eq!(a, fingerprint(ClipKind::Text, b"hello"));
+        assert_ne!(a, fingerprint(ClipKind::Text, b"hellp"));
+        assert_ne!(a, fingerprint(ClipKind::Html, b"hello"));
+        assert_eq!(ansi_to_text(b"\x80\x93x\x94"), "\u{20AC}\u{201C}x\u{201D}");
     }
 }

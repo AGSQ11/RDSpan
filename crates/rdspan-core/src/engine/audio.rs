@@ -28,6 +28,9 @@
 //! remote machine stays silent instead of playing on its own speakers. No channel is
 //! attached in either case.
 //!
+//! Mode 1 behaves like mode 2 until the connector exposes `INFO_REMOTECONSOLEAUDIO`;
+//! a warning is logged at attach time when it is selected.
+//!
 //! # Quality
 //!
 //! `audio_quality_mode` maps one to one onto the `wQualityMode` of the Quality Mode PDU
@@ -48,6 +51,8 @@
 //! `session_volume` module of the crate is Windows only).
 
 use std::borrow::Cow;
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 use ironrdp_dvc::DrdynvcClient;
 use ironrdp_rdpeai::client::{AudioPacketSink, DvcUplink, RdpeaiCaptureHandler, RdpeaiClient};
@@ -97,8 +102,42 @@ pub fn quality_mode(mode: AudioQualityMode) -> QualityMode {
     }
 }
 
+/// Device probe results shared by the attach calls of one connect.
+type ProbeCache = Mutex<Option<(Instant, Option<bool>, Option<bool>)>>;
+static PROBE: ProbeCache = Mutex::new(None);
+/// attach_static and attach_dynamic run back to back; anything older is a new connect.
+const PROBE_TTL: Duration = Duration::from_secs(3);
+
+/// Whether a device exists in `direction`. cpal enumeration is synchronous and can take
+/// hundreds of ms on ALSA, so it runs at most once per direction per connect (cached for
+/// [`PROBE_TTL`]). [`warm_probe`] can pre-fill the cache off the async threads.
 fn has_device(direction: Direction) -> bool {
-    !list_devices(direction).is_empty()
+    let mut g = PROBE.lock().unwrap_or_else(|e| e.into_inner());
+    let fresh = g.as_ref().is_some_and(|(t, _, _)| t.elapsed() < PROBE_TTL);
+    if !fresh {
+        *g = Some((Instant::now(), None, None));
+    }
+    let (_, out, inp) = g.as_mut().expect("set above");
+    let slot = match direction {
+        Direction::Output => out,
+        Direction::Input => inp,
+    };
+    *slot.get_or_insert_with(|| !list_devices(direction).is_empty())
+}
+
+/// Enumerate audio devices on a blocking thread and cache the result for the attach calls
+/// that follow. Optional: call (and await) just before building the connector.
+pub async fn warm_probe(settings: &ConnectionSettings) {
+    let plan = AudioPlan::from_settings(settings);
+    let _ = tokio::task::spawn_blocking(move || {
+        if plan.playback {
+            has_device(Direction::Output);
+        }
+        if plan.capture {
+            has_device(Direction::Input);
+        }
+    })
+    .await;
 }
 
 fn pcm(channels: u16, rate: u32) -> AudioFormat {
@@ -319,6 +358,11 @@ fn uplink(ctx: &EngineContext) -> DvcUplink {
 /// Static channel part: RDPSND when playing on the local computer.
 pub fn attach_static(connector: &mut ironrdp_connector::ClientConnector, ctx: &EngineContext) {
     let plan = AudioPlan::from_settings(&ctx.settings);
+    if ctx.settings.audio_mode == AudioMode::PlayRemote {
+        warn!(
+            "audio mode 1 (play on remote computer) is sent as 'do not play' (connector lacks INFO_REMOTECONSOLEAUDIO)"
+        );
+    }
     if !plan.playback {
         debug!(?plan, "rdpsnd static channel not attached");
         return;

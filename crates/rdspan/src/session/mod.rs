@@ -74,6 +74,7 @@ struct Inner {
     resize_gen: Cell<u32>,
     last_resize: Cell<Option<(u16, u16)>>,
     keepalive: RefCell<Option<Rc<Inner>>>,
+    clipboard: Option<crate::clipboard::ClipboardBridge>,
 }
 
 /// A remote session window.
@@ -271,6 +272,9 @@ pub fn open_session(
         resize_gen: Cell::new(0),
         last_resize: Cell::new(None),
         keepalive: RefCell::new(None),
+        clipboard: settings
+            .redirect_clipboard
+            .then(|| crate::clipboard::attach(window.upcast_ref(), commands.clone())),
     });
     *weak_slot.borrow_mut() = Some(Rc::downgrade(&inner));
     *inner.keepalive.borrow_mut() = Some(inner.clone());
@@ -442,7 +446,6 @@ impl Inner {
     }
 
     fn handle_event(self: &Rc<Self>, ev: EngineEvent) {
-        tracing::debug!(event = ?ev, "TMPDBG");
         match ev {
             EngineEvent::Status(s) => {
                 if !self.got_frame.get() {
@@ -515,6 +518,7 @@ impl Inner {
                 dialogs::show_credentials_dialog(
                     self.window.upcast_ref(),
                     &self.settings,
+                    None,
                     &self.initial_credentials,
                     move |credentials| {
                         if let Some(i) = me.upgrade()
@@ -531,12 +535,17 @@ impl Inner {
             // RD Gateway logon: same dialog as the remote logon (prefilled from the
             // initial credentials); the id lives in `pending_creds` so cancelling the
             // session answers it with `None`.
-            EngineEvent::GatewayCredentialsRequest { request_id, .. } => {
+            EngineEvent::GatewayCredentialsRequest {
+                request_id,
+                gateway,
+                ..
+            } => {
                 self.pending_creds.borrow_mut().insert(request_id);
                 let me = Rc::downgrade(self);
                 dialogs::show_credentials_dialog(
                     self.window.upcast_ref(),
                     &self.settings,
+                    Some(&gateway),
                     &self.initial_credentials,
                     move |credentials| {
                         if let Some(i) = me.upgrade()
@@ -550,8 +559,13 @@ impl Inner {
                     },
                 );
             }
-            // Clipboard events are handled by the integration layer, not the window.
-            EngineEvent::Clipboard(_) => {}
+            EngineEvent::Clipboard(ev) => {
+                if let Some(c) = &self.clipboard {
+                    c.handle_event(ev);
+                }
+            }
+            // RemoteApp windows are not shown by the session window yet.
+            EngineEvent::Rail(_) => {}
             EngineEvent::LogonMessage(m) => self.show_banner(&m),
             EngineEvent::Reconnecting { attempt, max } => {
                 self.got_frame.set(false);

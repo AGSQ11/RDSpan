@@ -32,7 +32,12 @@
 //! symlink (it is canonicalised when configured). Tests below check `..` and symlink
 //! escapes against [`DispatchBackend`].
 //!
-//! Not provided: smart cards, serial/parallel ports and USB (see `docs/ARCHITECTURE.md`).
+//! * Smart cards (`redirect_smartcards`, feature `smartcard`): the device is announced with
+//!   [`Rdpdr::with_smartcard`] when `pcscd` answers, and every `SCARD_IOCTL_*` goes to
+//!   [`super::scard::ScardBackend`] (PC/SC); see that module. Without the feature the
+//!   device is not announced and a one-time notice is logged.
+//!
+//! Not provided: serial/parallel ports and USB (see `docs/ARCHITECTURE.md`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -43,15 +48,16 @@ use std::time::{Duration, Instant};
 
 use ironrdp_core::impl_as_any;
 use ironrdp_pdu::PduResult;
+use ironrdp_rdpdr::pdu::RdpdrPdu;
 use ironrdp_rdpdr::pdu::efs::{
-    DEFAULT_PRINTER_DRIVER_NAME, DeviceControlRequest, DeviceIoRequest, NtStatus, PrinterIoRequest,
-    ServerDeviceAnnounceResponse, ServerDriveIoRequest,
+    DEFAULT_PRINTER_DRIVER_NAME, DeviceControlRequest, DeviceFlushBuffersResponse, DeviceIoRequest,
+    DeviceIoResponse, NtStatus, PrinterIoRequest, ServerDeviceAnnounceResponse,
+    ServerDriveIoRequest,
 };
 use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrPrinter};
 use ironrdp_rdpdr_native::backend::NixRdpdrBackend;
 use ironrdp_rdpdr_native::printer::PrintTarget;
-use ironrdp_session::SessionErrorExt as _;
 use ironrdp_svc::{SvcMessage, SvcProcessorMessages};
 use tracing::{debug, info, warn};
 
@@ -68,6 +74,10 @@ const PRINTER_ID_BASE: u32 = 0x0001_0000;
 const WATCH_PERIOD: Duration = Duration::from_secs(2);
 /// Upper bound for one `lpstat` call.
 const LPSTAT_TIMEOUT: Duration = Duration::from_secs(4);
+/// Overall deadline of [`prepare`] (drive resolution, CUPS, PC/SC probe).
+const PREPARE_DEADLINE: Duration = Duration::from_secs(5);
+/// Most drives announced at once (each share holds descriptors and server-side state).
+const MAX_DRIVES: usize = 16;
 
 // ---------------------------------------------------------------------------------
 // Mount table
@@ -169,6 +179,27 @@ const PSEUDO_FS: &[&str] = &[
     "binder",
 ];
 
+/// Network filesystems: a hung server would stall every `stat` of the session, so `*`
+/// and the hot-plug watcher leave them out (an explicit list may name one).
+pub fn is_network_fs(fstype: &str) -> bool {
+    fstype.starts_with("nfs")
+        || matches!(
+            fstype,
+            "cifs"
+                | "smb3"
+                | "smbfs"
+                | "fuse.sshfs"
+                | "9p"
+                | "ceph"
+                | "fuse.ceph"
+                | "glusterfs"
+                | "fuse.glusterfs"
+                | "afs"
+                | "davfs"
+                | "fuse.davfs"
+        )
+}
+
 /// Mount points that are never offered (system internals).
 const SKIP_PREFIXES: &[&str] = &[
     "/proc",
@@ -201,7 +232,7 @@ pub fn is_removable_location(p: &Path) -> bool {
 /// Whether a mount is a "real" drive worth redirecting.
 pub fn is_real_mount(m: &MountEntry) -> bool {
     let p = m.mount_point.as_path();
-    if PSEUDO_FS.contains(&m.fstype.as_str()) {
+    if PSEUDO_FS.contains(&m.fstype.as_str()) || is_network_fs(&m.fstype) {
         return false;
     }
     // tmpfs only where desktops mount removable media.
@@ -279,18 +310,42 @@ pub fn drive_name_for(path: &Path, home: Option<&Path>) -> String {
     }
 }
 
-/// Make `name` unique (case-insensitively, like Windows) against `taken` by appending
-/// `_2`, `_3`, ...; the suffix is kept within [`MAX_DRIVE_NAME`].
+/// The DOS name (`PreferredDosName`, at most 7 characters) the PDU layer derives from a
+/// drive name: leading characters that are ASCII alphanumeric, space, `_`, `-` or `.`.
+/// Lower-cased for comparison.
+pub fn dos_prefix(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.') {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            break;
+        }
+        if out.len() == 7 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "drive".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Make `name` unique against `taken` (lower-cased full names), both as a whole
+/// (case-insensitively, like Windows) and on its 7-character DOS prefix, by appending
+/// `_2`, `_3`, ... inside the first 7 characters.
 pub fn unique_name(name: &str, taken: &HashSet<String>) -> String {
-    if !taken.contains(&name.to_lowercase()) {
+    let taken_dos: HashSet<String> = taken.iter().map(|t| dos_prefix(t)).collect();
+    if !taken.contains(&name.to_lowercase()) && !taken_dos.contains(&dos_prefix(name)) {
         return name.to_owned();
     }
     for n in 2u32.. {
         let suffix = format!("_{n}");
-        let keep = MAX_DRIVE_NAME.saturating_sub(suffix.chars().count());
+        let keep = 7usize.saturating_sub(suffix.len());
         let base: String = name.chars().take(keep).collect();
         let cand = format!("{base}{suffix}");
-        if !taken.contains(&cand.to_lowercase()) {
+        if !taken.contains(&cand.to_lowercase()) && !taken_dos.contains(&dos_prefix(&cand)) {
             return cand;
         }
     }
@@ -301,6 +356,14 @@ pub fn unique_name(name: &str, taken: &HashSet<String>) -> String {
 struct DriveInfo {
     path: PathBuf,
     name: String,
+}
+
+impl DriveInfo {
+    /// Removable mounts are reopened by path (the device can change); other shares are
+    /// pinned by descriptor when activated.
+    fn removable(&self) -> bool {
+        is_removable_location(&self.path)
+    }
 }
 
 /// Shared between the dispatcher and the mount watcher: id allocation and names.
@@ -320,7 +383,7 @@ impl Registry {
 
     /// Register `path`, returning its device id and unique announced name.
     fn alloc(&mut self, path: PathBuf, name: &str) -> Option<(u32, String)> {
-        if self.next_id >= PRINTER_ID_BASE {
+        if self.next_id >= PRINTER_ID_BASE || self.drives.len() >= MAX_DRIVES {
             return None;
         }
         let taken: HashSet<String> = self
@@ -364,30 +427,63 @@ fn home_dir() -> Option<PathBuf> {
     dirs::home_dir().and_then(|h| h.canonicalize().ok())
 }
 
+/// Folders an explicit list may not share (a phishing `.rdp` file could name them)
+/// unless `RDSPAN_ALLOW_ROOT_SHARE=1` is set and the entry is exactly that path.
+const SENSITIVE_ROOTS: &[&str] = &["/", "/etc", "/proc", "/sys", "/dev", "/boot"];
+
 /// Expand a leading `~` and canonicalise; `None` (with a log line) when it is not an
 /// existing directory (this is where Windows-style `C:\` entries of an `.rdp` file fall
-/// out).
-fn resolve_folder(entry: &str, home: Option<&Path>) -> Option<PathBuf> {
+/// out) or is a system folder (see [`SENSITIVE_ROOTS`]). Warns when the folder lies on a
+/// network filesystem.
+fn resolve_folder(entry: &str, home: Option<&Path>, mounts: &[MountEntry]) -> Option<PathBuf> {
     let e = entry.trim();
     let expanded = match (e.strip_prefix("~/"), e, home) {
         (Some(rest), _, Some(h)) => h.join(rest),
         (None, "~", Some(h)) => h.to_path_buf(),
         _ => PathBuf::from(e),
     };
-    match expanded.canonicalize() {
-        Ok(p) if p.is_dir() => Some(p),
+    let p = match expanded.canonicalize() {
+        Ok(p) if p.is_dir() => p,
         Ok(_) => {
             warn!(entry = e, "drive entry is not a directory; not redirected");
-            None
+            return None;
         }
         Err(err) => {
             warn!(entry = e, error = %err, "drive entry not usable; not redirected");
-            None
+            return None;
+        }
+    };
+    if SENSITIVE_ROOTS.iter().any(|r| p == Path::new(r)) {
+        let exact = Path::new(e) == p;
+        if !(exact && std::env::var("RDSPAN_ALLOW_ROOT_SHARE").as_deref() == Ok("1")) {
+            warn!(
+                entry = e,
+                "refusing to share a system folder (set RDSPAN_ALLOW_ROOT_SHARE=1 and name it exactly to allow)"
+            );
+            return None;
         }
     }
+    if let Some(m) = mounts
+        .iter()
+        .filter(|m| p.starts_with(&m.mount_point))
+        .max_by_key(|m| m.mount_point.as_os_str().len())
+        && is_network_fs(&m.fstype)
+    {
+        warn!(
+            entry = e,
+            fstype = %m.fstype,
+            "shared folder is on a network filesystem; a hung mount can stall the session"
+        );
+    }
+    Some(p)
 }
 
-/// Core of [`resolve_drives`] with the mount table and home directory injected.
+/// Core of [`resolve_drives`] with the mount table and home directory injected (no
+/// filesystem access besides canonicalising explicit list entries).
+///
+/// `*` is the home directory plus every real, non-network mount except `/` (sharing the
+/// whole root filesystem is only possible with an explicit list entry and
+/// `RDSPAN_ALLOW_ROOT_SHARE=1`).
 pub fn plan_drives(
     setting: &RedirectDrives,
     mounts: &[MountEntry],
@@ -403,14 +499,19 @@ pub fn plan_drives(
             if let Some(h) = home {
                 paths.push(h.to_path_buf());
             }
-            paths.extend(real_mounts(mounts).into_iter().map(|m| m.mount_point));
+            paths.extend(
+                real_mounts(mounts)
+                    .into_iter()
+                    .map(|m| m.mount_point)
+                    .filter(|p| p != Path::new("/")),
+            );
         }
         RedirectDrives::List(list) => {
             for e in list {
                 if e.eq_ignore_ascii_case("DynamicDrives") {
                     hotplug = true;
                 } else if !e.trim().is_empty()
-                    && let Some(p) = resolve_folder(e, home)
+                    && let Some(p) = resolve_folder(e, home, mounts)
                 {
                     paths.push(p);
                 }
@@ -429,12 +530,6 @@ pub fn plan_drives(
         initial.push((p, name));
     }
     DrivePlan { initial, hotplug }
-}
-
-/// Resolve `setting` against the live mount table and the user's home directory.
-pub fn resolve_drives(setting: &RedirectDrives) -> DrivePlan {
-    let home = home_dir();
-    plan_drives(setting, &read_mounts(), home.as_deref())
 }
 
 // ---------------------------------------------------------------------------------
@@ -469,7 +564,58 @@ fn printer_io_device_id(req: &PrinterIoRequest) -> u32 {
     }
 }
 
-fn new_drive_backend(path: &Path) -> Option<NixRdpdrBackend> {
+/// Raise the soft `RLIMIT_NOFILE` to the hard limit, once per process, before the first
+/// native backend computes its open-file cap from it.
+fn raise_nofile_limit() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: `lim` is a valid, writable rlimit.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &raw mut lim) } != 0 {
+            warn!("getrlimit(RLIMIT_NOFILE) failed");
+            return;
+        }
+        let before = lim.rlim_cur;
+        // Cap at a sane value: some hosts report an effectively unlimited hard limit.
+        let target = lim.rlim_max.min(1 << 20);
+        if target > before {
+            let new = libc::rlimit {
+                rlim_cur: target,
+                rlim_max: lim.rlim_max,
+            };
+            // SAFETY: `new` is a valid rlimit with cur <= max.
+            let r = unsafe { libc::setrlimit(libc::RLIMIT_NOFILE, &raw const new) };
+            info!(before, target, ok = r == 0, "raised RLIMIT_NOFILE");
+        } else {
+            debug!(before, "RLIMIT_NOFILE already at the hard limit");
+        }
+    });
+}
+
+/// Open `path` as a directory once and serve it through `/proc/self/fd/<n>`, so a later
+/// swap of the path (rename, symlink, remount) cannot redirect the share.
+fn pinned_drive_backend(path: &Path) -> Option<(NixRdpdrBackend, std::os::fd::OwnedFd)> {
+    use std::os::fd::{AsRawFd as _, OwnedFd};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    raise_nofile_limit();
+    let dir = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_CLOEXEC)
+        .open(path)
+        .map_err(|e| warn!(path = %path.display(), error = %e, "cannot open shared folder"))
+        .ok()?;
+    let fd = OwnedFd::from(dir);
+    let base = format!("/proc/self/fd/{}", fd.as_raw_fd());
+    Some((NixRdpdrBackend::new(base), fd))
+}
+
+/// Backend that resolves `path` on every request (removable mounts: the device behind
+/// the path may change, and the watcher re-announces it).
+fn path_drive_backend(path: &Path) -> Option<NixRdpdrBackend> {
+    raise_nofile_limit();
     match path.to_str() {
         Some(s) => Some(NixRdpdrBackend::new(s.to_owned())),
         None => {
@@ -483,10 +629,15 @@ fn new_drive_backend(path: &Path) -> Option<NixRdpdrBackend> {
 #[derive(Debug)]
 pub struct DispatchBackend {
     drives: HashMap<u32, NixRdpdrBackend>,
+    /// Descriptors pinning the roots of non-removable shares (see [`pinned_drive_backend`]).
+    roots: HashMap<u32, std::os::fd::OwnedFd>,
     printers: HashMap<u32, NixRdpdrBackend>,
     registry: Arc<Mutex<Registry>>,
     /// Set on drop so the mount watcher thread of this connection ends.
     stop: Arc<AtomicBool>,
+    /// PC/SC backend of the redirected smart card device, when announced.
+    #[cfg(feature = "smartcard")]
+    scard: Option<super::scard::ScardBackend>,
 }
 
 impl_as_any!(DispatchBackend);
@@ -495,9 +646,12 @@ impl DispatchBackend {
     fn new(registry: Arc<Mutex<Registry>>, stop: Arc<AtomicBool>) -> Self {
         Self {
             drives: HashMap::new(),
+            roots: HashMap::new(),
             printers: HashMap::new(),
             registry,
             stop,
+            #[cfg(feature = "smartcard")]
+            scard: None,
         }
     }
 
@@ -506,12 +660,17 @@ impl DispatchBackend {
         if self.drives.contains_key(&id) {
             return Ok(());
         }
-        let path = lock(&self.registry).drives.get(&id).map(|d| d.path.clone());
-        let backend = path
-            .as_deref()
-            .and_then(new_drive_backend)
-            .ok_or_else(|| ironrdp_pdu::pdu_other_err!("unknown or unusable drive device id"))?;
-        self.drives.insert(id, backend);
+        let info = lock(&self.registry).drives.get(&id).cloned();
+        let unusable = || ironrdp_pdu::pdu_other_err!("unknown or unusable drive device id");
+        let info = info.ok_or_else(unusable)?;
+        if info.removable() {
+            let b = path_drive_backend(&info.path).ok_or_else(unusable)?;
+            self.drives.insert(id, b);
+        } else {
+            let (b, fd) = pinned_drive_backend(&info.path).ok_or_else(unusable)?;
+            self.roots.insert(id, fd);
+            self.drives.insert(id, b);
+        }
         Ok(())
     }
 
@@ -532,6 +691,10 @@ impl RdpdrBackend for DispatchBackend {
     fn reset(&mut self) -> PduResult<()> {
         for b in self.drives.values_mut().chain(self.printers.values_mut()) {
             b.reset()?;
+        }
+        #[cfg(feature = "smartcard")]
+        if let Some(sc) = self.scard.as_mut() {
+            sc.reset();
         }
         Ok(())
     }
@@ -554,6 +717,7 @@ impl RdpdrBackend for DispatchBackend {
             None => Vec::new(),
         };
         self.drives.remove(&device_id);
+        self.roots.remove(&device_id);
         Ok(msgs)
     }
 
@@ -577,6 +741,8 @@ impl RdpdrBackend for DispatchBackend {
                     status = ?pdu.result_code,
                     "server rejected redirected drive"
                 );
+                self.drives.remove(&pdu.device_id);
+                self.roots.remove(&pdu.device_id);
             }
         }
         Ok(())
@@ -584,15 +750,34 @@ impl RdpdrBackend for DispatchBackend {
 
     fn handle_scard_call(
         &mut self,
-        _req: DeviceControlRequest<ScardIoCtlCode>,
-        _call: ScardCall,
+        req: DeviceControlRequest<ScardIoCtlCode>,
+        call: ScardCall,
     ) -> PduResult<Vec<SvcMessage>> {
-        // Smart cards are not announced by this module.
+        #[cfg(feature = "smartcard")]
+        if let Some(sc) = self.scard.as_mut() {
+            return sc.handle_scard_call(req, call);
+        }
+        // Without the smart card device nothing is announced, so no call should arrive.
+        let _ = (req, call);
         Ok(Vec::new())
     }
 
     fn handle_drive_io_request(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
         let id = drive_io_device_id(&req);
+        // The native backend answers flush with NOT_SUPPORTED, which makes Windows
+        // report write errors on FlushFileBuffers; every write is already flushed.
+        if let ServerDriveIoRequest::DeviceFlushBuffersRequest(f) = &req
+            && self.drives.contains_key(&id)
+        {
+            return Ok(vec![SvcMessage::from(
+                RdpdrPdu::DeviceFlushBuffersResponse(DeviceFlushBuffersResponse {
+                    device_io_response: DeviceIoResponse::new(
+                        f.device_io_request.clone(),
+                        NtStatus::SUCCESS,
+                    ),
+                }),
+            )]);
+        }
         match self.drives.get_mut(&id) {
             Some(b) => b.handle_drive_io_request(req),
             None => {
@@ -609,6 +794,10 @@ impl RdpdrBackend for DispatchBackend {
         let mut out = Vec::new();
         for b in self.drives.values_mut() {
             out.extend(b.poll_deferred_messages()?);
+        }
+        #[cfg(feature = "smartcard")]
+        if let Some(sc) = self.scard.as_mut() {
+            out.extend(sc.poll_deferred());
         }
         Ok(out)
     }
@@ -670,46 +859,68 @@ pub fn parse_lpstat_d(out: &str) -> Option<String> {
         .filter(|n| !n.is_empty())
 }
 
-/// Run `prog args`, returning stdout when it exits 0 within `timeout`.
+/// Parse `lpoptions` output: the line starting with `Default <queue>`.
+pub fn parse_lpoptions(out: &str) -> Option<String> {
+    out.lines()
+        .find_map(|l| l.strip_prefix("Default "))
+        .and_then(|r| r.split_whitespace().next())
+        .map(str::to_owned)
+}
+
+/// Run `prog args` (C locale), returning stdout when it exits 0 within `timeout`.
+/// Stdout is read on its own thread so a chatty child cannot deadlock on a full pipe.
 fn run_capture(prog: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    use std::io::Read as _;
     let mut child = Command::new(prog)
         .args(args)
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
+    let mut out = child.stdout.take()?;
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = tx.send(out.read_to_string(&mut s).ok().map(|_| s));
+    });
     let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(st)) => {
-                if !st.success() {
-                    return None;
+    let text = rx.recv_timeout(timeout).ok().flatten();
+    let ok = text.is_some() && {
+        // Output ended; the child should be exiting.
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break st.success(),
+                Ok(None) if start.elapsed() < timeout => {
+                    std::thread::sleep(Duration::from_millis(10));
                 }
-                let mut s = String::new();
-                if let Some(mut o) = child.stdout.take() {
-                    use std::io::Read as _;
-                    o.read_to_string(&mut s).ok()?;
-                }
-                return Some(s);
-            }
-            Ok(None) if start.elapsed() < timeout => std::thread::sleep(Duration::from_millis(20)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
+                _ => break false,
             }
         }
+    };
+    if !ok {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
     }
+    text
 }
 
 /// Enumerate CUPS destinations. `None` when `lpstat` is missing, cupsd is not reachable
-/// or fails (then nothing is redirected).
+/// or fails (then nothing is redirected). The default comes from `lpstat -d`, then
+/// `lpoptions`.
 pub fn cups_printers() -> Option<CupsPrinters> {
     let names = parse_lpstat_e(&run_capture("lpstat", &["-e"], LPSTAT_TIMEOUT)?);
     let default = run_capture("lpstat", &["-d"], LPSTAT_TIMEOUT)
         .as_deref()
-        .and_then(parse_lpstat_d);
+        .and_then(parse_lpstat_d)
+        .or_else(|| {
+            run_capture("lpoptions", &[], LPSTAT_TIMEOUT)
+                .as_deref()
+                .and_then(parse_lpoptions)
+        });
     Some(CupsPrinters { names, default })
 }
 
@@ -717,25 +928,64 @@ pub fn cups_printers() -> Option<CupsPrinters> {
 // Channel construction
 // ---------------------------------------------------------------------------------
 
+/// What the watcher remembers about a mount point it has seen.
+#[derive(Debug, Clone)]
+struct KnownMount {
+    dev: String,
+    root: String,
+    /// Announced as this device id; `None` for mounts that stay local.
+    id: Option<u32>,
+}
+
 /// Everything the hot-plug watcher needs.
 struct Watcher {
     registry: Arc<Mutex<Registry>>,
     stop: Arc<AtomicBool>,
     tx: tokio::sync::mpsc::UnboundedSender<SessionInput>,
     home: Option<PathBuf>,
-    /// Mount points already known (announced: `Some(id)`, ignored: `None`).
-    known: HashMap<PathBuf, Option<u32>>,
+    /// Mount points already seen. A different (device, root) at the same path counts as
+    /// a new drive.
+    known: HashMap<PathBuf, KnownMount>,
+    /// Mount table source (injectable for tests).
+    read: Box<dyn Fn() -> Vec<MountEntry> + Send>,
+    is_dir: fn(&Path) -> bool,
 }
 
-fn stage_cmd(
+/// Run `f` against the channel and log (never propagate) its failure: a failed hot-plug
+/// must not end the session. With `expect`, the command is dropped unless that registry
+/// belongs to the live backend (it was queued for an earlier connection).
+fn apply_op(
+    rdpdr: &mut Rdpdr,
+    expect: Option<&Arc<Mutex<Registry>>>,
+    f: impl FnOnce(&mut Rdpdr) -> PduResult<Vec<SvcMessage>>,
+) -> Vec<SvcMessage> {
+    if let Some(reg) = expect {
+        let live = rdpdr
+            .downcast_backend::<DispatchBackend>()
+            .is_some_and(|b| Arc::ptr_eq(&b.registry, reg));
+        if !live {
+            debug!("stale rdpdr command dropped");
+            return Vec::new();
+        }
+    }
+    match f(rdpdr) {
+        Ok(m) => m,
+        Err(e) => {
+            warn!(error = %e, "rdpdr operation failed");
+            Vec::new()
+        }
+    }
+}
+
+fn stage_cmd_inner(
+    expect: Option<Arc<Mutex<Registry>>>,
     f: impl FnOnce(&mut Rdpdr) -> PduResult<Vec<SvcMessage>> + Send + 'static,
 ) -> SessionInput {
     SessionInput::Internal(InternalCommand::WithStage(Box::new(move |stage| {
         let Some(rdpdr) = stage.get_svc_processor_mut::<Rdpdr>() else {
             return Ok(Vec::new());
         };
-        let msgs =
-            f(rdpdr).map_err(|e| ironrdp_session::SessionError::reason("rdpdr", format!("{e}")))?;
+        let msgs = apply_op(rdpdr, expect.as_ref(), f);
         if msgs.is_empty() {
             return Ok(Vec::new());
         }
@@ -743,40 +993,61 @@ fn stage_cmd(
     })))
 }
 
+/// Command for the session loop that runs `f` on the channel (no connection check).
+#[cfg_attr(not(feature = "smartcard"), allow(dead_code))]
+fn stage_cmd(
+    f: impl FnOnce(&mut Rdpdr) -> PduResult<Vec<SvcMessage>> + Send + 'static,
+) -> SessionInput {
+    stage_cmd_inner(None, f)
+}
+
+/// Like [`stage_cmd`], but a no-op unless `reg` belongs to the live connection.
+fn stage_cmd_for(
+    reg: &Arc<Mutex<Registry>>,
+    f: impl FnOnce(&mut Rdpdr) -> PduResult<Vec<SvcMessage>> + Send + 'static,
+) -> SessionInput {
+    stage_cmd_inner(Some(Arc::clone(reg)), f)
+}
+
 impl Watcher {
     fn removable_now(&self) -> Vec<MountEntry> {
-        let mut v: Vec<MountEntry> = real_mounts(&read_mounts())
+        // `real_mounts` already leaves out network filesystems, so `is_dir` never
+        // touches a possibly hung mount.
+        real_mounts(&(self.read)())
             .into_iter()
-            .filter(|m| is_removable_location(&m.mount_point))
-            .collect();
-        v.retain(|m| m.mount_point.is_dir());
-        v
+            .filter(|m| is_removable_location(&m.mount_point) && (self.is_dir)(&m.mount_point))
+            .collect()
+    }
+
+    /// Queue `cmd` unless the connection is gone; `false` ends the watcher.
+    fn send(&self, cmd: SessionInput) -> bool {
+        !self.stop.load(Ordering::Relaxed) && self.tx.send(cmd).is_ok()
     }
 
     /// One scan; `false` when the session is gone.
     fn scan(&mut self) -> bool {
         let now = self.removable_now();
-        let present: HashSet<&PathBuf> = now.iter().map(|m| &m.mount_point).collect();
+        let cur: HashMap<&PathBuf, &MountEntry> = now.iter().map(|m| (&m.mount_point, m)).collect();
         let gone: Vec<PathBuf> = self
             .known
-            .keys()
-            .filter(|p| is_removable_location(p) && !present.contains(p))
-            .cloned()
+            .iter()
+            .filter(|(p, k)| {
+                is_removable_location(p)
+                    && cur
+                        .get(*p)
+                        .is_none_or(|m| m.dev != k.dev || m.root != k.root)
+            })
+            .map(|(p, _)| p.clone())
             .collect();
         for p in gone {
-            if let Some(Some(id)) = self.known.remove(&p) {
-                debug!(path = %p.display(), id, "drive unmounted; removing");
-                let reg = Arc::clone(&self.registry);
-                let sent = self.tx.send(stage_cmd(move |r| {
-                    let m = r.remove_drive(id);
-                    lock(&reg).drives.remove(&id);
-                    m
-                }));
-                if sent.is_err() {
-                    return false;
-                }
-            } else {
-                self.known.remove(&p);
+            let Some(KnownMount { id: Some(id), .. }) = self.known.remove(&p) else {
+                continue;
+            };
+            debug!(path = %p.display(), id, "drive unmounted; removing");
+            // Free the name now so a quick re-mount can reuse it.
+            lock(&self.registry).drives.remove(&id);
+            if !self.send(stage_cmd_for(&self.registry, move |r| r.remove_drive(id))) {
+                return false;
             }
         }
         for m in &now {
@@ -786,21 +1057,35 @@ impl Watcher {
             let name = drive_name_for(&m.mount_point, self.home.as_deref());
             let alloc = lock(&self.registry).alloc(m.mount_point.clone(), &name);
             let Some((id, name)) = alloc else {
-                warn!("out of RDPDR device ids; drive not redirected");
-                self.known.insert(m.mount_point.clone(), None);
+                warn!("too many redirected drives or out of device ids; drive not redirected");
+                self.known.insert(
+                    m.mount_point.clone(),
+                    KnownMount {
+                        dev: m.dev.clone(),
+                        root: m.root.clone(),
+                        id: None,
+                    },
+                );
                 continue;
             };
             info!(path = %m.mount_point.display(), id, %name, "new drive; announcing");
-            self.known.insert(m.mount_point.clone(), Some(id));
+            self.known.insert(
+                m.mount_point.clone(),
+                KnownMount {
+                    dev: m.dev.clone(),
+                    root: m.root.clone(),
+                    id: Some(id),
+                },
+            );
             let reg = Arc::clone(&self.registry);
-            let sent = self.tx.send(stage_cmd(move |r| {
+            let cmd = stage_cmd_for(&self.registry, move |r| {
                 let res = r.add_dynamic_drive(id, name);
                 if res.is_err() {
                     lock(&reg).drives.remove(&id);
                 }
                 res
-            }));
-            if sent.is_err() {
+            });
+            if !self.send(cmd) {
                 return false;
             }
         }
@@ -809,22 +1094,28 @@ impl Watcher {
 
     fn run(mut self) {
         let mounts = std::fs::File::open("/proc/self/mounts").ok();
-        while !self.stop.load(Ordering::Relaxed) {
-            if let Some(f) = &mounts {
-                wait_mounts_changed(f, WATCH_PERIOD);
-            } else {
-                std::thread::sleep(WATCH_PERIOD);
-            }
-            if self.stop.load(Ordering::Relaxed) || !self.scan() {
-                break;
+        // Catch anything mounted between planning and now.
+        if !self.stop.load(Ordering::Relaxed) && self.scan() {
+            while !self.stop.load(Ordering::Relaxed) {
+                let changed = match &mounts {
+                    Some(f) => wait_mounts_changed(f, WATCH_PERIOD),
+                    None => {
+                        std::thread::sleep(WATCH_PERIOD);
+                        true
+                    }
+                };
+                if self.stop.load(Ordering::Relaxed) || (changed && !self.scan()) {
+                    break;
+                }
             }
         }
         debug!("rdpdr mount watcher stopped");
     }
 }
 
-/// Block until the mount table changes or `timeout` elapses.
-fn wait_mounts_changed(f: &std::fs::File, timeout: Duration) {
+/// Block until the mount table changes or `timeout` elapses; `true` when a scan is due
+/// (a change, or the file is not pollable).
+fn wait_mounts_changed(f: &std::fs::File, timeout: Duration) -> bool {
     use std::os::fd::AsRawFd as _;
     let mut pfd = libc::pollfd {
         fd: f.as_raw_fd(),
@@ -837,17 +1128,92 @@ fn wait_mounts_changed(f: &std::fs::File, timeout: Duration) {
     if r > 0 {
         // Changes are debounced: mounting a stick produces several events.
         std::thread::sleep(Duration::from_millis(300));
+        true
     } else if r < 0 {
         std::thread::sleep(timeout);
+        true
+    } else {
+        false
     }
 }
 
-/// Build the RDPDR channel for the session, or `None` when neither drives nor printers
-/// are configured (or found). Starts the hot-plug watcher when requested.
-pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
-    let s = &ctx.settings;
-    let plan = resolve_drives(&s.drives_to_redirect);
-    let printers = if s.redirect_printers {
+/// Device id of the redirected smart card reader (drives count up from 1, printers from
+/// [`PRINTER_ID_BASE`]).
+#[cfg(feature = "smartcard")]
+const SMARTCARD_DEVICE_ID: u32 = 0x0002_0000;
+
+/// Probe the PC/SC resource manager once: with no `pcscd` (and no socket activation)
+/// there is nothing to redirect and announcing a dead device would only confuse the
+/// server. Blocking; called from [`prepare`].
+#[cfg(feature = "smartcard")]
+fn probe_scard() -> bool {
+    use super::scard::{PcscApi as _, RealPcsc};
+    let api = RealPcsc::new();
+    match api.establish(ironrdp_rdpdr::pdu::esc::Scope::System) {
+        Ok(c) => {
+            let _ = api.release(c);
+            true
+        }
+        Err(code) => {
+            info!(
+                ?code,
+                "PC/SC resource manager not reachable; smart cards not redirected"
+            );
+            false
+        }
+    }
+}
+
+#[cfg(not(feature = "smartcard"))]
+fn probe_scard() -> bool {
+    false
+}
+
+/// The PC/SC backend for this session when [`prepare`] found `pcscd` reachable.
+#[cfg(feature = "smartcard")]
+fn smartcard_backend(ctx: &EngineContext) -> Option<super::scard::ScardBackend> {
+    use super::scard::{RealPcsc, ScardBackend};
+    if !ctx.settings.redirect_smartcards || !ctx.rdpdr.scard_ok {
+        return None;
+    }
+    let api = Arc::new(RealPcsc::new());
+    let tx = ctx.session_tx.clone();
+    let notify: super::scard::Notify = Arc::new(move || {
+        let _ = tx.send(stage_cmd(|r| r.poll_deferred_messages()));
+    });
+    info!("redirecting smart card readers through PC/SC");
+    Some(ScardBackend::new(api, notify))
+}
+
+/// Without the `smartcard` feature the setting is honoured by saying so, once.
+#[cfg(not(feature = "smartcard"))]
+fn smartcard_backend(ctx: &EngineContext) -> Option<()> {
+    static NOTICE: AtomicBool = AtomicBool::new(false);
+    if ctx.settings.redirect_smartcards && !NOTICE.swap(true, Ordering::Relaxed) {
+        info!("smart card redirection requested but this build lacks the `smartcard` feature");
+    }
+    None
+}
+
+/// Result of the blocking discovery done before the connector is built (see
+/// [`prepare`]); [`build_rdpdr`] only consumes it.
+#[derive(Debug, Clone, Default)]
+pub struct RdpdrPlan {
+    drives: DrivePlan,
+    printers: Option<CupsPrinters>,
+    #[cfg_attr(not(feature = "smartcard"), allow(dead_code))]
+    scard_ok: bool,
+    home: Option<PathBuf>,
+    mounts: Vec<MountEntry>,
+}
+
+fn prepare_blocking(drives: &RedirectDrives, printers: bool, scard: bool) -> RdpdrPlan {
+    let home = home_dir();
+    let mounts = read_mounts();
+    let mut dp = plan_drives(drives, &mounts, home.as_deref());
+    // Mounts that vanished or are not directories are dropped here, not in the pure part.
+    dp.initial.retain(|(p, _)| p.is_dir());
+    let printers = if printers {
         match cups_printers() {
             Some(p) if !p.names.is_empty() => Some(p),
             Some(_) => {
@@ -862,7 +1228,50 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
     } else {
         None
     };
-    if plan.initial.is_empty() && !plan.hotplug && printers.is_none() {
+    RdpdrPlan {
+        drives: dp,
+        printers,
+        scard_ok: scard && probe_scard(),
+        home,
+        mounts,
+    }
+}
+
+/// Resolve drives, enumerate CUPS printers and probe PC/SC on a blocking thread, with an
+/// overall 5 s deadline (on expiry nothing is redirected). The runner calls this right
+/// before building the connector and hands the result over in [`EngineContext`].
+pub async fn prepare(settings: &crate::settings::ConnectionSettings) -> RdpdrPlan {
+    let drives = settings.drives_to_redirect.clone();
+    let (printers, scard) = (settings.redirect_printers, settings.redirect_smartcards);
+    if matches!(drives, RedirectDrives::None) && !printers && !scard {
+        return RdpdrPlan::default();
+    }
+    let job = tokio::task::spawn_blocking(move || prepare_blocking(&drives, printers, scard));
+    match tokio::time::timeout(PREPARE_DEADLINE, job).await {
+        Ok(Ok(plan)) => plan,
+        Ok(Err(e)) => {
+            warn!(error = %e, "device discovery failed; no devices redirected");
+            RdpdrPlan::default()
+        }
+        Err(_) => {
+            warn!("device discovery timed out; no devices redirected");
+            RdpdrPlan::default()
+        }
+    }
+}
+
+/// Build the RDPDR channel for the session from the prepared plan, or `None` when
+/// neither drives, printers nor smart cards are to be redirected. Starts the hot-plug
+/// watcher when requested. Does no blocking discovery itself.
+pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
+    let plan = &ctx.rdpdr;
+    let printers = plan.printers.as_ref();
+    let scard = smartcard_backend(ctx);
+    if plan.drives.initial.is_empty()
+        && !plan.drives.hotplug
+        && printers.is_none()
+        && scard.is_none()
+    {
         return None;
     }
 
@@ -871,8 +1280,13 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
     let mut backend = DispatchBackend::new(Arc::clone(&registry), Arc::clone(&stop));
 
     let mut drives = Vec::new();
-    for (path, name) in &plan.initial {
+    let mut announced: Vec<(PathBuf, u32)> = Vec::new();
+    for (path, name) in &plan.drives.initial {
         let Some((id, name)) = lock(&registry).alloc(path.clone(), name) else {
+            warn!(
+                path = %path.display(),
+                "drive limit ({MAX_DRIVES}) reached; remaining drives not redirected"
+            );
             break;
         };
         if backend.activate(id).is_err() {
@@ -880,12 +1294,14 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
             continue;
         }
         info!(path = %path.display(), id, %name, "redirecting drive");
+        announced.push((path.clone(), id));
         drives.push((id, name));
     }
 
     let mut rdpdr_printers = Vec::new();
-    if let Some(p) = &printers {
+    if let Some(p) = printers {
         for (id, name) in (PRINTER_ID_BASE..).zip(&p.names) {
+            raise_nofile_limit();
             backend.printers.insert(
                 id,
                 NixRdpdrBackend::new(String::new())
@@ -895,38 +1311,72 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
             info!(%name, id, is_default, "redirecting printer");
             rdpdr_printers.push(
                 RdpdrPrinter::new(id, name.clone(), DEFAULT_PRINTER_DRIVER_NAME.to_owned())
+                    .with_network(false)
                     .with_default(is_default),
             );
         }
     }
 
+    #[cfg(feature = "smartcard")]
+    let announce_scard = scard.is_some();
+    #[cfg(feature = "smartcard")]
+    {
+        backend.scard = scard;
+    }
+    #[cfg(not(feature = "smartcard"))]
+    let _ = scard;
     let mut rdpdr = Rdpdr::new(Box::new(backend), client_name());
-    if !drives.is_empty() || plan.hotplug {
+    #[cfg(feature = "smartcard")]
+    if announce_scard {
+        rdpdr = rdpdr.with_smartcard(SMARTCARD_DEVICE_ID);
+    }
+    if !drives.is_empty() || plan.drives.hotplug {
         rdpdr = rdpdr.with_drives(Some(drives.clone()));
     }
     for pr in rdpdr_printers {
         rdpdr = rdpdr.with_redirected_printer(pr);
     }
 
-    if plan.hotplug {
-        let home = home_dir();
-        let mut known: HashMap<PathBuf, Option<u32>> = plan
-            .initial
-            .iter()
-            .zip(&drives)
-            .map(|((p, _), (id, _))| (p.clone(), Some(*id)))
-            .collect();
+    if plan.drives.hotplug {
+        let key = |p: &Path| {
+            plan.mounts
+                .iter()
+                .find(|m| m.mount_point == p)
+                .map(|m| (m.dev.clone(), m.root.clone()))
+                .unwrap_or_default()
+        };
+        let mut known: HashMap<PathBuf, KnownMount> = HashMap::new();
         // `DynamicDrives` alone means "drives connected later": what is mounted now stays
         // local.
-        for m in real_mounts(&read_mounts()) {
-            known.entry(m.mount_point).or_insert(None);
+        for m in real_mounts(&plan.mounts) {
+            known.insert(
+                m.mount_point,
+                KnownMount {
+                    dev: m.dev,
+                    root: m.root,
+                    id: None,
+                },
+            );
+        }
+        for (p, id) in announced {
+            let (dev, root) = key(&p);
+            known.insert(
+                p,
+                KnownMount {
+                    dev,
+                    root,
+                    id: Some(id),
+                },
+            );
         }
         let w = Watcher {
             registry,
             stop,
             tx: ctx.session_tx.clone(),
-            home,
+            home: plan.home.clone(),
             known,
+            read: Box::new(read_mounts),
+            is_dir: |p| p.is_dir(),
         };
         if let Err(e) = std::thread::Builder::new()
             .name("rdpdr-mounts".into())
@@ -983,14 +1433,10 @@ broken line
             .collect();
         assert_eq!(
             real,
-            [
-                "/",
-                "/home",
-                "/media/tmpusb",
-                "/mnt/nas",
-                "/run/media/me/My Stick"
-            ]
+            ["/", "/home", "/media/tmpusb", "/run/media/me/My Stick"],
+            "sshfs (/mnt/nas), pseudo and snap mounts are left out"
         );
+        assert!(is_network_fs("nfs4") && is_network_fs("cifs") && !is_network_fs("ext4"));
     }
 
     #[test]
@@ -1023,9 +1469,13 @@ broken line
         assert_eq!(unique_name("Home", &taken), "Home_2");
         taken.insert("home_2".to_owned());
         assert_eq!(unique_name("home", &taken), "home_3");
-        let long = "b".repeat(MAX_DRIVE_NAME);
-        taken.insert(long.to_lowercase());
-        assert_eq!(unique_name(&long, &taken).chars().count(), MAX_DRIVE_NAME);
+        // Names that differ only after the 7th character share a DOS name.
+        let mut taken = HashSet::new();
+        taken.insert("documents1".to_owned());
+        let u = unique_name("Documents2", &taken);
+        assert_ne!(dos_prefix(&u), dos_prefix("documents1"), "{u}");
+        assert!(u.len() <= 7 + 2);
+        assert_eq!(dos_prefix("Photos & more"), "photos ");
     }
 
     #[test]
@@ -1035,9 +1485,10 @@ broken line
         let p = plan_drives(&RedirectDrives::All, &all, Some(home));
         assert!(p.hotplug);
         let names: Vec<&str> = p.initial.iter().map(|d| d.1.as_str()).collect();
-        assert_eq!(
-            names,
-            ["home", "root", "home_2", "tmpusb", "nas", "My Stick"]
+        assert_eq!(names, ["home", "home_2", "tmpusb", "My Stick"]);
+        assert!(
+            p.initial.iter().all(|(d, _)| d != Path::new("/")),
+            "`*` must not share /"
         );
 
         let p = plan_drives(&RedirectDrives::DynamicDrives, &all, Some(home));
@@ -1062,7 +1513,29 @@ broken line
     }
 
     #[test]
+    fn explicit_list_refuses_system_folders() {
+        let home = Path::new("/home/me");
+        for bad in ["/", "/etc", "/proc", "/sys", "/dev", "/boot"] {
+            let list = RedirectDrives::List(vec![bad.into()]);
+            assert!(
+                plan_drives(&list, &[], Some(home)).initial.is_empty(),
+                "{bad} must be refused"
+            );
+        }
+        // A symlink to / is refused as well (the check is on the canonical path).
+        let d = tempdir("rootlink");
+        symlink("/", d.join("r")).expect("symlink");
+        let list = RedirectDrives::List(vec![d.join("r").display().to_string()]);
+        assert!(plan_drives(&list, &[], Some(home)).initial.is_empty());
+    }
+
+    #[test]
     fn lpstat_parsing() {
+        assert_eq!(
+            parse_lpoptions("Default Office_Laser copies=1 sides=one-sided\nDest Other\n")
+                .as_deref(),
+            Some("Office_Laser")
+        );
         assert_eq!(parse_lpstat_e("A\nB\n\nA\n"), ["A", "B"]);
         assert_eq!(
             parse_lpstat_d("system default destination: Office_Laser\n").as_deref(),
@@ -1204,5 +1677,139 @@ broken line
         let b = tempdir("lb");
         let be = two_drive_backend(&a, &b);
         assert_eq!(be.drive_count(), 2);
+    }
+
+    #[test]
+    fn hostile_names_and_pinned_root() {
+        let a = tempdir("ha");
+        let b = tempdir("hb");
+        let outside = tempdir("hout");
+        std::fs::write(a.join("f.txt"), b"a").expect("write");
+        std::fs::write(outside.join("o.txt"), b"o").expect("write");
+        let mut be = two_drive_backend(&a, &b);
+        for bad in [
+            "\\\\?\\C:\\f.txt",
+            "\\?\\C:\\f.txt",
+            "C:\\f.txt",
+            "a\0b",
+            "/../o.txt",
+            "..\\..\\o.txt",
+            "\\f.txt\\..\\..\\o.txt",
+            "\\.\\..\\o.txt",
+        ] {
+            assert_ne!(create_status(&mut be, 1, bad), 0, "{bad:?}");
+        }
+        assert_eq!(create_status(&mut be, 1, "\\f.txt"), 0);
+
+        // The root is pinned by descriptor: replacing the path with a symlink to another
+        // folder after activation does not redirect the share.
+        let moved = a.with_extension("moved");
+        std::fs::rename(&a, &moved).expect("rename");
+        symlink(&outside, &a).expect("symlink");
+        assert_eq!(
+            create_status(&mut be, 1, "\\f.txt"),
+            0,
+            "still the old folder"
+        );
+        assert_ne!(
+            create_status(&mut be, 1, "\\o.txt"),
+            0,
+            "not the swapped-in folder"
+        );
+    }
+
+    #[test]
+    fn failed_or_stale_stage_ops_never_error() {
+        let reg = Arc::new(Mutex::new(Registry::new()));
+        let be = DispatchBackend::new(Arc::clone(&reg), Arc::new(AtomicBool::new(false)));
+        let mut rdpdr = Rdpdr::new(Box::new(be), "T".into());
+        // A failing operation is logged and swallowed.
+        let out = apply_op(&mut rdpdr, Some(&reg), |_| {
+            Err(ironrdp_pdu::pdu_other_err!("boom"))
+        });
+        assert!(out.is_empty());
+        // An unknown device id fails inside the channel; still no error.
+        let out = apply_op(&mut rdpdr, Some(&reg), |r| r.remove_drive(77));
+        assert!(out.is_empty());
+        // A command queued for another connection does not run.
+        let other = Arc::new(Mutex::new(Registry::new()));
+        let mut ran = false;
+        let _ = apply_op(&mut rdpdr, Some(&other), |_| {
+            ran = true;
+            Ok(Vec::new())
+        });
+        assert!(!ran, "stale command must be dropped");
+    }
+
+    fn mnt(dev: &str, mp: &str, fs: &str) -> MountEntry {
+        MountEntry {
+            dev: dev.into(),
+            root: "/".into(),
+            mount_point: PathBuf::from(mp),
+            fstype: fs.into(),
+        }
+    }
+
+    #[test]
+    fn watcher_scan_announces_removes_and_reannounces() {
+        let table = Arc::new(Mutex::new(vec![mnt("8:1", "/media/usb", "vfat")]));
+        let t2 = Arc::clone(&table);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let stop = Arc::new(AtomicBool::new(false));
+        let reg = Arc::new(Mutex::new(Registry::new()));
+        let mut w = Watcher {
+            registry: Arc::clone(&reg),
+            stop: Arc::clone(&stop),
+            tx,
+            home: None,
+            known: HashMap::new(),
+            read: Box::new(move || lock(&t2).clone()),
+            is_dir: |_| true,
+        };
+        let count = |rx: &mut tokio::sync::mpsc::UnboundedReceiver<SessionInput>| {
+            let mut n = 0;
+            while rx.try_recv().is_ok() {
+                n += 1;
+            }
+            n
+        };
+        assert!(w.scan());
+        assert_eq!(count(&mut rx), 1, "new stick announced");
+        assert_eq!(lock(&reg).drives.len(), 1);
+        assert!(w.scan());
+        assert_eq!(count(&mut rx), 0, "unchanged table: nothing");
+
+        // Another device at the same path: removal plus announcement.
+        *lock(&table) = vec![mnt("8:17", "/media/usb", "vfat")];
+        assert!(w.scan());
+        assert_eq!(count(&mut rx), 2);
+        assert_eq!(lock(&reg).drives.len(), 1);
+
+        // Network mounts and non-removable locations are ignored.
+        lock(&table).push(mnt("0:50", "/mnt/nas", "nfs4"));
+        lock(&table).push(mnt("8:33", "/srv/data", "ext4"));
+        assert!(w.scan());
+        assert_eq!(count(&mut rx), 0);
+
+        // Unmount frees the name immediately and queues one removal.
+        lock(&table).clear();
+        assert!(w.scan());
+        assert_eq!(count(&mut rx), 1);
+        assert!(lock(&reg).drives.is_empty());
+
+        // Once the connection is gone the watcher stops instead of sending.
+        *lock(&table) = vec![mnt("8:1", "/media/usb", "vfat")];
+        stop.store(true, Ordering::Relaxed);
+        assert!(!w.scan());
+        assert_eq!(count(&mut rx), 0);
+    }
+
+    #[test]
+    fn drive_cap_is_enforced() {
+        let mut reg = Registry::new();
+        for i in 0..MAX_DRIVES {
+            assert!(reg.alloc(PathBuf::from(format!("/x/{i}")), "d").is_some());
+        }
+        assert!(reg.alloc(PathBuf::from("/x/extra"), "d").is_none());
     }
 }

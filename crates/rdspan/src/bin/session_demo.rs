@@ -2,6 +2,9 @@
 //! command to stderr as `CMD <Debug>`. Built as the `session_demo` binary.
 
 #[allow(dead_code)]
+#[path = "../clipboard/mod.rs"]
+mod clipboard;
+#[allow(dead_code)]
 #[path = "../session/mod.rs"]
 mod session;
 // Modules the session dialogs reach through `crate::`.

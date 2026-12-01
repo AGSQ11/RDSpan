@@ -19,6 +19,16 @@ pub async fn prompt(
     host: &str,
     username: &str,
 ) -> Option<(Credentials, bool)> {
+    prompt_titled(parent, "Enter your credentials", host, username).await
+}
+
+/// Like [`prompt`] with a custom heading (for example naming an RD Gateway server).
+pub async fn prompt_titled(
+    parent: &impl IsA<gtk::Window>,
+    heading: &str,
+    host: &str,
+    username: &str,
+) -> Option<(Credentials, bool)> {
     let (tx, rx) = oneshot::<(Credentials, bool)>();
     let tx: SharedSender = Rc::new(RefCell::new(Some(tx)));
 
@@ -34,7 +44,12 @@ pub async fn prompt(
     vbox.set_margin_start(18);
     vbox.set_margin_end(18);
     let head = gtk::Label::new(None);
-    head.set_markup("<big><b>Enter your credentials</b></big>");
+    head.set_markup(&format!(
+        "<big><b>{}</b></big>",
+        gtk::glib::markup_escape_text(heading)
+    ));
+    head.set_wrap(true);
+    head.set_max_width_chars(48);
     head.set_xalign(0.0);
     vbox.append(&head);
     let note = gtk::Label::new(Some(&format!(

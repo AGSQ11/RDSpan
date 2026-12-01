@@ -16,7 +16,7 @@
 pub mod provider;
 
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 
@@ -33,7 +33,7 @@ use self::provider::RemoteProvider;
 /// Largest local clipboard payload read for a server request (images, HTML).
 const MAX_READ: usize = 256 * 1024 * 1024;
 
-type Waiters = VecDeque<oneshot::Sender<Option<Vec<u8>>>>;
+type Waiters = Vec<oneshot::Sender<Option<Vec<u8>>>>;
 
 struct Inner {
     clipboard: gdk::Clipboard,
@@ -42,7 +42,9 @@ struct Inner {
     provider: RefCell<Option<RemoteProvider>>,
     /// Data of the current remote copy already fetched, per kind.
     cache: RefCell<HashMap<ClipKind, Vec<u8>>>,
-    /// Local pastes waiting for engine data, FIFO per kind.
+    /// Fingerprints of the data delivered for the current remote copy (echo detection).
+    remote_fp: RefCell<HashMap<ClipKind, u64>>,
+    /// Local pastes waiting for engine data; all waiters of a kind share one request.
     waiters: RefCell<HashMap<ClipKind, Waiters>>,
     /// Bumped on every local change so stale asynchronous reads are dropped.
     generation: Cell<u64>,
@@ -71,6 +73,7 @@ pub fn attach(
         provider: RefCell::new(None),
         cache: RefCell::new(HashMap::new()),
         waiters: RefCell::new(HashMap::new()),
+        remote_fp: RefCell::new(HashMap::new()),
         generation: Cell::new(0),
         ready: Cell::new(false),
         setting: Cell::new(false),
@@ -88,6 +91,11 @@ impl ClipboardBridge {
     /// Process an event from the engine.
     pub fn handle_event(&self, ev: ClipboardEvent) {
         Inner::handle_event(&self.inner, ev);
+    }
+
+    /// Stop redirecting: remove our provider from the clipboard and fail pending pastes.
+    pub fn detach(&self) {
+        self.inner.detach();
     }
 }
 
@@ -157,23 +165,22 @@ impl Inner {
             ClipboardEvent::RemoteCopy(kinds) => this.set_remote(this_weak(this), &kinds),
             ClipboardEvent::DataRequest(kind) => Self::read_local_for_server(this, kind),
             ClipboardEvent::Data { kind, data } => {
-                this.cache.borrow_mut().insert(kind, data.clone());
-                let w = this
-                    .waiters
+                // Only data somebody is waiting for is current; anything else is stale.
+                let waiters = this.waiters.borrow_mut().remove(&kind).unwrap_or_default();
+                if waiters.is_empty() {
+                    debug!(?kind, "dropping clipboard data nobody waits for");
+                    return;
+                }
+                this.remote_fp
                     .borrow_mut()
-                    .get_mut(&kind)
-                    .and_then(VecDeque::pop_front);
-                if let Some(w) = w {
-                    let _ = w.send(Some(data));
+                    .insert(kind, fingerprint(kind, &data));
+                this.cache.borrow_mut().insert(kind, data.clone());
+                for w in waiters {
+                    let _ = w.send(Some(data.clone()));
                 }
             }
             ClipboardEvent::DataFailed(kind) => {
-                let w = this
-                    .waiters
-                    .borrow_mut()
-                    .get_mut(&kind)
-                    .and_then(VecDeque::pop_front);
-                if let Some(w) = w {
+                for w in this.waiters.borrow_mut().remove(&kind).unwrap_or_default() {
                     let _ = w.send(None);
                 }
             }
@@ -184,13 +191,9 @@ impl Inner {
     /// Install (or clear) the remote clipboard content.
     fn set_remote(&self, weak: Weak<Inner>, kinds: &[ClipKind]) {
         self.cache.borrow_mut().clear();
+        self.remote_fp.borrow_mut().clear();
         self.generation.set(self.generation.get() + 1);
-        // Fail pastes still waiting for the previous remote content.
-        for (_, q) in self.waiters.borrow_mut().drain() {
-            for w in q {
-                let _ = w.send(None);
-            }
-        }
+        self.fail_waiters();
         self.setting.set(true);
         if kinds.is_empty() {
             if self.owned_by_us() {
@@ -220,13 +223,67 @@ impl Inner {
             return Some(d.clone());
         }
         let (tx, rx) = oneshot::channel();
-        this.waiters
-            .borrow_mut()
-            .entry(kind)
-            .or_default()
-            .push_back(tx);
-        this.send(ClipboardCommand::Request(kind));
+        let first = {
+            let mut w = this.waiters.borrow_mut();
+            let q = w.entry(kind).or_default();
+            q.push(tx);
+            q.len() == 1
+        };
+        if first {
+            this.send(ClipboardCommand::Request(kind));
+        }
         rx.await.ok().flatten()
+    }
+
+    /// Fail every paste waiting for engine data.
+    fn fail_waiters(&self) {
+        for (_, q) in self.waiters.borrow_mut().drain() {
+            for w in q {
+                let _ = w.send(None);
+            }
+        }
+    }
+
+    /// Remove our provider from the clipboard, fail pending pastes, stop reporting.
+    fn detach(&self) {
+        self.ready.set(false);
+        self.fail_waiters();
+        self.setting.set(true);
+        if self.owned_by_us() {
+            let _ = self.clipboard.set_content(None::<&gdk::ContentProvider>);
+        }
+        self.setting.set(false);
+        *self.provider.borrow_mut() = None;
+        self.cache.borrow_mut().clear();
+    }
+
+    /// Send `kinds`, unless every offered kind carries exactly the content last received
+    /// from the remote side (a clipboard manager re-announcing our own data).
+    async fn send_kinds(this: Rc<Self>, kinds: Vec<ClipKind>, generation: u64) {
+        let remote = this.remote_fp.borrow().clone();
+        if !kinds.is_empty() && kinds.iter().all(|k| remote.contains_key(k)) {
+            let mut local = Vec::new();
+            for k in &kinds {
+                let data = match k {
+                    ClipKind::Text => read_text(&this.clipboard).await,
+                    ClipKind::Html => read_mime(&this.clipboard, "text/html")
+                        .await
+                        .map(|d| html_to_utf8(&d)),
+                    ClipKind::Image => read_mime(&this.clipboard, "image/png").await,
+                    ClipKind::Files => None,
+                };
+                if let Some(d) = data {
+                    local.push((*k, fingerprint(*k, &d)));
+                }
+            }
+            if local.len() == kinds.len() && is_echo(&local, &remote) {
+                debug!(?kinds, "local change repeats the remote copy; not sent");
+                return;
+            }
+        }
+        if this.generation.get() == generation {
+            this.send(ClipboardCommand::LocalFormats(kinds));
+        }
     }
 
     /// The local clipboard changed: report what it offers to the engine.
@@ -254,13 +311,14 @@ impl Inner {
                     .map(|d| files::parse_uri_list(&String::from_utf8_lossy(&d)))
                     .unwrap_or_default();
                 if paths.is_empty() {
-                    this.send(ClipboardCommand::LocalFormats(kinds));
+                    Self::send_kinds(Rc::clone(&this), kinds, generation).await;
                 } else {
                     this.send(ClipboardCommand::LocalFiles(paths));
                 }
             });
         } else {
-            this.send(ClipboardCommand::LocalFormats(kinds));
+            let this = Rc::clone(this);
+            glib::spawn_future_local(Self::send_kinds(this, kinds, generation));
         }
     }
 
@@ -272,13 +330,7 @@ impl Inner {
                 None
             } else {
                 match kind {
-                    ClipKind::Text => this
-                        .clipboard
-                        .read_text_future()
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|s| s.to_string().into_bytes()),
+                    ClipKind::Text => read_text(&this.clipboard).await,
                     ClipKind::Html => read_mime(&this.clipboard, "text/html")
                         .await
                         .map(|d| html_to_utf8(&d)),
@@ -295,6 +347,32 @@ impl Inner {
             }
         });
     }
+}
+
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+/// Fingerprint of clipboard data (see the engine's `convert::fingerprint`).
+fn fingerprint(kind: ClipKind, data: &[u8]) -> u64 {
+    rdspan_core::engine::clipboard::convert::fingerprint(kind, data)
+}
+
+/// Whether all local contents equal the remote ones already received.
+pub fn is_echo(local: &[(ClipKind, u64)], remote: &HashMap<ClipKind, u64>) -> bool {
+    !local.is_empty() && local.iter().all(|(k, f)| remote.get(k) == Some(f))
+}
+
+/// Read the clipboard text (capped at [`MAX_READ`]).
+async fn read_text(clipboard: &gdk::Clipboard) -> Option<Vec<u8>> {
+    let t = clipboard.read_text_future().await.ok().flatten()?;
+    if t.len() > MAX_READ {
+        warn!("clipboard text exceeds {MAX_READ} bytes");
+        return None;
+    }
+    Some(t.to_string().into_bytes())
 }
 
 fn this_weak(this: &Rc<Inner>) -> Weak<Inner> {
@@ -346,6 +424,19 @@ mod tests {
         assert_eq!(html_to_utf8(&le), "<p>é".as_bytes());
         let nobom: Vec<u8> = "<p>".encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(html_to_utf8(&nobom), b"<p>");
+    }
+
+    #[test]
+    fn echo_detection() {
+        let mut remote = HashMap::new();
+        remote.insert(ClipKind::Text, 1u64);
+        assert!(is_echo(&[(ClipKind::Text, 1)], &remote));
+        assert!(
+            !is_echo(&[(ClipKind::Text, 2)], &remote),
+            "different content"
+        );
+        assert!(!is_echo(&[(ClipKind::Image, 1)], &remote), "unknown kind");
+        assert!(!is_echo(&[], &remote));
     }
 
     #[test]

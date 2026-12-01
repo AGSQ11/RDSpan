@@ -30,17 +30,27 @@
 //! fetches the file list, downloads every file in 1 MiB ranges into
 //! `$XDG_CACHE_HOME/rdspan/clipboard/<pid>-<n>/` and then answers
 //! [`ClipboardEvent::Data`] with a `text/uri-list` of the top-level entries. Limits:
-//! [`files::MAX_TOTAL_BYTES`] (2 GiB) and [`files::MAX_ENTRIES`] per paste; the previous
-//! paste directory is deleted when the next download starts and directories older than a
-//! day are removed when a session starts.
+//! [`files::MAX_TOTAL_BYTES`] (2 GiB, enforced on real sizes: files without a size in the
+//! list are asked for with a SIZE request) and [`files::MAX_ENTRIES`] per paste. Cache
+//! directories are mode 0700; name collisions get a ` (2)` suffix; the previous paste
+//! directory is deleted when the next download starts and stale `<pid>-<n>` directories
+//! older than a day (never this process's) are removed when a session starts.
+//!
+//! # Ordering
+//!
+//! CLIPRDR responses carry no request id, so the engine keeps exactly one client paste
+//! request and one server data request outstanding, queues the rest, answers the server
+//! strictly in request order, times out unanswered requests (30 s) and discards late
+//! responses after a new remote format list. Symlinks are never offered and every served
+//! file must resolve below a copied root.
 
 pub mod convert;
 pub mod files;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -60,8 +70,8 @@ use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 use tracing::{debug, trace, warn};
 
-use self::convert::{LoopGuard, RemoteFormats, Side, Wire};
-use self::files::LocalFile;
+use self::convert::{RemoteFormats, Wire};
+use self::files::LocalList;
 use super::EngineEvent;
 use super::channels::{EngineContext, InternalCommand, SessionInput};
 
@@ -71,6 +81,14 @@ const CHUNK: u32 = 1024 * 1024;
 const MAX_SERVE: u32 = 16 * 1024 * 1024;
 /// Interval of the lock/transfer timeout maintenance tick.
 const TICK: Duration = Duration::from_secs(5);
+/// A paste or server data request unanswered for this long is failed.
+const REQUEST_TIMEOUT_MS: u64 = 30_000;
+/// A file download without progress for this long is failed.
+const DOWNLOAD_STALL_MS: u64 = 60_000;
+/// Queued server requests beyond this are ignored (flood protection).
+const MAX_SERVER_QUEUE: usize = 64;
+/// Constant client temporary directory name sent to the server (no local paths leak).
+const TEMP_DIR_ON_WIRE: &str = "rdspan-clipboard";
 
 /// Clipboard content classes exchanged with the UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -94,17 +112,18 @@ pub enum ClipboardCommand {
     LocalFormats(Vec<ClipKind>),
     /// The local clipboard now holds these files or folders (paths from `text/uri-list`).
     LocalFiles(Vec<PathBuf>),
-    /// Answer to [`ClipboardEvent::DataRequest`].
+    /// Answer to the oldest outstanding [`ClipboardEvent::DataRequest`].
     FormatData {
         /// Requested kind.
         kind: ClipKind,
         /// Data in the neutral form documented on [`ClipKind`].
         data: Vec<u8>,
     },
-    /// The requested data could not be produced.
+    /// The oldest outstanding data request could not be served.
     FormatDataFailed(ClipKind),
     /// A local application pastes remote data of this kind; answered by
-    /// [`ClipboardEvent::Data`] or [`ClipboardEvent::DataFailed`].
+    /// [`ClipboardEvent::Data`] or [`ClipboardEvent::DataFailed`]. Repeated requests for a
+    /// kind that is already in flight are merged into the one answer.
     Request(ClipKind),
 }
 
@@ -116,6 +135,7 @@ pub enum ClipboardEvent {
     /// The remote clipboard changed and offers these kinds (empty: nothing usable).
     RemoteCopy(Vec<ClipKind>),
     /// The server wants our clipboard data; answer with [`ClipboardCommand::FormatData`].
+    /// At most one request is outstanding at a time.
     DataRequest(ClipKind),
     /// Data for a [`ClipboardCommand::Request`].
     Data {
@@ -126,23 +146,53 @@ pub enum ClipboardEvent {
     },
     /// A [`ClipboardCommand::Request`] failed.
     DataFailed(ClipKind),
-    /// Non-fatal problem worth logging.
+    /// Non-fatal problem worth showing or logging.
     Error(String),
 }
 
 static TRANSFER_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// The one client paste request in flight.
+#[derive(Debug, Clone)]
+struct ActivePaste {
+    kind: ClipKind,
+    wire: Wire,
+    /// Formats to try if the server fails to serve `wire`.
+    fallbacks: Vec<(u32, Wire)>,
+    started_ms: u64,
+    /// Whether the PDU was handed to the channel (a response is then owed).
+    sent: bool,
+}
+
+/// A server data request waiting to be shown to the UI.
+#[derive(Debug, Clone, Copy)]
+enum ServerReq {
+    Ask(Wire),
+    Reject,
+}
+
+/// File being written by a download.
+struct Cur {
+    idx: usize,
+    file: std::fs::File,
+    /// `None` until a SIZE request answered.
+    size: Option<u64>,
+    done: u64,
+}
 
 /// State of one remote-to-local file download.
 struct Download {
     root: PathBuf,
     files: Vec<FileDescriptor>,
     clip_data_id: Option<u32>,
-    /// Next entry to start.
     next: usize,
-    /// File being written: (entry index, file, size, bytes written).
-    cur: Option<(usize, std::fs::File, u64, u64)>,
+    cur: Option<Cur>,
     stream_id: Option<u32>,
     top: Vec<PathBuf>,
+    used: HashSet<PathBuf>,
+    /// Sum of declared and resolved file sizes.
+    total: u64,
+    last_progress_ms: u64,
 }
 
 /// Backend proxy between `ironrdp-cliprdr` and the UI.
@@ -151,15 +201,19 @@ pub struct ProxyBackend {
     events: Option<mpsc::UnboundedSender<ClipboardEvent>>,
     forwarder: Option<JoinHandle<()>>,
     ticker: Option<JoinHandle<()>>,
-    temp_dir: String,
     clip_root: PathBuf,
     local_kinds: Vec<ClipKind>,
-    local_files: Arc<Vec<LocalFile>>,
-    locked: HashMap<u32, Arc<Vec<LocalFile>>>,
+    local_files: Arc<LocalList>,
+    locked: HashMap<u32, Arc<LocalList>>,
     remote: RemoteFormats,
-    pending_paste: VecDeque<Wire>,
-    pending_server: Vec<Wire>,
-    guard: LoopGuard,
+    /// Bumped on every remote format list.
+    generation: u64,
+    active_paste: Option<ActivePaste>,
+    paste_queue: VecDeque<ClipKind>,
+    /// Responses still owed by the server for requests we gave up on.
+    stale_responses: usize,
+    server_queue: VecDeque<ServerReq>,
+    server_active: Option<(Wire, u64)>,
     download: Option<Download>,
     last_dir: Option<PathBuf>,
     next_stream: u32,
@@ -223,6 +277,16 @@ pub fn attach(connector: &mut ClientConnector, ctx: &EngineContext) {
     connector.attach_static_channel(Cliprdr::new(Box::new(ProxyBackend::new(ctx.clone()))));
 }
 
+/// Create `path` (and parents) with mode 0700.
+fn mkdir_private(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700))
+}
+
 impl ProxyBackend {
     /// Create the backend; must run inside a tokio runtime to forward events.
     pub fn new(ctx: EngineContext) -> Self {
@@ -230,6 +294,9 @@ impl ProxyBackend {
             .unwrap_or_else(std::env::temp_dir)
             .join("rdspan")
             .join("clipboard");
+        if let Err(e) = mkdir_private(&clip_root) {
+            warn!("clipboard: cannot create {}: {e}", clip_root.display());
+        }
         cleanup_old_dirs(&clip_root);
         let (events, forwarder) = match tokio::runtime::Handle::try_current() {
             Ok(h) => {
@@ -247,19 +314,21 @@ impl ProxyBackend {
             Err(_) => (None, None),
         };
         Self {
-            temp_dir: clip_root.to_string_lossy().into_owned(),
             clip_root,
             ctx,
             events,
             forwarder,
             ticker: None,
             local_kinds: Vec::new(),
-            local_files: Arc::new(Vec::new()),
+            local_files: Arc::new(LocalList::default()),
             locked: HashMap::new(),
             remote: RemoteFormats::default(),
-            pending_paste: VecDeque::new(),
-            pending_server: Vec::new(),
-            guard: LoopGuard::default(),
+            generation: 0,
+            active_paste: None,
+            paste_queue: VecDeque::new(),
+            stale_responses: 0,
+            server_queue: VecDeque::new(),
+            server_active: None,
             download: None,
             last_dir: None,
             next_stream: 1,
@@ -298,6 +367,146 @@ impl ProxyBackend {
             .collect()
     }
 
+    // ---- client paste requests (one in flight, FIFO queue) ----
+
+    fn request_paste(&mut self, kind: ClipKind) {
+        let in_flight = self.active_paste.as_ref().is_some_and(|a| a.kind == kind)
+            || self.paste_queue.contains(&kind)
+            || (kind == ClipKind::Files && self.download.is_some());
+        if in_flight {
+            return;
+        }
+        self.paste_queue.push_back(kind);
+        self.pump_paste();
+    }
+
+    fn pump_paste(&mut self) {
+        while self.active_paste.is_none() {
+            let Some(kind) = self.paste_queue.pop_front() else {
+                return;
+            };
+            let mut cands = self.remote.get(kind).iter().copied();
+            let Some((id, wire)) = cands.next() else {
+                self.emit(ClipboardEvent::DataFailed(kind));
+                continue;
+            };
+            self.active_paste = Some(ActivePaste {
+                kind,
+                wire,
+                fallbacks: cands.collect(),
+                started_ms: self.now_ms(),
+                sent: false,
+            });
+            self.send_paste(id);
+        }
+    }
+
+    fn send_paste(&self, id: u32) {
+        let generation = self.generation;
+        self.queue(move |c| {
+            let Some(b) = backend(c) else {
+                return Ok(Vec::new().into());
+            };
+            if b.generation != generation {
+                return Ok(Vec::new().into());
+            }
+            let Some(a) = b.active_paste.as_mut() else {
+                return Ok(Vec::new().into());
+            };
+            a.sent = true;
+            match c.initiate_paste(ClipboardFormatId::new(id)) {
+                Ok(m) => Ok(m),
+                Err(e) => {
+                    debug!("paste request refused: {}", e.report());
+                    if let Some(b) = backend(c) {
+                        b.fail_active_paste(generation, false);
+                    }
+                    Ok(Vec::new().into())
+                }
+            }
+        });
+    }
+
+    /// Give up on the active paste (`owed`: the server may still answer it later).
+    fn fail_active_paste(&mut self, generation: u64, owed: bool) {
+        if generation != self.generation {
+            return;
+        }
+        if let Some(a) = self.active_paste.take() {
+            if owed && a.sent {
+                self.stale_responses += 1;
+            }
+            self.emit(ClipboardEvent::DataFailed(a.kind));
+        }
+        self.pump_paste();
+    }
+
+    // ---- server data requests (answered strictly in order) ----
+
+    fn pump_server(&mut self) {
+        while self.server_active.is_none() {
+            match self.server_queue.pop_front() {
+                None => return,
+                Some(ServerReq::Reject) => {
+                    self.queue(|c| c.submit_format_data(OwnedFormatDataResponse::new_error()));
+                }
+                Some(ServerReq::Ask(w)) => {
+                    self.server_active = Some((w, self.now_ms()));
+                    self.emit(ClipboardEvent::DataRequest(w.kind()));
+                }
+            }
+        }
+    }
+
+    /// Response for the outstanding server request, if `kind` matches it.
+    fn take_server_answer(
+        &mut self,
+        kind: ClipKind,
+        data: Option<Vec<u8>>,
+    ) -> Option<OwnedFormatDataResponse> {
+        let (w, _) = self.server_active.filter(|(w, _)| w.kind() == kind)?;
+        self.server_active = None;
+        Some(match data.map(|d| convert::to_wire(w, &d)) {
+            Some(Ok(bytes)) => OwnedFormatDataResponse::new_data(bytes),
+            Some(Err(e)) => {
+                warn!("clipboard: {e}");
+                OwnedFormatDataResponse::new_error()
+            }
+            None => OwnedFormatDataResponse::new_error(),
+        })
+    }
+
+    fn check_timeouts(&mut self) {
+        let now = self.now_ms();
+        if self
+            .active_paste
+            .as_ref()
+            .is_some_and(|a| now.saturating_sub(a.started_ms) > REQUEST_TIMEOUT_MS)
+        {
+            self.emit(ClipboardEvent::Error(
+                "the remote computer did not answer a clipboard request".into(),
+            ));
+            self.fail_active_paste(self.generation, true);
+        }
+        if self
+            .server_active
+            .is_some_and(|(_, t)| now.saturating_sub(t) > REQUEST_TIMEOUT_MS)
+        {
+            self.server_active = None;
+            self.queue(|c| c.submit_format_data(OwnedFormatDataResponse::new_error()));
+            self.pump_server();
+        }
+        let stalled = self
+            .download
+            .as_ref()
+            .is_some_and(|d| now.saturating_sub(d.last_progress_ms) > DOWNLOAD_STALL_MS);
+        if stalled {
+            self.fail_download("transfer stalled");
+        }
+    }
+
+    // ---- file download ----
+
     fn fail_download(&mut self, msg: &str) {
         self.download = None;
         self.emit(ClipboardEvent::Error(format!("file paste failed: {msg}")));
@@ -323,7 +532,7 @@ impl ProxyBackend {
         }
         let n = TRANSFER_SEQ.fetch_add(1, Ordering::Relaxed);
         let root = self.clip_root.join(format!("{}-{n}", std::process::id()));
-        if let Err(e) = std::fs::create_dir_all(&root) {
+        if let Err(e) = mkdir_private(&root) {
             self.fail_download(&format!("cannot create {}: {e}", root.display()));
             return;
         }
@@ -336,23 +545,38 @@ impl ProxyBackend {
             cur: None,
             stream_id: None,
             top: Vec::new(),
+            used: HashSet::new(),
+            total,
+            last_progress_ms: self.now_ms(),
         });
         self.drive_download();
     }
 
-    /// Advance the download until a range request is in flight or everything is done.
+    /// Advance the download until a request is in flight or everything is done.
     fn drive_download(&mut self) {
         loop {
+            let now = self.now_ms();
             let Some(dl) = self.download.as_mut() else {
                 return;
             };
-            if let Some((idx, _, size, done)) = &dl.cur {
-                let (idx, remaining) = (*idx, size.saturating_sub(*done));
-                let position = *done;
-                if remaining == 0 {
-                    dl.cur = None;
-                    continue;
-                }
+            dl.last_progress_ms = now;
+            if let Some(cur) = &dl.cur {
+                let (flags, position, requested_size) = match cur.size {
+                    None => (FileContentsFlags::SIZE, 0, 8),
+                    Some(size) => {
+                        let remaining = size.saturating_sub(cur.done);
+                        if remaining == 0 {
+                            dl.cur = None;
+                            continue;
+                        }
+                        (
+                            FileContentsFlags::RANGE,
+                            cur.done,
+                            u32::try_from(remaining.min(u64::from(CHUNK))).unwrap_or(CHUNK),
+                        )
+                    }
+                };
+                let idx = cur.idx;
                 let stream_id = self.next_stream;
                 self.next_stream = self.next_stream.wrapping_add(1).max(1);
                 dl.stream_id = Some(stream_id);
@@ -363,9 +587,9 @@ impl ProxyBackend {
                 let req = FileContentsRequest {
                     stream_id,
                     index,
-                    flags: FileContentsFlags::RANGE,
+                    flags,
                     position,
-                    requested_size: u32::try_from(remaining.min(u64::from(CHUNK))).unwrap_or(CHUNK),
+                    requested_size,
                     data_id: dl.clip_data_id,
                 };
                 self.queue(move |c| c.request_file_contents(req));
@@ -390,21 +614,38 @@ impl ProxyBackend {
             let is_dir = d
                 .attributes
                 .is_some_and(|a| a.contains(ClipboardFileAttributes::DIRECTORY));
-            let size = d.file_size.unwrap_or(0);
-            if d.relative_path.as_deref().is_none_or(str::is_empty) {
-                dl.top.push(path.clone());
-            }
+            let is_root = d
+                .relative_path
+                .as_deref()
+                .is_none_or(|r| r.trim_matches(['\\', '/']).is_empty());
+            let size = d.file_size;
             let res = if is_dir {
-                std::fs::create_dir_all(&path).map(|()| None)
+                let r = path
+                    .parent()
+                    .map_or(Ok(()), mkdir_private)
+                    .and_then(|()| mkdir_private(&path));
+                dl.used.insert(path.clone());
+                r.map(|()| (path.clone(), None))
             } else {
                 path.parent()
-                    .map_or(Ok(()), std::fs::create_dir_all)
-                    .and_then(|()| std::fs::File::create(&path))
-                    .map(Some)
+                    .map_or(Ok(()), mkdir_private)
+                    .and_then(|()| files::create_unique(&path, &mut dl.used))
+                    .map(|(f, p)| (p, Some(f)))
             };
             match res {
-                Ok(Some(file)) if size > 0 => dl.cur = Some((idx, file, size, 0)),
-                Ok(_) => {}
+                Ok((final_path, file)) => {
+                    if is_root {
+                        dl.top.push(final_path);
+                    }
+                    if let Some(file) = file {
+                        dl.cur = Some(Cur {
+                            idx,
+                            file,
+                            size,
+                            done: 0,
+                        });
+                    }
+                }
                 Err(e) => {
                     let msg = format!("{}: {e}", path.display());
                     self.fail_download(&msg);
@@ -414,40 +655,106 @@ impl ProxyBackend {
         }
     }
 
+    fn handle_file_response(&mut self, response: &FileContentsResponse<'_>) {
+        let Some(dl) = self.download.as_mut() else {
+            return;
+        };
+        if dl.stream_id != Some(response.stream_id()) {
+            return;
+        }
+        dl.stream_id = None;
+        if response.is_error() {
+            self.fail_download("the remote computer could not read the file");
+            return;
+        }
+        let Some(cur) = dl.cur.as_mut() else {
+            return;
+        };
+        let outcome: Result<(), String> = match cur.size {
+            None => match response.data_as_size() {
+                Ok(sz) => {
+                    dl.total = dl.total.saturating_add(sz);
+                    if dl.total > files::MAX_TOTAL_BYTES {
+                        Err(format!(
+                            "transfer exceeds the {} byte limit",
+                            files::MAX_TOTAL_BYTES
+                        ))
+                    } else {
+                        cur.size = Some(sz);
+                        Ok(())
+                    }
+                }
+                Err(e) => Err(format!("bad size response: {e}")),
+            },
+            Some(size) => {
+                let data = response.data();
+                let room = usize::try_from(size.saturating_sub(cur.done)).unwrap_or(usize::MAX);
+                let take = data.len().min(room);
+                if take == 0 {
+                    Err("empty range from the remote computer".into())
+                } else {
+                    cur.file
+                        .write_all(&data[..take])
+                        .map(|()| cur.done = cur.done.saturating_add(take as u64))
+                        .map_err(|e| format!("write error: {e}"))
+                }
+            }
+        };
+        match outcome {
+            Ok(()) => self.drive_download(),
+            Err(m) => self.fail_download(&m),
+        }
+    }
+
     fn serve_file_contents(&self, request: &FileContentsRequest) {
-        let files = request
+        let list = request
             .data_id
             .and_then(|id| self.locked.get(&id).cloned())
             .unwrap_or_else(|| Arc::clone(&self.local_files));
         let stream_id = request.stream_id;
         let Some(f) = usize::try_from(request.index)
             .ok()
-            .and_then(|i| files.get(i))
+            .and_then(|i| list.files.get(i))
             .filter(|f| !f.is_dir)
             .cloned()
         else {
             self.queue(move |c| c.submit_file_contents(FileContentsResponse::new_error(stream_id)));
             return;
         };
-        if request.flags.contains(FileContentsFlags::SIZE) {
-            let size = std::fs::metadata(&f.path).map_or(f.size, |m| m.len());
-            self.queue(move |c| {
-                c.submit_file_contents(FileContentsResponse::new_size_response(stream_id, size))
-            });
-            return;
-        }
+        let is_size = request.flags.contains(FileContentsFlags::SIZE);
         let (pos, want) = (request.position, request.requested_size.min(MAX_SERVE));
         let session_tx = self.ctx.session_tx.clone();
-        let read = move || -> std::io::Result<Vec<u8>> {
+        let read = move || -> std::io::Result<Option<Vec<u8>>> {
+            if !list.allows(&f.path) {
+                warn!(
+                    "clipboard: refusing to serve {} (outside copied tree)",
+                    f.path.display()
+                );
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            if is_size {
+                return Ok(None);
+            }
             let mut file = std::fs::File::open(&f.path)?;
             file.seek(SeekFrom::Start(pos))?;
             let mut buf = Vec::new();
             file.take(u64::from(want)).read_to_end(&mut buf)?;
-            Ok(buf)
+            Ok(Some(buf))
         };
+        let size_path = self
+            .local_files
+            .files
+            .get(usize::try_from(request.index).unwrap_or(usize::MAX))
+            .map(|f| (f.path.clone(), f.size));
         let job = move || {
             let resp = match read() {
-                Ok(buf) => FileContentsResponse::new_data_response(stream_id, buf),
+                Ok(Some(buf)) => FileContentsResponse::new_data_response(stream_id, buf),
+                Ok(None) => {
+                    let size = size_path
+                        .and_then(|(p, s)| std::fs::metadata(p).ok().map(|m| m.len()).or(Some(s)))
+                        .unwrap_or(0);
+                    FileContentsResponse::new_size_response(stream_id, size)
+                }
                 Err(e) => {
                     warn!("clipboard: cannot read local file: {e}");
                     FileContentsResponse::new_error(stream_id)
@@ -466,12 +773,21 @@ impl ProxyBackend {
     }
 }
 
-/// Remove clipboard cache directories not modified for a day (crashed sessions).
-fn cleanup_old_dirs(root: &std::path::Path) {
+/// Remove stale `<pid>-<n>` cache directories older than a day. Directories of the
+/// current process id and anything not matching that pattern are left alone.
+fn cleanup_old_dirs(root: &Path) {
     let Ok(rd) = std::fs::read_dir(root) else {
         return;
     };
+    let mine = format!("{}-", std::process::id());
     for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ours = name.split_once('-').is_some_and(|(a, b)| {
+            !a.is_empty() && !b.is_empty() && a.bytes().chain(b.bytes()).all(|c| c.is_ascii_digit())
+        });
+        if !ours || name.starts_with(&mine) {
+            continue;
+        }
         let old = e
             .metadata()
             .and_then(|m| m.modified())
@@ -486,7 +802,7 @@ fn cleanup_old_dirs(root: &std::path::Path) {
 
 impl CliprdrBackend for ProxyBackend {
     fn temporary_directory(&self) -> &str {
-        &self.temp_dir
+        TEMP_DIR_ON_WIRE
     }
 
     fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
@@ -506,7 +822,12 @@ impl CliprdrBackend for ProxyBackend {
                 loop {
                     iv.tick().await;
                     let job = InternalCommand::WithStage(Box::new(|stage| {
-                        Ok(apply(stage, |c| c.drive_timeouts()))
+                        Ok(apply(stage, |c| {
+                            if let Some(b) = backend(c) {
+                                b.check_timeouts();
+                            }
+                            c.drive_timeouts()
+                        }))
                     }));
                     if tx.send(SessionInput::Internal(job)).is_err() {
                         break;
@@ -538,94 +859,122 @@ impl CliprdrBackend for ProxyBackend {
             .iter()
             .map(|f| (f.id().value(), f.name().map(|n| n.value().to_string())))
             .collect();
+        debug!(formats = ?list, "remote clipboard format list");
+        // The new list invalidates everything in flight for the previous remote content.
+        self.generation = self.generation.wrapping_add(1);
+        if let Some(a) = self.active_paste.take() {
+            if a.sent {
+                self.stale_responses += 1;
+            }
+            self.emit(ClipboardEvent::DataFailed(a.kind));
+        }
+        for k in std::mem::take(&mut self.paste_queue) {
+            self.emit(ClipboardEvent::DataFailed(k));
+        }
+        if self.download.is_some() {
+            self.fail_download("the remote clipboard changed");
+        }
+        // The remote now owns the clipboard: what we offered is gone.
+        self.local_kinds.clear();
+        self.local_files = Arc::new(LocalList::default());
         let remote = RemoteFormats::from_list(&list);
         let kinds = remote.kinds();
-        let now = self.now_ms();
         self.remote = remote;
-        if !kinds.is_empty() && !self.guard.admit(Side::Remote, &kinds, now) {
-            debug!(?kinds, "remote copy is an echo of our own copy; ignored");
-            self.remote = RemoteFormats::default();
-            return;
-        }
         self.emit(ClipboardEvent::RemoteCopy(kinds));
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
         let id = request.format.value();
         let wire = Wire::from_local_id(id).filter(|w| self.local_kinds.contains(&w.kind()));
-        match wire {
-            Some(w) => {
-                self.pending_server.push(w);
-                self.emit(ClipboardEvent::DataRequest(w.kind()));
-            }
+        if self.server_queue.len() >= MAX_SERVER_QUEUE {
+            warn!("clipboard: too many outstanding server requests; ignoring one");
+            return;
+        }
+        self.server_queue.push_back(match wire {
+            Some(w) => ServerReq::Ask(w),
             None => {
                 debug!(id, "server requested a format we do not offer");
-                self.queue(|c| c.submit_format_data(OwnedFormatDataResponse::new_error()));
+                ServerReq::Reject
             }
-        }
+        });
+        self.pump_server();
     }
 
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        let Some(wire) = self.pending_paste.pop_front() else {
+        if self.stale_responses > 0 {
+            self.stale_responses -= 1;
+            debug!("discarding a late clipboard response");
+            return;
+        }
+        let Some(a) = self.active_paste.take() else {
             debug!("unexpected format data response");
             return;
         };
-        let kind = wire.kind();
-        if response.is_error() {
-            self.emit(ClipboardEvent::DataFailed(kind));
-            return;
-        }
-        match convert::from_wire(wire, response.data()) {
-            Ok(data) => self.emit(ClipboardEvent::Data { kind, data }),
+        let (kind, wire) = (a.kind, a.wire);
+        let converted = if response.is_error() {
+            debug!(
+                ?wire,
+                "remote answered the format data request with an error"
+            );
+            Err(String::from("the remote computer refused the format"))
+        } else {
+            debug!(?wire, len = response.data().len(), "format data received");
+            convert::from_wire(wire, response.data()).map_err(|e| e.to_string())
+        };
+        match converted {
+            Ok(data) => {
+                self.emit(ClipboardEvent::Data { kind, data });
+                self.pump_paste();
+            }
             Err(e) => {
-                self.emit(ClipboardEvent::Error(format!(
-                    "clipboard conversion failed: {e}"
-                )));
-                self.emit(ClipboardEvent::DataFailed(kind));
+                let mut rest = a.fallbacks.into_iter();
+                match rest.next() {
+                    Some((id, next)) => {
+                        debug!(?next, "retrying paste with the next format ({e})");
+                        self.active_paste = Some(ActivePaste {
+                            kind,
+                            wire: next,
+                            fallbacks: rest.collect(),
+                            started_ms: self.now_ms(),
+                            sent: false,
+                        });
+                        self.send_paste(id);
+                    }
+                    None => {
+                        self.emit(ClipboardEvent::Error(format!(
+                            "clipboard paste failed: {e}"
+                        )));
+                        self.emit(ClipboardEvent::DataFailed(kind));
+                        self.pump_paste();
+                    }
+                }
             }
         }
     }
 
     fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
-        // The matching `Wire::FileList` marker was queued by the paste request.
-        if self.pending_paste.front() == Some(&Wire::FileList) {
-            self.pending_paste.pop_front();
+        if self.stale_responses > 0 {
+            self.stale_responses -= 1;
+            return;
+        }
+        if self
+            .active_paste
+            .as_ref()
+            .is_some_and(|a| a.wire == Wire::FileList)
+        {
+            self.active_paste = None;
         }
         self.start_download(files, clip_data_id);
+        self.pump_paste();
     }
 
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        trace!(?request, "server requests file contents");
         self.serve_file_contents(&request);
     }
 
     fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
-        let Some(dl) = self.download.as_mut() else {
-            return;
-        };
-        if dl.stream_id != Some(response.stream_id()) {
-            return;
-        }
-        dl.stream_id = None;
-        if response.is_error() {
-            self.fail_download("the remote computer could not read the file");
-            return;
-        }
-        let Some((_, file, size, done)) = dl.cur.as_mut() else {
-            return;
-        };
-        let data = response.data();
-        let room = usize::try_from(size.saturating_sub(*done)).unwrap_or(usize::MAX);
-        let take = data.len().min(room);
-        if take == 0 {
-            self.fail_download("empty range from the remote computer");
-            return;
-        }
-        if let Err(e) = file.write_all(&data[..take]) {
-            self.fail_download(&format!("write error: {e}"));
-            return;
-        }
-        *done = done.saturating_add(take as u64);
-        self.drive_download();
+        self.handle_file_response(&response);
     }
 
     fn on_lock(&mut self, data_id: LockDataId) {
@@ -646,17 +995,11 @@ pub fn handle_command(stage: &mut ActiveStage, cmd: ClipboardCommand) -> Vec<u8>
             let Some(b) = backend(c) else {
                 return Ok(Vec::new().into());
             };
-            let kinds: Vec<ClipKind> = kinds
+            b.local_kinds = kinds
                 .into_iter()
                 .filter(|k| *k != ClipKind::Files)
                 .collect();
-            let now = b.now_ms();
-            if !kinds.is_empty() && !b.guard.admit(Side::Local, &kinds, now) {
-                debug!(?kinds, "local copy is an echo of the remote copy; ignored");
-                return Ok(Vec::new().into());
-            }
-            b.local_kinds = kinds;
-            b.local_files = Arc::new(Vec::new());
+            b.local_files = Arc::new(LocalList::default());
             let formats = b.wire_formats();
             if !ready {
                 // Sent by `on_request_format_list` / after `Ready`.
@@ -666,17 +1009,28 @@ pub fn handle_command(stage: &mut ActiveStage, cmd: ClipboardCommand) -> Vec<u8>
         }),
         ClipboardCommand::LocalFiles(paths) => {
             let list = files::expand_local_paths(&paths);
-            if list.is_empty() {
+            if list.files.is_empty() {
                 return Vec::new();
             }
             apply(stage, |c| {
-                if !c.is_ready() {
-                    return Ok(Vec::new().into());
-                }
-                let descs = files::descriptors(&list);
+                let ready = c.is_ready();
+                let descs = files::descriptors(&list.files);
                 if let Some(b) = backend(c) {
+                    if list.truncated {
+                        warn!(
+                            "clipboard: copied file list truncated at {} entries / depth limit",
+                            files::MAX_ENTRIES
+                        );
+                        b.emit(ClipboardEvent::Error(format!(
+                            "The selection is too large: only the first {} items are offered to the remote computer",
+                            files::MAX_ENTRIES
+                        )));
+                    }
                     b.local_kinds.clear();
                     b.local_files = Arc::new(list);
+                }
+                if !ready {
+                    return Ok(Vec::new().into());
                 }
                 c.initiate_file_copy(descs)
             })
@@ -684,42 +1038,27 @@ pub fn handle_command(stage: &mut ActiveStage, cmd: ClipboardCommand) -> Vec<u8>
         ClipboardCommand::FormatData { kind, data } => submit_data(stage, kind, Some(data)),
         ClipboardCommand::FormatDataFailed(kind) => submit_data(stage, kind, None),
         ClipboardCommand::Request(kind) => apply(stage, |c| {
-            let Some(b) = backend(c) else {
-                return Ok(Vec::new().into());
-            };
-            let Some((id, wire)) = b.remote.get(kind) else {
-                b.emit(ClipboardEvent::DataFailed(kind));
-                return Ok(Vec::new().into());
-            };
-            b.pending_paste.push_back(wire);
-            c.initiate_paste(ClipboardFormatId::new(id))
+            if let Some(b) = backend(c) {
+                b.request_paste(kind);
+            }
+            Ok(Vec::new().into())
         }),
     }
 }
 
 fn submit_data(stage: &mut ActiveStage, kind: ClipKind, data: Option<Vec<u8>>) -> Vec<u8> {
     apply(stage, |c| {
-        let wire = backend(c).and_then(|b| {
-            let pos = b.pending_server.iter().position(|w| w.kind() == kind)?;
-            Some(b.pending_server.remove(pos))
-        });
-        let resp = match (wire, data) {
-            (Some(w), Some(d)) => match convert::to_wire(w, &d) {
-                Ok(bytes) => OwnedFormatDataResponse::new_data(bytes),
-                Err(e) => {
-                    warn!("clipboard: {e}");
-                    OwnedFormatDataResponse::new_error()
-                }
-            },
-            (Some(_), None) => OwnedFormatDataResponse::new_error(),
-            (None, _) => {
-                debug!(
-                    ?kind,
-                    "clipboard data without a pending server request; dropped"
-                );
-                return Ok(Vec::new().into());
-            }
+        let Some(b) = backend(c) else {
+            return Ok(Vec::new().into());
         };
+        let Some(resp) = b.take_server_answer(kind, data) else {
+            debug!(
+                ?kind,
+                "clipboard data without a matching outstanding server request; dropped"
+            );
+            return Ok(Vec::new().into());
+        };
+        b.pump_server();
         c.submit_format_data(resp)
     })
 }

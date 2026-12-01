@@ -6,6 +6,8 @@
 //! user, so the checks run through `su rdptest -c ...`. When FUSE is not usable the test
 //! falls back to the chansrv log and says so on stderr.
 
+mod common;
+
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::process::Command;
@@ -39,21 +41,15 @@ fn log_has(needle: &str) -> bool {
     LOG.lock().is_ok_and(|l| l.contains(needle))
 }
 
-fn enabled() -> bool {
-    if std::env::var("RDSPAN_TEST_XRDP").as_deref() == Ok("1") {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(
-                tracing_subscriber::EnvFilter::try_from_default_env()
-                    .unwrap_or_else(|_| "rdspan_core::engine::rdpdr=info".into()),
-            )
-            .with_ansi(false)
-            .with_writer(|| Tee)
-            .try_init();
-        true
-    } else {
-        eprintln!("skipped (set RDSPAN_TEST_XRDP=1 to run against the local xrdp server)");
-        false
-    }
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| "rdspan_core::engine::rdpdr=info".into()),
+        )
+        .with_ansi(false)
+        .with_writer(|| Tee)
+        .try_init();
 }
 
 /// Run a shell command as the session user.
@@ -86,11 +82,6 @@ async fn wait_until(timeout: Duration, mut f: impl FnMut() -> bool) -> bool {
 }
 
 async fn connect(share: &str) -> EngineHandle {
-    // start-xrdp.sh restarts the server (killing every session), so only run it when
-    // nothing listens; other workers' tests share this server.
-    if std::net::TcpStream::connect("127.0.0.1:3389").is_err() {
-        let _ = Command::new("/home/user/testinfra/start-xrdp.sh").output();
-    }
     let s = ConnectionSettings {
         full_address: "127.0.0.1".into(),
         desktop_width: Some(1024),
@@ -149,9 +140,10 @@ fn drain(
 
 #[tokio::test]
 async fn drive_visible_and_writable_from_server() {
-    if !enabled() {
+    let Some(_guard) = common::xrdp_guard() else {
         return;
-    }
+    };
+    init_tracing();
     // Other workers restart the shared xrdp (which kills sessions); retry a few times.
     let mut last = String::new();
     for attempt in 1..=4 {

@@ -187,17 +187,33 @@ pub fn show_trust_dialog(
 pub fn show_credentials_dialog(
     parent: &gtk::Window,
     settings: &ConnectionSettings,
+    gateway: Option<&str>,
     initial: &Credentials,
     reply: impl Fn(Option<Credentials>) + 'static,
 ) {
     let parent = parent.clone();
     let settings = settings.clone();
     let shown = join_user(&initial.domain, &initial.username);
+    let gateway = gateway.map(str::to_string);
     glib::spawn_future_local(async move {
-        let answer = crate::credentials_dialog::prompt(&parent, settings.host(), &shown).await;
+        let answer = match &gateway {
+            Some(gw) => {
+                crate::credentials_dialog::prompt_titled(
+                    &parent,
+                    &format!("Enter your credentials for RD Gateway server {gw}"),
+                    gw,
+                    &shown,
+                )
+                .await
+            }
+            None => crate::credentials_dialog::prompt(&parent, settings.host(), &shown).await,
+        };
         match answer {
             Some((creds, remember)) => {
-                if remember && let Some(pw) = creds.password.clone() {
+                if remember
+                    && gateway.is_none()
+                    && let Some(pw) = creds.password.clone()
+                {
                     let mut s = settings;
                     apply_typed_user(&mut s, &join_user(&creds.domain, &creds.username));
                     let (host, user) = credential_key(&s);

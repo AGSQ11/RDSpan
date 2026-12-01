@@ -32,7 +32,7 @@ use tracing::{debug, info, warn};
 use super::channels::{self, EngineContext};
 use super::config::{self, ConfigOptions};
 use super::gateway::{self, Transport};
-use super::router::{Pending, fingerprint_sha256};
+use super::router::Pending;
 use super::{DisconnectReason, EngineEvent};
 use crate::settings::{AuthenticationLevel, ConnectionSettings, Credentials};
 use crate::trust::{Trust, TrustDecisionKind, TrustStore, decide};
@@ -567,43 +567,22 @@ fn trust_callback(
     target: &Target,
     flags: Arc<TlsFlags>,
 ) -> CertificateValidationCallback {
-    let pending = Arc::clone(args.pending);
-    let events = args.ctx.events.clone();
-    let level = args.ctx.settings.authentication_level;
-    let host = target.host.clone();
     let host_port = trust_key(&target.host, target.port);
-    Arc::new(move |der: &[u8], _endpoint: &str, err: &str| {
-        let fp = fingerprint_sha256(der);
-        let store = TrustStore::open_default();
-        match trust_outcome(level, &store, &host_port, &fp, err) {
-            TrustOutcome::Accept => {
-                info!(%fp, %host_port, reason = err, "accepting server certificate");
-                true
-            }
-            TrustOutcome::Reject => {
-                warn!(%fp, %host_port, "rejecting untrusted server certificate (authentication level 1)");
+    gateway::make_trust_callback(
+        Arc::clone(args.pending),
+        args.ctx.events.clone(),
+        args.ctx.settings.authentication_level,
+        target.host.clone(),
+        host_port,
+        "",
+        TrustStore::open_default,
+        move |policy| {
+            if policy {
                 flags.policy_reject.store(true, Ordering::SeqCst);
-                flags.rejected.store(true, Ordering::SeqCst);
-                false
             }
-            TrustOutcome::Ask { reason } => {
-                info!(%fp, %host_port, "asking the user to trust the server certificate");
-                let answer = tokio::task::block_in_place(|| {
-                    pending.request_trust_blocking(&events, &host, der, &reason)
-                });
-                if !answer.accept {
-                    flags.rejected.store(true, Ordering::SeqCst);
-                    return false;
-                }
-                if answer.remember
-                    && let Err(e) = store.remember(&host_port, &fp)
-                {
-                    warn!("cannot save the certificate fingerprint: {e}");
-                }
-                true
-            }
-        }
-    })
+            flags.rejected.store(true, Ordering::SeqCst);
+        },
+    )
 }
 
 #[cfg(test)]

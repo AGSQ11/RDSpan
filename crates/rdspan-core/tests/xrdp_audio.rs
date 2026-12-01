@@ -4,8 +4,9 @@
 //! session stays connected for 12 s, and checks the audio channels were attached (negotiation is logged when the server
 //! starts it; plain xrdp without PulseAudio does not).
 
+mod common;
+
 use std::io::Write;
-use std::process::Command;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -37,10 +38,9 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Buf {
 
 #[tokio::test]
 async fn playback_and_capture_stay_connected() {
-    if std::env::var("RDSPAN_TEST_XRDP").as_deref() != Ok("1") {
-        eprintln!("skipped (set RDSPAN_TEST_XRDP=1 to run against the local xrdp server)");
+    let Some(_guard) = common::xrdp_guard() else {
         return;
-    }
+    };
     let logs = Buf::default();
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -49,13 +49,6 @@ async fn playback_and_capture_stay_connected() {
         .with_ansi(false)
         .with_writer(logs.clone())
         .init();
-    let out = Command::new("/home/user/testinfra/start-xrdp.sh")
-        .output()
-        .unwrap();
-    eprintln!(
-        "start-xrdp.sh: {}",
-        String::from_utf8_lossy(&out.stdout).trim()
-    );
 
     let settings = ConnectionSettings {
         full_address: "127.0.0.1".into(),

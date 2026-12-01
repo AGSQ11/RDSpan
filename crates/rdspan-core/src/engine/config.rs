@@ -303,7 +303,13 @@ pub fn build_config(
     let alternate_shell = if !settings.alternate_shell.is_empty() {
         settings.alternate_shell.clone()
     } else if settings.remote_application_mode && !settings.remote_application_program.is_empty() {
-        format!("||{}", settings.remote_application_program)
+        // `remoteapplicationprogram` may already be an alias (`||alias`).
+        let p = &settings.remote_application_program;
+        if p.starts_with("||") {
+            p.clone()
+        } else {
+            format!("||{p}")
+        }
     } else {
         String::new()
     };
@@ -352,9 +358,21 @@ pub fn build_config(
         client_dir: "C:\\Windows\\System32\\mstscax.dll".to_owned(),
         alternate_shell,
         work_dir: settings.shell_working_directory.clone(),
-        // RAIL is a later task: fields are set, the mode stays off.
-        remote_application_mode: false,
-        rail_support_level: RailSupportLevel::empty(),
+        // RemoteApp: the connector sends the RAIL client info flag and capability; the
+        // launch data goes over the RAIL channel (`rail::RailProcessor`).
+        remote_application_mode: settings.remote_application_mode,
+        rail_support_level: if settings.remote_application_mode {
+            RailSupportLevel::SUPPORTED
+                | RailSupportLevel::DOCKED_LANGBAR_SUPPORTED
+                | RailSupportLevel::SHELL_INTEGRATION_SUPPORTED
+                | RailSupportLevel::LANGUAGE_IME_SYNC_SUPPORTED
+                | RailSupportLevel::SERVER_TO_CLIENT_IME_SYNC_SUPPORTED
+                | RailSupportLevel::HIDE_MINIMIZED_APPS_SUPPORTED
+                | RailSupportLevel::WINDOW_CLOAKING_SUPPORTED
+                | RailSupportLevel::HANDSHAKE_EX_SUPPORTED
+        } else {
+            RailSupportLevel::empty()
+        },
         platform: MajorPlatformType::UNIX,
         hardware_id: None,
         request_data: request,
@@ -561,7 +579,7 @@ mod tests {
     }
 
     #[test]
-    fn remote_app_fields_without_rail() {
+    fn remote_app_mode_enables_rail() {
         let s = ConnectionSettings {
             remote_application_mode: true,
             remote_application_program: "notepad".into(),
@@ -571,7 +589,22 @@ mod tests {
         let c = build_config(&s, &creds(), &opts()).unwrap();
         assert_eq!(c.alternate_shell, "||notepad");
         assert_eq!(c.work_dir, "C:\\w");
-        assert!(!c.remote_application_mode);
+        assert!(c.remote_application_mode);
+        assert!(c.rail_support_level.contains(RailSupportLevel::SUPPORTED));
+        assert!(
+            c.rail_support_level
+                .contains(RailSupportLevel::HANDSHAKE_EX_SUPPORTED)
+        );
+        let alias = ConnectionSettings {
+            remote_application_mode: true,
+            remote_application_program: "||calc".into(),
+            ..ConnectionSettings::default()
+        };
+        let c = build_config(&alias, &creds(), &opts()).unwrap();
+        assert_eq!(c.alternate_shell, "||calc");
+        let off = build_config(&ConnectionSettings::default(), &creds(), &opts()).unwrap();
+        assert!(!off.remote_application_mode);
+        assert!(off.rail_support_level.is_empty());
     }
 
     #[test]

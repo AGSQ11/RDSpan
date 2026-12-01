@@ -70,6 +70,8 @@ pub struct EngineContext {
     pub session_tx: mpsc::UnboundedSender<SessionInput>,
     /// Whether the EGFX graphics pipeline is offered to the server.
     pub egfx: bool,
+    /// Devices to redirect over RDPDR, discovered by `rdpdr::prepare` before connecting.
+    pub(crate) rdpdr: Arc<super::rdpdr::RdpdrPlan>,
 }
 
 impl EngineContext {
@@ -90,12 +92,16 @@ impl GraphicsPipelineHandler for NullGfxHandler {}
 /// Hook point: add dynamic virtual channels to `drdynvc`.
 ///
 /// Registered here: Display Control (dynamic resolution) and, when
-/// [`EngineContext::egfx`] is set, the graphics pipeline (no H.264 decoder yet,
-/// so only the non-AVC capability sets are advertised).
+/// [`EngineContext::egfx`] is set, the graphics pipeline with the H.264 decoder
+/// from [`super::h264::load_decoder`] (AVC capability sets are advertised only when one
+/// exists).
 pub fn attach_dynamic_channels(drdynvc: &mut DrdynvcClient, ctx: &EngineContext) {
     drdynvc.attach_dynamic_channel(DisplayControlClient::new(|_caps| Ok(Vec::new())));
     if ctx.egfx {
-        drdynvc.attach_dynamic_channel(GraphicsPipelineClient::new(Box::new(NullGfxHandler), None));
+        drdynvc.attach_dynamic_channel(GraphicsPipelineClient::new(
+            Box::new(NullGfxHandler),
+            super::h264::load_decoder(),
+        ));
     }
     super::audio::attach_dynamic(drdynvc, ctx); // AUDIO_PLAYBACK_DVC(+lossy), AUDIO_INPUT
 }
@@ -110,6 +116,7 @@ pub fn attach_static_channels(connector: &mut ClientConnector, ctx: &EngineConte
         connector.attach_static_channel(rdpdr);
     }
     super::clipboard::attach(connector, ctx);
+    super::rail::attach(connector, ctx); // RAIL (RemoteApp), only in remote_application_mode
     // Later workers: rdpdr, rdpsnd ... go here.
 }
 

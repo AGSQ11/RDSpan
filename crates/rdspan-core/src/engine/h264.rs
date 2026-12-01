@@ -9,7 +9,7 @@
 //!
 //! # Sources, in order
 //!
-//! 1. `RDSPAN_H264=0` in the environment: no decoder at all.
+//! 1. `RDSPAN_H264=0` (or `false`/`off`) in the environment: no decoder at all.
 //! 2. Feature `h264-bundled`: OpenH264 compiled from source into the binary.
 //! 3. Feature `h264`: Cisco's prebuilt OpenH264 loaded at runtime from the first path of
 //!    [`candidate_paths`] that loads (see below).
@@ -25,21 +25,26 @@
 //! `RDSPAN_OPENH264_PATH` at it. RDSpan never downloads it by itself.
 
 use ironrdp_egfx::decode::H264Decoder;
-#[cfg(feature = "h264")]
-use std::path::Path;
 use std::path::PathBuf;
 use tracing::info;
-#[cfg(feature = "h264")]
-use tracing::{debug, warn};
+#[cfg(all(feature = "h264", not(feature = "h264-bundled")))]
+use tracing::warn;
 
 /// Environment variable pointing at a `libopenh264` shared object.
 pub const ENV_LIBRARY_PATH: &str = "RDSPAN_OPENH264_PATH";
-/// Environment variable; `0` disables H.264 decoding entirely.
+/// Environment variable; `0`, `false` or `off` disables H.264 decoding entirely.
 pub const ENV_DISABLE: &str = "RDSPAN_H264";
 
 /// Whether `RDSPAN_H264=0` asks for no decoder.
 pub fn disabled_by_env() -> bool {
-    std::env::var(ENV_DISABLE).as_deref() == Ok("0")
+    std::env::var(ENV_DISABLE)
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "0" | "false" | "off"
+            )
+        })
+        .unwrap_or(false)
 }
 
 /// Library file names tried in each directory, newest first.
@@ -62,9 +67,34 @@ const SYSTEM_DIRS: [&str; 7] = [
 pub fn candidate_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     if let Some(p) = std::env::var_os(ENV_LIBRARY_PATH).filter(|p| !p.is_empty()) {
-        out.push(PathBuf::from(p));
+        let p = PathBuf::from(p);
+        if !p.is_file() {
+            tracing::warn!(
+                "{ENV_LIBRARY_PATH}={} is not a file; ignoring it",
+                p.display()
+            );
+        }
+        out.push(p);
     }
     out.extend(candidate_paths_from(dirs::data_dir()));
+    out
+}
+
+/// Existing files of [`candidate_paths`], in order, each real file once (symlinks to the
+/// same library are collapsed by canonical path).
+pub fn existing_unique_candidates() -> Vec<PathBuf> {
+    let mut seen = Vec::new();
+    let mut out = Vec::new();
+    for p in candidate_paths() {
+        if !p.is_file() {
+            continue;
+        }
+        let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+        if !seen.contains(&canon) {
+            seen.push(canon);
+            out.push(p);
+        }
+    }
     out
 }
 
@@ -105,21 +135,33 @@ fn load_decoder_impl() -> Option<Box<dyn H264Decoder>> {
     }
 }
 
+/// Verdict per canonical library path, kept for the process: a file rejected once (bad
+/// hash, not loadable) is not re-read and re-hashed on later connections.
+#[cfg(all(feature = "h264", not(feature = "h264-bundled")))]
+static REJECTED: std::sync::OnceLock<std::sync::Mutex<Vec<PathBuf>>> = std::sync::OnceLock::new();
+
 #[cfg(all(feature = "h264", not(feature = "h264-bundled")))]
 fn load_decoder_impl() -> Option<Box<dyn H264Decoder>> {
-    for path in candidate_paths() {
-        if !path.is_file() {
+    let rejected = REJECTED.get_or_init(Default::default);
+    for path in existing_unique_candidates() {
+        let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+        if rejected.lock().is_ok_and(|r| r.contains(&canon)) {
             continue;
         }
-        match try_load(&path) {
-            Some(d) => {
+        match ironrdp_egfx::decode::OpenH264Decoder::from_library_path(&path) {
+            Ok(d) => {
                 info!("H.264 decoder active: OpenH264 from {}", path.display());
-                return Some(d);
+                return Some(Box::new(d));
             }
-            None => warn!(
-                "Ignoring {}: not an official Cisco OpenH264 2.6.0/2.7.0 build or not loadable",
-                path.display()
-            ),
+            Err(e) => {
+                warn!(
+                    "Ignoring {}: not an official Cisco OpenH264 2.6.0/2.7.0 build or not loadable ({e})",
+                    path.display()
+                );
+                if let Ok(mut r) = rejected.lock() {
+                    r.push(canon);
+                }
+            }
         }
     }
     info!(
@@ -128,17 +170,6 @@ fn load_decoder_impl() -> Option<Box<dyn H264Decoder>> {
          linux64) and put it at ~/.local/share/rdspan/libopenh264.so or set {ENV_LIBRARY_PATH}"
     );
     None
-}
-
-#[cfg(feature = "h264")]
-fn try_load(path: &Path) -> Option<Box<dyn H264Decoder>> {
-    match ironrdp_egfx::decode::OpenH264Decoder::from_library_path(path) {
-        Ok(d) => Some(Box::new(d)),
-        Err(e) => {
-            debug!("OpenH264 load of {} failed: {e}", path.display());
-            None
-        }
-    }
 }
 
 #[cfg(not(any(feature = "h264", feature = "h264-bundled")))]

@@ -290,7 +290,7 @@ pub async fn run_session(
     let (mut reader, writer) = split_tokio_framed(est.framed);
     let size = r.desktop_size;
     let image = DecodedImage::new(PixelFormat::BgrX32, size.width, size.height);
-    let stage = ActiveStageBuilder {
+    let mut stage = ActiveStageBuilder {
         static_channels: r.static_channels,
         user_channel_id: r.user_channel_id,
         io_channel_id: r.io_channel_id,
@@ -301,6 +301,8 @@ pub async fn run_session(
         pointer_software_rendering: r.pointer_software_rendering,
     }
     .build();
+    // RemoteApp: without this the stage drops windowing orders.
+    stage.set_window_support_level(r.window_support_level);
     let fastpath = r
         .input_flags
         .intersects(InputFlags::FASTPATH_INPUT | InputFlags::FASTPATH_INPUT_2);
@@ -503,6 +505,10 @@ impl Active<'_> {
                         EngineCommand::RefreshScreen => self.request_redraw().await?,
                         EngineCommand::Clipboard(c) => {
                             let bytes = super::clipboard::handle_command(&mut self.stage, c);
+                            self.write(&bytes).await?;
+                        }
+                        EngineCommand::Rail(c) => {
+                            let bytes = super::rail::handle_command(&mut self.stage, c);
                             self.write(&bytes).await?;
                         }
                         other => debug!(?other, "command ignored in session"),
@@ -763,10 +769,10 @@ impl Active<'_> {
                     debug!(monitors = m.len(), "server monitor layout (ignored)")
                 }
                 ActiveStageOutput::WindowingOrders(o) => {
-                    debug!(n = o.len(), "windowing orders (ignored)")
+                    super::rail::forward_windowing_orders(&mut self.stage, o)
                 }
                 ActiveStageOutput::WindowSurfaceUpdates(u) => {
-                    debug!(n = u.len(), "window surface updates (ignored)")
+                    super::rail::forward_window_surfaces(&mut self.stage, u)
                 }
                 ActiveStageOutput::MultitransportRequest(p) => {
                     debug!(
@@ -778,6 +784,10 @@ impl Active<'_> {
             }
         }
         self.flush_damage(&rects).await;
+        // RemoteApp events queued by the RAIL channel and the window orders above.
+        for ev in super::rail::drain_events(&mut self.stage) {
+            self.emit(ev).await;
+        }
         Ok(None)
     }
 
@@ -846,8 +856,10 @@ impl Active<'_> {
                     pointer_software_rendering,
                     refresh_rect_support,
                     suppress_output_support,
+                    window_support_level,
                     ..
                 } => {
+                    self.stage.set_window_support_level(window_support_level);
                     if !self.stage.reactivate(
                         seq.io_channel_id(),
                         seq.user_channel_id(),

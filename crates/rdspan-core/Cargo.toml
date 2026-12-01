@@ -31,6 +31,7 @@ ironrdp-tls.workspace = true
 ironrdp-graphics.workspace = true
 ironrdp-input.workspace = true
 ironrdp-svc.workspace = true
+ironrdp-rail.workspace = true
 ironrdp-dvc.workspace = true
 ironrdp-cliprdr.workspace = true
 ironrdp-cliprdr-format.workspace = true

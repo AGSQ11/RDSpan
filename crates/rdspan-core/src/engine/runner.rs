@@ -81,8 +81,11 @@ pub async fn run(
 ) {
     let (session_tx, mut session_rx) = mpsc::unbounded_channel();
     let (pending, cancel) = router::start(cmd_rx, session_tx.clone());
+    // Blocking device discovery (stat, lpstat, PC/SC) off the async threads, 5 s at most.
+    let rdpdr = Arc::new(super::rdpdr::prepare(&settings).await);
     let ctx = EngineContext {
         egfx: EngineContext::egfx_allowed(&settings),
+        rdpdr,
         settings: Arc::new(settings),
         events,
         session_tx,

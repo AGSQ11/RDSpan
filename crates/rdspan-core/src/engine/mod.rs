@@ -32,10 +32,13 @@ pub mod connect;
 pub mod gateway;
 pub mod h264;
 pub mod input;
+pub mod rail;
 mod rdpdr;
 pub mod reconnect;
 pub mod router;
 pub mod runner;
+#[cfg(feature = "smartcard")]
+pub mod scard;
 pub mod session;
 
 use crate::settings::{ConnectionSettings, Credentials, MonitorSpec};
@@ -112,6 +115,8 @@ pub enum EngineCommand {
         request_id: u64,
         credentials: Option<Credentials>,
     },
+    /// RemoteApp command (see [`rail`]); ignored unless the session is in RemoteApp mode.
+    Rail(rail::RailCommand),
 }
 
 /// A rectangle of changed pixels.
@@ -259,6 +264,8 @@ pub enum EngineEvent {
         gateway: String,
         reason: String,
     },
+    /// RemoteApp event (see [`rail`]).
+    Rail(rail::RailEvent),
 }
 
 /// Capacity of the engine -> UI event channel.

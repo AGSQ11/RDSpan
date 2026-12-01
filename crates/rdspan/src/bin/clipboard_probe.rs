@@ -3,7 +3,8 @@
 //! `CLIPEVT <Debug>` / `CLIPCMD <Debug>` lines on stderr. Used by the end-to-end checks
 //! against xrdp; run under `xvfb-run`.
 //!
-//! `rdspan-clipboard-probe --host 127.0.0.1 --user rdptest --password 'RdpTest123!' --seconds 40`
+//! The password comes from `RDSPAN_TEST_PASSWORD` (default: the local xrdp test account).
+//! `rdspan-clipboard-probe --host 127.0.0.1 --user rdptest --seconds 40`
 
 #[allow(dead_code)]
 #[path = "../clipboard/mod.rs"]
@@ -28,9 +29,6 @@ struct Args {
     /// User name.
     #[arg(long, default_value = "rdptest")]
     user: String,
-    /// Password.
-    #[arg(long, default_value = "RdpTest123!")]
-    password: String,
     /// Exit after this many seconds.
     #[arg(long, default_value_t = 40)]
     seconds: u64,
@@ -70,7 +68,9 @@ fn run(app: &gtk4::Application, args: &Args) {
     let creds = Credentials {
         username: args.user.clone(),
         domain: String::new(),
-        password: Some(args.password.clone()),
+        password: Some(
+            std::env::var("RDSPAN_TEST_PASSWORD").unwrap_or_else(|_| "RdpTest123!".into()),
+        ),
         smartcard_pin: None,
     };
     let handle = engine::spawn(settings, Some(creds));

@@ -32,15 +32,24 @@ Arch:
 Optional cargo features (crate `rdspan`): `keyring` (default), `h264`, `h264-bundled`,
 `gateway-smartcard`, `usb`, `smartcard`.
 
+The `smartcard` feature (smart card redirection) links libpcsclite at build time
+(`libpcsclite-dev` / `pcsc-lite-devel` / `pcsclite`) and needs the `pcscd` daemon running at
+runtime (`pcscd` / `pcsc-lite` package, `pcscd.socket` activation is enough); without the
+daemon nothing is redirected. Live checks: `RDSPAN_TEST_PCSC=1 cargo test -p rdspan-core
+--features smartcard --test scard_live -- --nocapture`.
+
 ## Status
 
 | Area | Status |
 |---|---|
-| Workspace, settings model, engine contract | Done (scaffold) |
-| Connection dialog | Planned |
-| RDP engine | Planned |
-| `.rdp` files | Planned |
-| Clipboard, drives, audio, printers | Planned |
+| Workspace, settings model, engine contract | Done |
+| Connection dialog (five mstsc tabs), `.rdp` open/save | Done |
+| Application wiring: dialog, engine, session window, hide/re-present dialog, reconnect | Done (connect.rs) |
+| Credentials: saved-password lookup/store, credentials prompt | Done (verified against xrdp up to the prompt) |
+| Certificate trust prompt and trust store | Done (prompt verified against xrdp; engine owns lookup/remember) |
+| RDP engine over TLS (xrdp: RemoteFX, fast-path) | Done (engine tests against xrdp) |
+| Session window, keyboard and mouse input, connection bar, full screen | Built; end-to-end screenshots against xrdp are only partially captured, see the integration notes |
+| Clipboard, drives, audio, printers | Done in the engine/GTK layers; clipboard bridge attached per session |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the design record and parity matrix.
 

@@ -2177,6 +2177,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4aa863399999a1964a772afbcbaabfe1371c2e99c3b90da0d35832b3621c8746"
 
 [[package]]
+name = "ironrdp-rail"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8eaee2948ede8103c7790cdd7848b263128ef3ac6004bf2c6da5750a7e06d4ad"
+dependencies = [
+ "ironrdp-core",
+ "ironrdp-svc",
+]
+
+[[package]]
 name = "ironrdp-rdpadrv"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3664,6 +3674,7 @@ dependencies = [
  "anyhow",
  "clap",
  "gtk4",
+ "libc",
  "rdspan-core",
  "tokio",
  "tracing",
@@ -3696,6 +3707,7 @@ dependencies = [
  "ironrdp-mstsgu",
  "ironrdp-pdu",
  "ironrdp-propertyset",
+ "ironrdp-rail",
  "ironrdp-rdpadrv",
  "ironrdp-rdpdr",
  "ironrdp-rdpdr-native",

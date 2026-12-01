@@ -1,7 +1,8 @@
 //! Loopback test against the local xrdp server (`/home/user/testinfra/start-xrdp.sh`).
 //! Runs only with `RDSPAN_TEST_XRDP=1`; otherwise every test prints "skipped" and passes.
+//! Tests serialize through `common::xrdp_guard()` (cross-process lock).
 
-use std::process::Command;
+mod common;
 
 use std::time::{Duration, Instant};
 
@@ -10,27 +11,11 @@ use rdspan_core::engine::{
 };
 use rdspan_core::settings::{AuthenticationLevel, ColorDepth, ConnectionSettings, Credentials};
 
-/// Tests restart/share one server, so they run one at a time.
-static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-
-fn enabled() -> bool {
-    if std::env::var("RDSPAN_TEST_XRDP").as_deref() == Ok("1") {
-        let _ = tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .with_writer(std::io::stderr)
-            .try_init();
-        true
-    } else {
-        eprintln!("skipped (set RDSPAN_TEST_XRDP=1 to run against the local xrdp server)");
-        false
-    }
-}
-
-fn script(name: &str) {
-    let out = Command::new(format!("/home/user/testinfra/{name}"))
-        .output()
-        .expect("run script");
-    eprintln!("{name}: {}", String::from_utf8_lossy(&out.stdout).trim());
+fn init_tracing() {
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_writer(std::io::stderr)
+        .try_init();
 }
 
 fn settings(bpp: ColorDepth, level: AuthenticationLevel) -> ConnectionSettings {
@@ -98,7 +83,6 @@ async fn wait_for<T>(
 }
 
 async fn connect_and_paint(bpp: ColorDepth, level: AuthenticationLevel) -> EngineHandle {
-    script("start-xrdp.sh");
     connect_and_paint_to("127.0.0.1", bpp, level).await
 }
 
@@ -119,7 +103,7 @@ async fn connect_and_paint_to(
     .expect("Connected within 20 s");
     assert_eq!((w, hgt), (1024, 768), "requested desktop size");
     let t0 = Instant::now();
-    wait_for(&mut h, Duration::from_secs(30), |e| match e {
+    wait_for(&mut h, Duration::from_secs(15), |e| match e {
         EngineEvent::Frame(f) if f.pixels.iter().any(|b| *b != 0) => {
             eprintln!("first non-zero frame {f:?} after {:?}", t0.elapsed());
             Some(())
@@ -128,7 +112,7 @@ async fn connect_and_paint_to(
         _ => None,
     })
     .await
-    .expect("a non-zero Frame within 30 s (15 s on an idle machine; a freshly started xrdp session paints late under load)");
+    .expect("a non-zero Frame within 15 s");
     h
 }
 
@@ -145,10 +129,10 @@ async fn disconnect(mut h: EngineHandle) {
 
 #[tokio::test]
 async fn connect_input_resize_disconnect() {
-    if !enabled() {
+    let Some(_g) = common::xrdp_guard() else {
         return;
-    }
-    let _g = SERIAL.lock().await;
+    };
+    init_tracing();
     let mut h = connect_and_paint(ColorDepth::Bpp32, AuthenticationLevel::Warn).await;
 
     let c = &h.commands;
@@ -213,10 +197,10 @@ async fn connect_input_resize_disconnect() {
 
 #[tokio::test]
 async fn connect_16bpp() {
-    if !enabled() {
+    let Some(_g) = common::xrdp_guard() else {
         return;
-    }
-    let _g = SERIAL.lock().await;
+    };
+    init_tracing();
     let h = connect_and_paint(ColorDepth::Bpp16, AuthenticationLevel::NoRequirement).await;
     disconnect(h).await;
 }
@@ -258,11 +242,10 @@ impl Proxy {
 
 #[tokio::test]
 async fn auto_reconnect_events() {
-    if !enabled() {
+    let Some(_g) = common::xrdp_guard() else {
         return;
-    }
-    let _g = SERIAL.lock().await;
-    script("start-xrdp.sh");
+    };
+    init_tracing();
     let proxy = Proxy::start().await;
     let addr = format!("127.0.0.1:{}", proxy.port);
     let mut h =

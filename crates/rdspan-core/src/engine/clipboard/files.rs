@@ -32,6 +32,24 @@ pub struct LocalFile {
     pub filetime: u64,
 }
 
+/// The enumerated tree offered to the server plus the roots reads are confined to.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LocalList {
+    /// Entries in server index order.
+    pub files: Vec<LocalFile>,
+    /// Canonical top-level paths; a file is only served when it resolves below one of them.
+    pub roots: Vec<PathBuf>,
+    /// The tree was cut at [`MAX_ENTRIES`] or the depth limit.
+    pub truncated: bool,
+}
+
+impl LocalList {
+    /// Whether `path` (after resolving symlinks) lies inside a copied root.
+    pub fn allows(&self, path: &Path) -> bool {
+        fs::canonicalize(path).is_ok_and(|p| self.roots.iter().any(|r| p.starts_with(r)))
+    }
+}
+
 fn filetime(t: SystemTime) -> u64 {
     const EPOCH_DIFF_SECS: u64 = 11_644_473_600;
     t.duration_since(SystemTime::UNIX_EPOCH)
@@ -44,8 +62,12 @@ fn filetime(t: SystemTime) -> u64 {
         .unwrap_or(0)
 }
 
+/// Add `path` unless it is a symlink (or unreadable). Returns whether it is a directory.
 fn push_entry(out: &mut Vec<LocalFile>, path: &Path, rel_dir: &[String]) -> Option<bool> {
-    let md = fs::metadata(path).ok()?;
+    let md = fs::symlink_metadata(path).ok()?;
+    if md.file_type().is_symlink() {
+        return None;
+    }
     let name = path.file_name()?.to_string_lossy().into_owned();
     out.push(LocalFile {
         path: path.to_path_buf(),
@@ -58,40 +80,64 @@ fn push_entry(out: &mut Vec<LocalFile>, path: &Path, rel_dir: &[String]) -> Opti
     Some(md.is_dir())
 }
 
-fn walk(dir: &Path, rel: &mut Vec<String>, out: &mut Vec<LocalFile>, depth: usize) {
+fn walk(dir: &Path, rel: &mut Vec<String>, list: &mut LocalList, depth: usize) {
     if depth > MAX_DEPTH {
+        list.truncated = true;
         return;
     }
     let Ok(rd) = fs::read_dir(dir) else { return };
     let mut children: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|e| e.path())).collect();
     children.sort();
     for child in children {
-        if out.len() >= MAX_ENTRIES {
+        if list.files.len() >= MAX_ENTRIES {
+            list.truncated = true;
             return;
         }
-        let is_dir = push_entry(out, &child, rel);
+        let is_dir = push_entry(&mut list.files, &child, rel);
         if let (Some(true), Some(n)) = (is_dir, child.file_name()) {
             rel.push(n.to_string_lossy().into_owned());
-            walk(&child, rel, out, depth + 1);
+            walk(&child, rel, list, depth + 1);
             rel.pop();
         }
     }
 }
 
 /// Enumerate `paths` (files and, recursively, directories) in the order the server will
-/// index them. Missing paths are skipped; at most [`MAX_ENTRIES`] entries are returned.
-pub fn expand_local_paths(paths: &[PathBuf]) -> Vec<LocalFile> {
-    let mut out = Vec::new();
+/// index them. Symlinks (files and directories) and missing paths are skipped; at most
+/// [`MAX_ENTRIES`] entries are returned (`truncated` is set when the tree was cut).
+pub fn expand_local_paths(paths: &[PathBuf]) -> LocalList {
+    let mut list = LocalList::default();
     for p in paths {
-        if out.len() >= MAX_ENTRIES {
+        if list.files.len() >= MAX_ENTRIES {
+            list.truncated = true;
             break;
         }
-        if let (Some(true), Some(n)) = (push_entry(&mut out, p, &[]), p.file_name()) {
+        let is_dir = push_entry(&mut list.files, p, &[]);
+        if is_dir.is_none() {
+            continue;
+        }
+        if let Ok(root) = fs::canonicalize(p) {
+            list.roots.push(root);
+        }
+        if let (Some(true), Some(n)) = (is_dir, p.file_name()) {
             let mut rel = vec![n.to_string_lossy().into_owned()];
-            walk(p, &mut rel, &mut out, 0);
+            walk(p, &mut rel, &mut list, 0);
         }
     }
-    out
+    list
+}
+
+/// Replace characters Windows forbids in names.
+pub fn wire_name(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if matches!(c, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 /// Build the wire descriptors (`\` separated relative paths, FILETIME, sizes).
@@ -99,7 +145,7 @@ pub fn descriptors(files: &[LocalFile]) -> Vec<FileDescriptor> {
     files
         .iter()
         .map(|f| {
-            let mut d = FileDescriptor::new(f.name.clone())
+            let mut d = FileDescriptor::new(wire_name(&f.name))
                 .with_last_write_time(f.filetime)
                 .with_attributes(if f.is_dir {
                     ClipboardFileAttributes::DIRECTORY
@@ -110,7 +156,8 @@ pub fn descriptors(files: &[LocalFile]) -> Vec<FileDescriptor> {
                 d = d.with_file_size(f.size);
             }
             if !f.rel_dir.is_empty() {
-                d = d.with_relative_path(f.rel_dir.join("\\"));
+                let rel: Vec<String> = f.rel_dir.iter().map(|c| wire_name(c)).collect();
+                d = d.with_relative_path(rel.join("\\"));
             }
             d
         })
@@ -188,12 +235,57 @@ pub fn safe_component(c: &str) -> Option<String> {
         .chars()
         .map(|ch| if ch == '/' || ch == '\0' { '_' } else { ch })
         .collect();
-    let t = c.trim();
-    if t.is_empty() || t == "." || t == ".." {
+    if c.is_empty() || c == "." || c == ".." {
         None
     } else {
-        Some(t.to_string())
+        Some(c)
     }
+}
+
+/// `path` with ` (n)` inserted before the extension.
+fn suffixed(path: &Path, n: u32) -> PathBuf {
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let name = match path.extension() {
+        Some(e) => format!("{stem} ({n}).{}", e.to_string_lossy()),
+        None => format!("{stem} ({n})"),
+    };
+    path.with_file_name(name)
+}
+
+/// Create a new file at `path`, or at ` (2)`, ` (3)`... when the name is taken (in `used`
+/// or on disk). Mode 0600. Returns the file and the path actually used.
+pub fn create_unique(
+    path: &Path,
+    used: &mut std::collections::HashSet<PathBuf>,
+) -> std::io::Result<(fs::File, PathBuf)> {
+    use std::os::unix::fs::OpenOptionsExt;
+    for n in 1..10_000u32 {
+        let cand = if n == 1 {
+            path.to_path_buf()
+        } else {
+            suffixed(path, n)
+        };
+        if used.contains(&cand) {
+            continue;
+        }
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&cand)
+        {
+            Ok(f) => {
+                used.insert(cand.clone());
+                return Ok((f, cand));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("too many name collisions"))
 }
 
 /// Destination of a remote file below `root`: `relative_path` (split at `\`) plus name,
@@ -236,6 +328,25 @@ mod tests {
     }
 
     #[test]
+    fn collisions_get_suffix() {
+        let base = std::env::temp_dir().join(format!("rdspan-clip-coll-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let mut used = std::collections::HashSet::new();
+        let p = base.join("a.txt");
+        let (_, p1) = create_unique(&p, &mut used).unwrap();
+        let (_, p2) = create_unique(&p, &mut used).unwrap();
+        let (_, p3) = create_unique(&base.join("noext"), &mut used).unwrap();
+        let (_, p4) = create_unique(&base.join("noext"), &mut used).unwrap();
+        assert_eq!(p1, p);
+        assert_eq!(p2, base.join("a (2).txt"));
+        assert_eq!(p3, base.join("noext"));
+        assert_eq!(p4, base.join("noext (2)"));
+        assert_eq!(dest_path(&base, Some("\\"), " x "), Some(base.join(" x ")));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn dest_path_cannot_escape() {
         let root = Path::new("/r");
         assert_eq!(
@@ -255,8 +366,26 @@ mod tests {
         fs::write(base.join("dir/a.txt"), b"hello").unwrap();
         fs::write(base.join("dir/sub/b.bin"), b"").unwrap();
         fs::write(base.join("top.txt"), b"abc").unwrap();
-        let files =
-            expand_local_paths(&[base.join("dir"), base.join("top.txt"), base.join("missing")]);
+        let outside = std::env::temp_dir().join(format!("rdspan-clip-out-{}", std::process::id()));
+        fs::write(&outside, b"secret").unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("dir/link.txt")).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("toplink")).unwrap();
+        let list = expand_local_paths(&[
+            base.join("dir"),
+            base.join("top.txt"),
+            base.join("missing"),
+            base.join("toplink"),
+        ]);
+        assert!(!list.truncated);
+        assert_eq!(list.roots.len(), 2);
+        assert!(list.allows(&base.join("dir/a.txt")));
+        assert!(!list.allows(&outside), "outside file must not be served");
+        assert!(
+            !list.allows(&base.join("dir/link.txt")),
+            "symlink to outside rejected"
+        );
+        let _ = fs::remove_file(&outside);
+        let files = list.files;
         let names: Vec<(String, String, bool, u64)> = files
             .iter()
             .map(|f| (f.rel_dir.join("\\"), f.name.clone(), f.is_dir, f.size))

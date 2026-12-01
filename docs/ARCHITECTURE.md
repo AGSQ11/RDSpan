@@ -38,32 +38,32 @@ UnboundedReceiver<EngineEvent> (engine to UI), drained on the GTK main loop.
 | `data/` | `.desktop` file and shared-mime-info for `.rdp` |
 
 Cargo features: `keyring` (default), `h264` (openh264 via libloading), `h264-bundled`
-(openh264 built from source, needs NASM), `gateway-smartcard`, `usb`, `smartcard` (pcsc dependency).
+(openh264 built from source, needs NASM), `gateway-smartcard`, `usb`, `smartcard` (PC/SC smart card redirection).
 
 ## Feature parity matrix
 
 | mstsc option / feature | Status |
 |---|---|
-| General: computer, user name, domain, save/open/save-as .rdp | Planned |
-| Saved credentials, prompt for credentials | Planned |
+| General: computer, user name, domain, save/open/save-as .rdp | Done (dialog + `rdpfile`) |
+| Saved credentials, prompt for credentials | Done (`dialog` lookup/store off-thread, `credentials_dialog`, engine CredentialsRequest uses the same dialog) |
 | NLA (CredSSP NTLM/Kerberos), TLS, certificate trust prompt | Planned |
-| Display: size slider, full screen, colour depth, connection bar | Planned |
+| Display: size slider, full screen, colour depth, connection bar | Done in the dialog and `session/` (Ctrl+Alt+Break toggles full screen); pin state is kept in memory across reconnects |
 | Dynamic resolution (displaycontrol), smart sizing | Planned |
 | Multi-monitor, span, selected monitors | Planned |
 | Local resources: remote audio playback | Done (engine/audio.rs): RDPSND static + AUDIO_PLAYBACK(_LOSSY)_DVC via cpal, quality mode sent. Limits: no AAC on Linux, PCM/ADPCM/G.711/Opus only; "play on remote computer" is sent as NOAUDIOPLAYBACK (connector lacks REMOTECONSOLEAUDIO) |
 | Local resources: microphone (rdpeai) | Done (engine/audio.rs): AUDIO_INPUT DVC with cpal capture; no input device answers Open with a failure HRESULT |
 | Keyboard (Windows key combinations, hook modes) | Planned |
-| Clipboard (text, images; files later) | Planned |
+| Clipboard (text, images; files later) | Done (`clipboard/`, attached per session when `redirect_clipboard`) |
 | Drive redirection | Done (engine/rdpdr.rs): `*` = real mounts + home, explicit list, hot-plug of /media, /run/media, /mnt mounts; one native backend per drive behind a dispatching `RdpdrBackend`; symlinks inside a share are not followed, `..` refused; xrdp end-to-end check pending (see test notes) |
 | Printer redirection (CUPS) | Done (engine/rdpdr.rs): `lpstat -e`/`-d`, one PostScript queue per CUPS destination (default marked), jobs via `lp -d`; nothing when cupsd is unreachable; no raw/other drivers |
-| Smart card redirection | Planned (needs our own PC/SC backend) |
+| Smart card redirection (MS-RDPESC, "Smart cards or Windows Hello for Business") | Implemented in `engine/scard.rs` behind feature `smartcard` (libpcsclite via the `pcsc` crate; needs `pcscd` at runtime, probed at connect time, no daemon means no device announced). All `SCARD_IOCTL_*` are answered; blocking calls (GetStatusChange, Transmit, Connect, transactions) run on worker threads and complete through `poll_deferred_messages`. Verified with an in-memory fake (real PDUs) and live against `pcscd` with zero readers (`tests/scard_live.rs`, `RDSPAN_TEST_PCSC=1`); never tried with a physical reader or a real Windows server. Out of scope: smart card **logon at connect time** (NLA with a certificate needs the connector's `Credentials::SmartCard` with an in-memory private key, which PC/SC cannot export); `LocateCards` by card name (no card database), reader/group administration calls (unsupported) |
 | Serial / COM ports | Not implemented: rdpdr offers `RdpdrPort`/`Rdpdr::with_port` PDUs only; the native crate has no Linux port handler (Windows only) |
 | Camera redirection | Planned (needs our own V4L2 backend) |
 | USB redirection (RDPEUSB) | Planned (feature `usb`, nusb) |
 | WebAuthn redirection | Planned |
 | Location redirection | Planned |
 | Experience: performance flags, connection type, bitmap cache, compression | Planned |
-| Auto-reconnect | Planned |
+| Auto-reconnect | Done (engine backoff; the Reconnect button in the disconnect dialog respawns an engine with the same settings, `connect.rs`) |
 | Advanced: server authentication level | Planned |
 | RD Gateway (HTTPS WebSocket/HTTP, RPC-over-HTTP) | Implemented in `engine/gateway.rs` (policy, strict TLS + trust prompt, KDC proxy via gateway); verified against an in-process mock only, no live gateway; smart card logon and the consent notice UI are missing |
 | KDC proxy | `kdcproxyname` and `rdgiskdcproxy` feed the CredSSP Kerberos config (untested live) |
@@ -83,7 +83,7 @@ Cargo features: `keyring` (default), `h264` (openh264 via libloading), `h264-bun
 - Official Cisco libopenh264 2.6.0/2.7.0 only (SHA-256 checked); see `engine/h264.rs` docs.
 - H.264 needs openh264: either dlopen of Cisco's binary (`h264`) or a bundled build
   (`h264-bundled`). ironrdp-egfx-native is Windows only.
-- Smart card: ironrdp-rdpdr-native has no Linux scard handler; we write a PC/SC backend (pcsc crate).
+- Smart card: ironrdp-rdpdr-native has no Linux scard handler; `engine/scard.rs` is our PC/SC backend (pcsc crate, `PcscApi` trait with real and fake implementations).
 - Camera: ironrdp-rdpecam-native is Windows only; we write a V4L2 backend against `CameraBackend`.
 - Serial ports: no backend.
 - RemoteApp: IronRDP has RAIL PDUs only; we write the client state machine.
