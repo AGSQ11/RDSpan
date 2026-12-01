@@ -152,7 +152,7 @@ struct Shared {
     info: RefCell<RailWindow>,
     local_frame: bool,
     /// Height of the local title bar, added to the content height for the window size.
-    chrome_h: i32,
+    chrome_h: Cell<i32>,
     /// Window pixels delivered by the graphics pipeline (preferred over the desktop).
     pixels: Pixels,
     press: RefCell<Option<Press>>,
@@ -187,6 +187,7 @@ pub struct RailWin {
 }
 
 impl RailWin {
+    #[allow(clippy::too_many_arguments)]
     /// Create (and show, unless hidden) the local window for `info`. `windows_server` is
     /// `true` when the server used HandshakeEx (a Windows server, which draws its own frames).
     pub fn new(
@@ -210,13 +211,9 @@ impl RailWin {
             .default_width(content.width().max(1))
             .default_height(content.height().max(1))
             .build();
-        // Square, shadowless client-side decorations: the X window then coincides with the
-        // content, so placement by coordinates is exact.
-        window.add_css_class(if local_frame {
-            "solid-csd"
-        } else {
-            "rail-bare"
-        });
+        // No border, padding or shadow around the content (the CSS class also covers the
+        // client-side title bar case): the drawing area then is the content.
+        window.add_css_class("rail-bare");
         let area = gtk::DrawingArea::new();
         area.set_hexpand(true);
         area.set_vexpand(true);
@@ -249,7 +246,7 @@ impl RailWin {
             commands: commands.clone(),
             info: RefCell::new(info.clone()),
             local_frame,
-            chrome_h,
+            chrome_h: Cell::new(chrome_h),
             pixels,
             press: RefCell::new(None),
             pointer: Cell::new((0.0, 0.0)),
@@ -610,18 +607,26 @@ impl RailWin {
         // Place on first map (the X window exists only now).
         {
             let sh = sh.clone();
+            let parts = self.weak_parts();
             self.window.connect_map(move |w| {
                 if sh.local_state.get() == RailShowState::Normal {
                     let (x, y, cw, ch) = sh.applied.get();
-                    place(w, sh.local_frame, sh.chrome_h, x, y, cw, ch);
+                    place(w, sh.local_frame, sh.chrome_h.get(), x, y, cw, ch);
                 }
-                // Window managers may place the window after mapping; assert once more.
-                let w = w.clone();
+                // Window managers may place the window after mapping; assert once more,
+                // with the title bar height measured from the real layout.
                 let sh = sh.clone();
+                let parts = parts.clone();
                 glib::timeout_add_local_once(Duration::from_millis(120), move || {
+                    let Some((w, area)) = parts.upgrade_parts() else {
+                        return;
+                    };
+                    if sh.local_frame && area.height() > 0 && w.height() > area.height() {
+                        sh.chrome_h.set(w.height() - area.height());
+                    }
                     if sh.local_state.get() == RailShowState::Normal {
                         let (x, y, cw, ch) = sh.applied.get();
-                        place(&w, sh.local_frame, sh.chrome_h, x, y, cw, ch);
+                        place(&w, sh.local_frame, sh.chrome_h.get(), x, y, cw, ch);
                     }
                 });
             });
@@ -730,7 +735,7 @@ impl RailWin {
                 place(
                     &self.window,
                     self.shared.local_frame,
-                    self.shared.chrome_h,
+                    self.shared.chrome_h.get(),
                     want.0,
                     want.1,
                     want.2,
