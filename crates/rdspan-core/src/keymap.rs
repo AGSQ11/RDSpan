@@ -207,11 +207,26 @@ pub fn pressless_release_tap(windows: bool, keycode: u32) -> Option<RdpKey> {
     }
 }
 
+/// Windows: whether `vk` is a key whose VK depends on NumLock or Shift (numpad keys and the
+/// navigation keys they turn into), the only keys whose VK can change between press and release.
+pub fn numlock_sensitive_vk(vk: u32) -> bool {
+    matches!(vk, 0x0C | 0x21..=0x28 | 0x2D | 0x2E | 0x60..=0x69 | 0x6E)
+}
+
 /// Windows only: a key's VK can change between press and release (numpad 7 pressed with
 /// NumLock on is `VK_NUMPAD7`, released after Shift went down it is `VK_HOME`). `held` is
-/// (keycode, scancode) of every key sent as pressed; returns the keycode of the one whose
-/// scancode equals `scancode`, ignoring the extended flag (the lowest keycode if several).
-pub fn held_alias(held: impl IntoIterator<Item = (u32, u16)>, scancode: u16) -> Option<u32> {
+/// (keycode, scancode) of every key sent as pressed; `release_vk` is the VK of the release.
+/// Returns the keycode of the held key whose scancode equals `scancode`, ignoring the extended
+/// flag (the lowest keycode if several), only when `release_vk` is NumLock-sensitive: left and
+/// right Ctrl (and Alt) share a scancode, and must not alias each other.
+pub fn held_alias(
+    held: impl IntoIterator<Item = (u32, u16)>,
+    release_vk: u32,
+    scancode: u16,
+) -> Option<u32> {
+    if !numlock_sensitive_vk(release_vk) {
+        return None;
+    }
     held.into_iter()
         .filter(|(_, s)| *s == scancode)
         .map(|(k, _)| k)
@@ -744,10 +759,33 @@ mod tests {
     #[test]
     fn held_alias_ignores_extended_and_picks_lowest() {
         // Numpad 7 (0x67) pressed; the release arrives as VK_HOME (0x24), scancode 0x47.
-        assert_eq!(held_alias([(0x67, 0x47), (0x10, 0x2A)], 0x47), Some(0x67));
-        assert_eq!(held_alias([(0x70, 0x47), (0x67, 0x47)], 0x47), Some(0x67));
-        assert_eq!(held_alias([(0x10, 0x2A)], 0x47), None);
-        assert_eq!(held_alias([], 0x47), None);
+        assert_eq!(
+            held_alias([(0x67, 0x47), (0x10, 0x2A)], 0x24, 0x47),
+            Some(0x67)
+        );
+        assert_eq!(
+            held_alias([(0x70, 0x47), (0x67, 0x47)], 0x24, 0x47),
+            Some(0x67)
+        );
+        assert_eq!(held_alias([(0x10, 0x2A)], 0x24, 0x47), None);
+        assert_eq!(held_alias([], 0x24, 0x47), None);
+    }
+
+    #[test]
+    fn held_alias_never_crosses_ctrl_or_alt() {
+        // Right Ctrl (0xA3) and right Alt (0xA5) held; left/generic releases must not match.
+        for vk in [0x11, 0xA2] {
+            assert_eq!(held_alias([(0xA3, 0x1D)], vk, 0x1D), None);
+        }
+        for vk in [0x12, 0xA4] {
+            assert_eq!(held_alias([(0xA5, 0x38)], vk, 0x38), None);
+        }
+        assert!(numlock_sensitive_vk(0x24));
+        assert!(numlock_sensitive_vk(0x67));
+        assert!(numlock_sensitive_vk(0x6E));
+        assert!(!numlock_sensitive_vk(0x11));
+        assert!(!numlock_sensitive_vk(0xA2));
+        assert!(!numlock_sensitive_vk(0x12));
     }
 
     #[test]

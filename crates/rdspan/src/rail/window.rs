@@ -475,15 +475,16 @@ impl RailWin {
                     if let Some(k) =
                         rdspan_core::keymap::pressless_release_tap(cfg!(windows), keycode)
                     {
-                        for pressed in [true, false] {
-                            send(
-                                &sh.commands,
-                                EngineCommand::Key {
-                                    scancode: k.scancode,
-                                    extended: k.extended,
-                                    pressed,
-                                },
-                            );
+                        let tap = [true, false].map(|pressed| EngineCommand::Key {
+                            scancode: k.scancode,
+                            extended: k.extended,
+                            pressed,
+                        });
+                        if crate::keytrace::enabled() {
+                            crate::keytrace::key("release", keyval, keycode, state, None, &tap);
+                        }
+                        for c in tap {
+                            send(&sh.commands, c);
                         }
                         return;
                     }
@@ -500,7 +501,8 @@ impl RailWin {
                             } => Some((*k, *scancode)),
                             _ => None,
                         });
-                        if let Some(k) = rdspan_core::keymap::held_alias(held, sc.scancode) {
+                        if let Some(k) = rdspan_core::keymap::held_alias(held, keycode, sc.scancode)
+                        {
                             pressed = keys.remove(&k);
                         }
                     }

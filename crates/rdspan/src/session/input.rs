@@ -228,7 +228,7 @@ impl KeyState {
             } => Some((*k, *s)),
             _ => None,
         });
-        let k = rdspan_core::keymap::held_alias(held, scancode)?;
+        let k = rdspan_core::keymap::held_alias(held, keycode, scancode)?;
         sent.remove(&k)
     }
 
@@ -624,15 +624,14 @@ fn install_keyboard(
                 // Windows delivers only the key-up for Print Screen.
                 if let Some(k) = rdspan_core::keymap::pressless_release_tap(cfg!(windows), keycode)
                 {
-                    for pressed in [true, false] {
-                        send(
-                            &cmds,
-                            EngineCommand::Key {
-                                scancode: k.scancode,
-                                extended: k.extended,
-                                pressed,
-                            },
-                        );
+                    let tap = [true, false].map(|pressed| EngineCommand::Key {
+                        scancode: k.scancode,
+                        extended: k.extended,
+                        pressed,
+                    });
+                    trace_key("release", keyval, keycode, state, None, &tap);
+                    for c in tap {
+                        send(&cmds, c);
                     }
                     return;
                 }
