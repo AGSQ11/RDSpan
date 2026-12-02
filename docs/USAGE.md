@@ -109,3 +109,4 @@ When the session ends or drops, a dialog offers **Reconnect**.
 - Black screen or corrupt picture: try `RDSPAN_EGFX=0` (classic bitmap path), then `RDSPAN_H264=0`.
 - Wrong time on the remote: check `timedatectl`, or set `RDSPAN_TIMEZONE`.
 - Logs: `RUST_LOG=debug rdspan ...`.
+- A key does not reach the remote (for example Ctrl+C): run `RDSPAN_KEY_TRACE=1 rdspan ... 2>trace.log` and read the key lines; the log contains everything you type, passwords included, so do not share it if you typed secrets.

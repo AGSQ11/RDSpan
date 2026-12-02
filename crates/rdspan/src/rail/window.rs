@@ -454,8 +454,12 @@ impl RailWin {
         key.set_propagation_phase(gtk::PropagationPhase::Capture);
         {
             let sh = sh.clone();
-            key.connect_key_pressed(move |_, keyval, keycode, _| {
-                if let Some(c) = key_command(keyval, keycode, true) {
+            key.connect_key_pressed(move |_, keyval, keycode, state| {
+                let cmd = key_command(keyval, keycode, true);
+                if crate::keytrace::enabled() {
+                    crate::keytrace::key("press", keyval, keycode, state, None, cmd.as_slice());
+                }
+                if let Some(c) = cmd {
                     sh.keys.borrow_mut().insert(keycode, c.clone());
                     send(&sh.commands, c);
                 }
@@ -464,8 +468,25 @@ impl RailWin {
         }
         {
             let sh = sh.clone();
-            key.connect_key_released(move |_, _, keycode, _| {
+            key.connect_key_released(move |_, keyval, keycode, state| {
                 let pressed = sh.keys.borrow_mut().remove(&keycode);
+                if crate::keytrace::enabled() {
+                    let r = match &pressed {
+                        Some(EngineCommand::Key {
+                            scancode, extended, ..
+                        }) => Some(EngineCommand::Key {
+                            scancode: *scancode,
+                            extended: *extended,
+                            pressed: false,
+                        }),
+                        Some(EngineCommand::Unicode { ch, .. }) => Some(EngineCommand::Unicode {
+                            ch: *ch,
+                            pressed: false,
+                        }),
+                        _ => None,
+                    };
+                    crate::keytrace::key("release", keyval, keycode, state, None, r.as_slice());
+                }
                 match pressed {
                     Some(EngineCommand::Key {
                         scancode, extended, ..
@@ -518,6 +539,10 @@ impl RailWin {
                     return;
                 }
                 let enabled = w.is_active();
+                if crate::keytrace::enabled() {
+                    let g = if enabled { "gained" } else { "lost" };
+                    crate::keytrace::note(&format!("focus {g}: RemoteApp window {}", sh.id));
+                }
                 rail(
                     &sh.commands,
                     RailCommand::Activate {
@@ -539,6 +564,11 @@ impl RailWin {
                 } else {
                     sh.keys.borrow_mut().clear();
                     sh.buttons.borrow_mut().clear();
+                    if crate::keytrace::enabled() {
+                        crate::keytrace::note(
+                            "sending ReleaseAllKeys (RemoteApp window lost focus)",
+                        );
+                    }
                     send(&sh.commands, EngineCommand::ReleaseAllKeys);
                 }
             });

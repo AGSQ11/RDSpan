@@ -1,0 +1,99 @@
+//! Opt-in key trace for diagnosing keyboard reports (`RDSPAN_KEY_TRACE=1`).
+//!
+//! Off by default: without the variable nothing here logs at any level, because a key trace
+//! reveals typed passwords. The variable is read once; every hot path call site guards with
+//! [`enabled`], a cached bool.
+
+use std::fmt::Debug;
+use std::sync::{Once, OnceLock};
+
+use gtk4::gdk;
+use gtk4::prelude::*;
+use rdspan_core::engine::EngineCommand;
+
+/// Tracing target of every key trace line (enabled explicitly in the log filter).
+pub const TARGET: &str = "rdspan_key_trace";
+
+const WARNING: &str = "RDSPAN_KEY_TRACE is on: every key you type is written to the log, \
+including passwords. Do not share the log if you typed secrets.";
+
+fn parse_flag(v: Option<&str>) -> bool {
+    v == Some("1")
+}
+
+/// Whether the key trace is on. The environment is read on the first call only.
+#[inline]
+pub fn enabled() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_flag(std::env::var("RDSPAN_KEY_TRACE").ok().as_deref()))
+}
+
+/// Call once at startup, before the log filter is built: reads the variable and prints the
+/// one-time warning.
+pub fn init() {
+    if enabled() {
+        tracing::warn!(target: "rdspan_key_trace", "{WARNING}");
+    }
+}
+
+/// One line with the GDK backend, the detected keyboard layout and the shortcut inhibit
+/// state. Needs an initialised GTK; only the first call logs.
+pub fn startup_line() {
+    static ONCE: Once = Once::new();
+    if !enabled() {
+        return;
+    }
+    ONCE.call_once(|| {
+        let backend = match gdk::Display::default() {
+            Some(d) => match d.type_().name() {
+                "GdkX11Display" => "X11",
+                "GdkWaylandDisplay" => "Wayland",
+                other => other,
+            }
+            .to_string(),
+            None => "none".into(),
+        };
+        let klid = rdspan_core::keymap::detect_keyboard_layout();
+        tracing::info!(
+            target: "rdspan_key_trace",
+            "startup: gdk_backend={backend} keyboard_layout_klid={klid:#010x} \
+             shortcut_inhibit=per window (logged when it changes)"
+        );
+    });
+}
+
+/// One key event. `claimed` is the local shortcut that took the key, if any; `cmds` are the
+/// engine commands produced.
+pub fn key(
+    dir: &str,
+    keyval: gdk::Key,
+    keycode: u32,
+    state: gdk::ModifierType,
+    claimed: Option<&dyn Debug>,
+    cmds: &[EngineCommand],
+) {
+    let name = keyval.name();
+    tracing::info!(
+        target: "rdspan_key_trace",
+        "key {dir}: keyval={} keycode={keycode} state={state:?} local_shortcut={claimed:?} cmd={cmds:?}",
+        name.as_deref().unwrap_or("?"),
+    );
+}
+
+/// A free-form trace line (focus, ReleaseAllKeys, inhibit state).
+pub fn note(msg: &str) {
+    tracing::info!(target: "rdspan_key_trace", "{msg}");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_flag;
+
+    #[test]
+    fn only_one_turns_it_on() {
+        assert!(parse_flag(Some("1")));
+        for v in [None, Some(""), Some("0"), Some("true"), Some("yes")] {
+            assert!(!parse_flag(v));
+        }
+    }
+}

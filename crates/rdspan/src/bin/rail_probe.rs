@@ -10,6 +10,9 @@
 //! Run under `xvfb-run`; it exits after `--seconds`.
 
 #[allow(dead_code)]
+#[path = "../keytrace.rs"]
+mod keytrace;
+#[allow(dead_code)]
 #[path = "../rail/mod.rs"]
 mod rail;
 

@@ -305,6 +305,7 @@ Paths follow `XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_CACHE_HOME`.
 | `RDSPAN_OPENH264_PATH` | Path of Cisco's `libopenh264` |
 | `RDSPAN_KEYBOARD_LAYOUT` | Keyboard layout to announce to the server |
 | `RDSPAN_TIMEZONE` | IANA time zone to announce instead of the system zone (for example `America/New_York`) |
+| `RDSPAN_KEY_TRACE=1` | Diagnose keyboard problems: log one line per key event (key name, keycode, modifiers, local shortcut, command sent) at `info` level to stderr. **Every key you type is logged, including passwords; do not share the log if you typed secrets.** Off by default; nothing is logged about keys without it |
 | `RDSPAN_ALLOW_ROOT_SHARE=1` | Allow sharing `/` as a drive |
 | `RDSPAN_USB` | Extra USB redirection rules (feature `usb`) |
 | `RDSPAN_PCSCD`, `RDSPAN_PCSCD_ARGS` | Test only: `pcscd` binary and arguments for the live smart card test |

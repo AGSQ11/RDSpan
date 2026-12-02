@@ -495,15 +495,26 @@ fn install_keyboard(
         let toggle = cfg.toggle_fullscreen.clone();
         let shot = cfg.screenshot.clone();
         key.connect_key_pressed(move |_, keyval, keycode, state| {
-            if let Some(sc) = local_shortcut(keyval, keycode, state) {
+            let shortcut = local_shortcut(keyval, keycode, state);
+            if let Some(sc) = shortcut {
                 // `false` for an auto-repeat of a key whose press was already consumed.
                 let first = ks.consumed.borrow_mut().insert(keycode);
                 match sc {
                     LocalShortcut::ToggleFullscreen => toggle(),
                     LocalShortcut::CtrlAltDel => {
-                        for c in ctrl_alt_del_commands(ks.held(0x1D), ks.held(0x38)) {
+                        let cs = ctrl_alt_del_commands(ks.held(0x1D), ks.held(0x38));
+                        trace_key(
+                            "press",
+                            keyval,
+                            keycode,
+                            state,
+                            shortcut.as_ref().map(|s| s as _),
+                            &cs,
+                        );
+                        for c in cs {
                             send(&cmds, c);
                         }
+                        return glib::Propagation::Stop;
                     }
                     LocalShortcut::ScreenshotDesktop if first => shot(ShotKind::Desktop),
                     LocalShortcut::ScreenshotWindow if first => shot(ShotKind::Viewport),
@@ -515,14 +526,36 @@ fn install_keyboard(
                             Vec::new()
                         };
                         let shift = ks.held(0x2A) || ks.held(0x36);
-                        for c in alt_equivalent_commands(k, &alt_up, shift) {
+                        let cs = alt_equivalent_commands(k, &alt_up, shift);
+                        trace_key(
+                            "press",
+                            keyval,
+                            keycode,
+                            state,
+                            shortcut.as_ref().map(|s| s as _),
+                            &cs,
+                        );
+                        for c in cs {
                             send(&cmds, c);
                         }
+                        return glib::Propagation::Stop;
                     }
                 }
+                trace_key(
+                    "press",
+                    keyval,
+                    keycode,
+                    state,
+                    shortcut.as_ref().map(|s| s as _),
+                    &[],
+                );
                 return glib::Propagation::Stop;
             }
-            if let Some(c) = key_command(keyval, keycode, true) {
+            let cmd = key_command(keyval, keycode, true);
+            if crate::keytrace::enabled() {
+                trace_key("press", keyval, keycode, state, None, cmd.as_slice());
+            }
+            if let Some(c) = cmd {
                 ks.sent.borrow_mut().insert(keycode, c.clone());
                 send(&cmds, c);
             }
@@ -532,8 +565,16 @@ fn install_keyboard(
     {
         let ks = state_rc.clone();
         let shot = cfg.screenshot.clone();
-        key.connect_key_released(move |_, _keyval, keycode, state| {
+        key.connect_key_released(move |_, keyval, keycode, state| {
             if ks.consumed.borrow_mut().remove(&keycode) {
+                trace_key(
+                    "release",
+                    keyval,
+                    keycode,
+                    state,
+                    Some(&"consumed press" as &dyn std::fmt::Debug),
+                    &[],
+                );
                 return;
             }
             let chord = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
@@ -543,6 +584,10 @@ fn install_keyboard(
                 ks.chord_released.set(Some(Instant::now()));
             }
             let pressed = ks.sent.borrow_mut().remove(&keycode);
+            if crate::keytrace::enabled() {
+                let r = pressed.as_ref().and_then(release_of);
+                trace_key("release", keyval, keycode, state, None, r.as_slice());
+            }
             match pressed {
                 // Release exactly what the press sent (the keyval may differ on release).
                 Some(c) => {
@@ -569,6 +614,20 @@ fn install_keyboard(
         });
     }
     window.add_controller(key);
+}
+
+/// Key trace line (only when `RDSPAN_KEY_TRACE=1`).
+fn trace_key(
+    dir: &str,
+    keyval: gdk::Key,
+    keycode: u32,
+    state: gdk::ModifierType,
+    claimed: Option<&dyn std::fmt::Debug>,
+    cmds: &[EngineCommand],
+) {
+    if crate::keytrace::enabled() {
+        crate::keytrace::key(dir, keyval, keycode, state, claimed, cmds);
+    }
 }
 
 fn lock_state(display: &gdk::Display) -> (bool, bool, bool) {
@@ -612,6 +671,12 @@ impl Inhibitor {
             toplevel.restore_system_shortcuts();
         }
         self.inhibited.set(want);
+        if crate::keytrace::enabled() {
+            crate::keytrace::note(&format!(
+                "shortcut inhibit: requested={want} granted={}",
+                toplevel.is_shortcuts_inhibited()
+            ));
+        }
     }
 }
 
@@ -630,6 +695,10 @@ fn install_focus(
     {
         let inhibitor = inhibitor.clone();
         window.connect_is_active_notify(move |w| {
+            if crate::keytrace::enabled() {
+                let g = if w.is_active() { "gained" } else { "lost" };
+                crate::keytrace::note(&format!("focus {g}: session window"));
+            }
             if w.is_active() {
                 if !focus.active.replace(true) {
                     let (scroll, num, caps) = lock_state(&WidgetExt::display(w));
@@ -649,6 +718,11 @@ fn install_focus(
                     if !focus.any_active() && focus.active.replace(false) {
                         ks.consumed.borrow_mut().clear();
                         ks.sent.borrow_mut().clear();
+                        if crate::keytrace::enabled() {
+                            crate::keytrace::note(
+                                "sending ReleaseAllKeys (focus left the session)",
+                            );
+                        }
                         send(&cmds, EngineCommand::ReleaseAllKeys);
                     }
                 });
