@@ -11,6 +11,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use rdspan_core::engine::{EngineCommand, MouseButton};
+use rdspan_core::keymap::{HwKeys, NATIVE_HW_KEYS};
 use rdspan_core::settings::KeyboardHook;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -59,23 +60,37 @@ pub enum LocalShortcut {
     AltEquivalent(AltKey),
 }
 
-fn alt_key(keyval: gdk::Key, keycode: u32) -> Option<AltKey> {
-    if keyval == gdk::Key::Page_Up || keyval == gdk::Key::KP_Page_Up || keycode == 112 {
+fn alt_key(keys: &HwKeys, keyval: gdk::Key, keycode: u32) -> Option<AltKey> {
+    if keyval == gdk::Key::Page_Up || keyval == gdk::Key::KP_Page_Up || keycode == keys.page_up {
         Some(AltKey::PageUp)
-    } else if keyval == gdk::Key::Page_Down || keyval == gdk::Key::KP_Page_Down || keycode == 117 {
+    } else if keyval == gdk::Key::Page_Down
+        || keyval == gdk::Key::KP_Page_Down
+        || keycode == keys.page_down
+    {
         Some(AltKey::PageDown)
-    } else if keyval == gdk::Key::Insert || keyval == gdk::Key::KP_Insert || keycode == 118 {
+    } else if keyval == gdk::Key::Insert || keyval == gdk::Key::KP_Insert || keycode == keys.insert
+    {
         Some(AltKey::Insert)
-    } else if keyval == gdk::Key::Home || keyval == gdk::Key::KP_Home || keycode == 110 {
+    } else if keyval == gdk::Key::Home || keyval == gdk::Key::KP_Home || keycode == keys.home {
         Some(AltKey::Home)
     } else {
         None
     }
 }
 
-/// Classify a key press as a local shortcut. `keycode` is the GDK hardware keycode
-/// (evdev + 8), checked in addition to the keyval so it works on any layout.
+/// Classify a key press as a local shortcut. `keycode` is the GDK hardware keycode (evdev + 8
+/// on X11 and Wayland, the Windows virtual-key code on Windows), checked in addition to the
+/// keyval so it works on any layout.
 pub fn local_shortcut(
+    keyval: gdk::Key,
+    keycode: u32,
+    state: gdk::ModifierType,
+) -> Option<LocalShortcut> {
+    local_shortcut_for(&NATIVE_HW_KEYS, keyval, keycode, state)
+}
+
+fn local_shortcut_for(
+    keys: &HwKeys,
     keyval: gdk::Key,
     keycode: u32,
     state: gdk::ModifierType,
@@ -83,18 +98,18 @@ pub fn local_shortcut(
     let alt = state.contains(gdk::ModifierType::ALT_MASK);
     let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
     if alt && !ctrl {
-        return alt_key(keyval, keycode).map(LocalShortcut::AltEquivalent);
+        return alt_key(keys, keyval, keycode).map(LocalShortcut::AltEquivalent);
     }
     if !(alt && ctrl) {
         return None;
     }
-    if keyval == gdk::Key::Pause || keyval == gdk::Key::Break || keycode == 127 {
+    if keyval == gdk::Key::Pause || keyval == gdk::Key::Break || keycode == keys.pause {
         Some(LocalShortcut::ToggleFullscreen)
-    } else if keyval == gdk::Key::End || keyval == gdk::Key::KP_End || keycode == 115 {
+    } else if keyval == gdk::Key::End || keyval == gdk::Key::KP_End || keycode == keys.end {
         Some(LocalShortcut::CtrlAltDel)
-    } else if keyval == gdk::Key::KP_Add || keycode == 86 {
+    } else if keyval == gdk::Key::KP_Add || keycode == keys.kp_add {
         Some(LocalShortcut::ScreenshotDesktop)
-    } else if keyval == gdk::Key::KP_Subtract || keycode == 82 {
+    } else if keyval == gdk::Key::KP_Subtract || keycode == keys.kp_subtract {
         Some(LocalShortcut::ScreenshotWindow)
     } else {
         None
@@ -580,7 +595,7 @@ fn install_keyboard(
             let chord = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
             // On X11 the modifiers may be released before the numpad key's own release
             // arrives, so remember when a Ctrl or Alt was released out of the chord.
-            if matches!(keycode, 37 | 105 | 64 | 108) && state.contains(chord) {
+            if NATIVE_HW_KEYS.ctrl_alt.contains(&keycode) && state.contains(chord) {
                 ks.chord_released.set(Some(Instant::now()));
             }
             let pressed = ks.sent.borrow_mut().remove(&keycode);
@@ -603,10 +618,10 @@ fn install_keyboard(
                         .is_some_and(|t| t.elapsed() < CHORD_GRACE) =>
                 {
                     ks.chord_released.set(None);
-                    match keycode {
-                        86 => shot(ShotKind::Desktop),
-                        82 => shot(ShotKind::Viewport),
-                        _ => {}
+                    if keycode == NATIVE_HW_KEYS.kp_add {
+                        shot(ShotKind::Desktop);
+                    } else if keycode == NATIVE_HW_KEYS.kp_subtract {
+                        shot(ShotKind::Viewport);
                     }
                 }
                 None => {}
@@ -1113,6 +1128,26 @@ mod tests {
             None
         );
         assert_eq!(local_shortcut(gdk::Key::a, 38, ca), None);
+    }
+
+    #[test]
+    fn local_shortcuts_with_windows_virtual_keys() {
+        use rdspan_core::keymap::WIN32_HW_KEYS as W;
+        let ca = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+        let alt = gdk::ModifierType::ALT_MASK;
+        let ls = |kv, kc, st| local_shortcut_for(&W, kv, kc, st);
+        assert_eq!(ls(gdk::Key::End, 0x23, ca), Some(LocalShortcut::CtrlAltDel));
+        assert_eq!(
+            ls(gdk::Key::Page_Up, 0x21, alt),
+            Some(LocalShortcut::AltEquivalent(AltKey::PageUp))
+        );
+        // The X11 codes are VK_F4 (115), VK_F1 (112), 'V' (86) and 'R' (82) on Windows: these
+        // must not trigger shortcuts.
+        assert_eq!(ls(gdk::Key::F4, 0x73, ca), None);
+        assert_eq!(ls(gdk::Key::F1, 0x70, alt), None);
+        assert_eq!(ls(gdk::Key::v, 0x56, ca), None);
+        assert_eq!(ls(gdk::Key::r, 0x52, ca), None);
+        assert_eq!(ls(gdk::Key::F16, 0x7F, ca), None);
     }
 
     #[test]

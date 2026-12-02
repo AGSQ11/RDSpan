@@ -17,6 +17,14 @@ pub const TARGET: &str = "rdspan_key_trace";
 const WARNING: &str = "RDSPAN_KEY_TRACE is on: every key you type is written to the log, \
 including passwords. Do not share the log if you typed secrets.";
 
+/// What `keycode` in the trace lines is: the Windows virtual-key code on Windows, the X11
+/// keycode (evdev + 8) elsewhere.
+const KEYCODE_KIND: &str = if cfg!(windows) {
+    "windows virtual-key code"
+} else {
+    "x11 keycode (evdev+8)"
+};
+
 fn parse_flag(v: Option<&str>) -> bool {
     v == Some("1")
 }
@@ -48,6 +56,7 @@ pub fn startup_line() {
             Some(d) => match d.type_().name() {
                 "GdkX11Display" => "X11",
                 "GdkWaylandDisplay" => "Wayland",
+                "GdkWin32Display" => "Win32",
                 other => other,
             }
             .to_string(),
@@ -56,7 +65,8 @@ pub fn startup_line() {
         let klid = rdspan_core::keymap::detect_keyboard_layout();
         tracing::info!(
             target: "rdspan_key_trace",
-            "startup: gdk_backend={backend} keyboard_layout_klid={klid:#010x} \
+            "startup: gdk_backend={backend} keycode_is={KEYCODE_KIND} \
+             keyboard_layout_klid={klid:#010x} \
              shortcut_inhibit=per window (logged when it changes)"
         );
     });

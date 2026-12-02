@@ -4,6 +4,11 @@ All notable changes to RDSpan are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Keyboard on Windows: GDK reports the Windows virtual-key code there, but it was read as an X11 keycode, so Ctrl typed "8", B did nothing and Backspace did nothing. Virtual-key codes now map to RDP scancodes (left and right Ctrl, Shift, Alt, Windows keys, navigation and numpad keys from a fixed table; letters, digits and punctuation through `MapVirtualKeyW` so non-US layouts send the physical key). The mstsc local shortcuts compare virtual-key codes on Windows, so Ctrl+Alt+F4, Alt+F1 or Ctrl+Alt+V no longer trigger them. The key trace names the keycode kind.
+
 ## [1.1.0] - 2026-12-01
 
 ### Added
