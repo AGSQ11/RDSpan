@@ -469,7 +469,42 @@ impl RailWin {
         {
             let sh = sh.clone();
             key.connect_key_released(move |_, keyval, keycode, state| {
-                let pressed = sh.keys.borrow_mut().remove(&keycode);
+                let mut pressed = sh.keys.borrow_mut().remove(&keycode);
+                if pressed.is_none() {
+                    // Windows delivers only the key-up for Print Screen.
+                    if let Some(k) =
+                        rdspan_core::keymap::pressless_release_tap(cfg!(windows), keycode)
+                    {
+                        for pressed in [true, false] {
+                            send(
+                                &sh.commands,
+                                EngineCommand::Key {
+                                    scancode: k.scancode,
+                                    extended: k.extended,
+                                    pressed,
+                                },
+                            );
+                        }
+                        return;
+                    }
+                    // Windows: the VK may differ from the press (NumLock, Shift).
+                    if cfg!(windows)
+                        && let Some(sc) = rdspan_core::keymap::gdk_keycode_to_rdp(keycode)
+                    {
+                        let mut keys = sh.keys.borrow_mut();
+                        let held = keys.iter().filter_map(|(k, c)| match c {
+                            EngineCommand::Key {
+                                scancode,
+                                pressed: true,
+                                ..
+                            } => Some((*k, *scancode)),
+                            _ => None,
+                        });
+                        if let Some(k) = rdspan_core::keymap::held_alias(held, sc.scancode) {
+                            pressed = keys.remove(&k);
+                        }
+                    }
+                }
                 if crate::keytrace::enabled() {
                     let r = match &pressed {
                         Some(EngineCommand::Key {

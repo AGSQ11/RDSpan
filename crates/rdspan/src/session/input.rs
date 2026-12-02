@@ -103,7 +103,11 @@ fn local_shortcut_for(
     if !(alt && ctrl) {
         return None;
     }
-    if keyval == gdk::Key::Pause || keyval == gdk::Key::Break || keycode == keys.pause {
+    if keyval == gdk::Key::Pause
+        || keyval == gdk::Key::Break
+        || keycode == keys.pause
+        || keycode == keys.pause_alt
+    {
         Some(LocalShortcut::ToggleFullscreen)
     } else if keyval == gdk::Key::End || keyval == gdk::Key::KP_End || keycode == keys.end {
         Some(LocalShortcut::CtrlAltDel)
@@ -209,6 +213,23 @@ impl KeyState {
             .filter_map(|k| sent.remove(k))
             .filter_map(|c| release_of(&c))
             .collect()
+    }
+
+    /// Windows: the held key whose scancode equals the one `keycode` maps to, removed and
+    /// returned (the VK changed between press and release).
+    fn take_alias(&self, keycode: u32) -> Option<EngineCommand> {
+        let scancode = rdspan_core::keymap::gdk_keycode_to_rdp(keycode)?.scancode;
+        let mut sent = self.sent.borrow_mut();
+        let held = sent.iter().filter_map(|(k, c)| match c {
+            EngineCommand::Key {
+                scancode: s,
+                pressed: true,
+                ..
+            } => Some((*k, *s)),
+            _ => None,
+        });
+        let k = rdspan_core::keymap::held_alias(held, scancode)?;
+        sent.remove(&k)
     }
 
     fn held(&self, scancode: u16) -> bool {
@@ -598,7 +619,28 @@ fn install_keyboard(
             if NATIVE_HW_KEYS.ctrl_alt.contains(&keycode) && state.contains(chord) {
                 ks.chord_released.set(Some(Instant::now()));
             }
-            let pressed = ks.sent.borrow_mut().remove(&keycode);
+            let mut pressed = ks.sent.borrow_mut().remove(&keycode);
+            if pressed.is_none() {
+                // Windows delivers only the key-up for Print Screen.
+                if let Some(k) = rdspan_core::keymap::pressless_release_tap(cfg!(windows), keycode)
+                {
+                    for pressed in [true, false] {
+                        send(
+                            &cmds,
+                            EngineCommand::Key {
+                                scancode: k.scancode,
+                                extended: k.extended,
+                                pressed,
+                            },
+                        );
+                    }
+                    return;
+                }
+                // Windows: the VK may differ from the press (NumLock, Shift).
+                if cfg!(windows) {
+                    pressed = ks.take_alias(keycode);
+                }
+            }
             if crate::keytrace::enabled() {
                 let r = pressed.as_ref().and_then(release_of);
                 trace_key("release", keyval, keycode, state, None, r.as_slice());
@@ -1137,6 +1179,15 @@ mod tests {
         let alt = gdk::ModifierType::ALT_MASK;
         let ls = |kv, kc, st| local_shortcut_for(&W, kv, kc, st);
         assert_eq!(ls(gdk::Key::End, 0x23, ca), Some(LocalShortcut::CtrlAltDel));
+        // Ctrl+Pause arrives as VK_CANCEL (keyval Cancel).
+        assert_eq!(
+            ls(gdk::Key::Cancel, 0x03, ca),
+            Some(LocalShortcut::ToggleFullscreen)
+        );
+        assert_eq!(
+            ls(gdk::Key::Pause, 0x13, ca),
+            Some(LocalShortcut::ToggleFullscreen)
+        );
         assert_eq!(
             ls(gdk::Key::Page_Up, 0x21, alt),
             Some(LocalShortcut::AltEquivalent(AltKey::PageUp))
