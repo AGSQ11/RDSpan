@@ -1,11 +1,12 @@
 //! "Enter your credentials" dialog, awaitable from async code.
 
 use std::cell::RefCell;
+use std::path::Path;
 use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
-use rdspan_core::credentials::{StoreKind, default_store};
+use rdspan_core::credentials::{FileCredentialStore, StoreKind, default_store};
 use rdspan_core::settings::Credentials;
 
 use crate::dialog::mapping::split_user;
@@ -16,13 +17,26 @@ thread_local! {
 }
 
 /// Text under "Remember me" for the backend that will hold the password.
-pub fn store_label(kind: StoreKind) -> &'static str {
+pub fn store_label(kind: StoreKind) -> String {
+    let path = FileCredentialStore::at_default_path().map(|s| s.path().to_path_buf());
+    store_label_for(kind, path.as_deref())
+}
+
+/// [`store_label`] with the credentials file location given (the real one
+/// from `FileCredentialStore::at_default_path`: `~/.config/rdspan` on Linux,
+/// under `%APPDATA%` on Windows).
+fn store_label_for(kind: StoreKind, file: Option<&Path>) -> String {
     match kind {
-        StoreKind::SecretService => "Stored in the system keyring",
-        StoreKind::File => {
-            "Stored base64-obfuscated in ~/.config/rdspan/credentials.json (no keyring found)"
-        }
-        StoreKind::Unavailable => "Password storage unavailable on this system",
+        StoreKind::SecretService => "Stored in the system keyring".into(),
+        StoreKind::File => match file {
+            Some(p) => format!(
+                "Stored base64-obfuscated in {} (no keyring found)",
+                p.display()
+            ),
+            None => "Stored base64-obfuscated in a file in the config directory (no keyring found)"
+                .into(),
+        },
+        StoreKind::Unavailable => "Password storage unavailable on this system".into(),
     }
 }
 
@@ -118,7 +132,7 @@ pub async fn prompt_titled(
     vbox.append(&store_note);
     gtk::glib::spawn_future_local(async move {
         let kind = store_kind().await;
-        store_note.set_text(store_label(kind));
+        store_note.set_text(&store_label(kind));
     });
 
     let buttons = gtk::Box::new(gtk::Orientation::Horizontal, 6);
@@ -182,4 +196,26 @@ pub async fn prompt_titled(
     }
     drop(tx);
     rx.await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_label_shows_the_real_path() {
+        let unix = Path::new("/home/u/.config/rdspan/credentials.json");
+        assert!(
+            store_label_for(StoreKind::File, Some(unix))
+                .contains("/home/u/.config/rdspan/credentials.json")
+        );
+        let win = Path::new(r"C:\Users\u\AppData\Roaming\rdspan\credentials.json");
+        let t = store_label_for(StoreKind::File, Some(win));
+        assert!(t.contains("AppData") && !t.contains("~/.config"));
+        assert!(!store_label_for(StoreKind::File, None).contains("~/.config"));
+        assert_eq!(
+            store_label_for(StoreKind::SecretService, Some(unix)),
+            "Stored in the system keyring"
+        );
+    }
 }

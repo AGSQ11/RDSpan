@@ -2,13 +2,13 @@
 # Retakes every screenshot in screenshots/ from the real application.
 #
 # What it does
-#   * Xvfb :97 (1920x1200x24) with openbox (no decoration for RDSpan windows, so a
+#   * Xvfb (default :97, 1920x1200x24) with openbox (no decoration for RDSpan windows, so a
 #     capture is exactly the GTK window; dialogs are centred like on a desktop) and a
-#     second Xvfb :98 (1280x800) for the full screen shot.
+#     second Xvfb (:98, 1280x800) for the full screen shot.
 #   * A private HOME/XDG_* tree (nothing of yours leaks in): Inter 10 as GTK font,
 #     slight hinting, no sub-pixel colour, a pre-seeded recent-computers list, and a
 #     gtk.css that only hides the keyboard focus ring on buttons and combos.
-#   * A "remote desktop": its own Xvfb :96 (1280x800) with openbox (Breeze-ob), a
+#   * A "remote desktop": its own Xvfb (:96, 1280x800) with openbox (Breeze-ob), a
 #     gradient wallpaper and two xterms, shared by `freerdp-shadow-cli3` on port 3389
 #     (NLA, SAM file). The client runs in a private mount namespace
 #     (`unshare -m`) where a bind-mounted /etc/hosts maps srv-app01.corp.example to
@@ -32,6 +32,10 @@
 #          winpr-hash3 -u shadowtest -p 'ShadowTest123!' -f sam > ~/.cache/rdspan-shots/sam
 #        (one line, user:domain:LMhash:NThash:::). The script stops with this hint when the
 #        file or freerdp-shadow-cli3 is missing.
+# Display numbers: DISPLAY_BASE (default 96) is the remote desktop, +1 the client, +2 the
+#        full screen client. The script only stops processes it started itself and only
+#        removes the lock of a display whose lock-file PID is no longer running; if a
+#        display is in use it stops and asks you to set another DISPLAY_BASE.
 # Usage: scripts/screenshots.sh [outdir]      (default: <repo>/screenshots)
 #        ONLY=sessions scripts/screenshots.sh  retakes only the session shots
 set -u
@@ -57,9 +61,11 @@ done
 }
 WORK=$(mktemp -d /tmp/rdspan-shots.XXXXXX)
 mkdir -p "$OUT"
-MAIN=:97 FULL=:98 REMOTE=:96
+BASE=${DISPLAY_BASE:-96}
+case $BASE in ''|*[!0-9]*) echo "DISPLAY_BASE must be a number"; exit 1;; esac
+REMOTE=:$BASE MAIN=:$((BASE + 1)) FULL=:$((BASE + 2))
 SIZE_MAIN=1920x1200 SIZE_FULL=1280x800
-PIDS=()
+PIDS=() CLIENT_PID='' SHADOW_PID=''
 cleanup() {
   local rc=$?
   if [ $rc -ne 0 ]; then # keep the evidence visible: the logs go with $WORK
@@ -67,7 +73,10 @@ cleanup() {
       [ -s "$WORK/$l.log" ] && { echo "--- last lines of the $l log ($WORK/$l.log) ---"; tail -n 20 "$WORK/$l.log"; }
     done
   fi
-  pkill -f "rdspan-shots-client" 2>/dev/null; kill "${PIDS[@]}" 2>/dev/null; pkill -f "freerdp-shadow-cli3 /port:3389" 2>/dev/null; rm -rf "$WORK"
+  # only processes this script started: the client, the shadow server, Xvfb and openbox
+  kill $CLIENT_PID $SHADOW_PID "${PIDS[@]}" 2>/dev/null
+  wait $CLIENT_PID "${PIDS[@]}" 2>/dev/null
+  rm -rf "$WORK"
   return $rc
 }
 trap cleanup EXIT
@@ -92,20 +101,20 @@ EOF
 
 # ---- X servers ------------------------------------------------------------------------
 start_x() { # display size
-  local n=${1#:} i
-  # Stop our own earlier server on this display and wait until it has exited: its shutdown
-  # removes the lock and socket, which must not happen after the new server created them.
-  pkill -u "$(id -u)" -f "Xvfb $1 " 2>/dev/null
-  for i in $(seq 20); do pgrep -f "Xvfb $1 " >/dev/null || break; sleep 0.25; done
-  if pgrep -f "Xvfb $1 " >/dev/null; then
-    pkill -9 -u "$(id -u)" -f "Xvfb $1 " 2>/dev/null; sleep 0.5
+  local n=${1#:}
+  # A lock whose PID is gone is stale (remove it); a live one belongs to someone else.
+  local lock=/tmp/.X${n}-lock sock=/tmp/.X11-unix/X${n} pid
+  if [ -e "$lock" ]; then
+    pid=$(tr -d ' \n' < "$lock" 2>/dev/null)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      echo "display $1 is in use (X server PID $pid); set DISPLAY_BASE to another number"; exit 1
+    fi
+    rm -f "$lock" "$sock"
+  elif [ -e "$sock" ]; then
+    echo "display $1 has a socket but no lock file; set DISPLAY_BASE to another number"; exit 1
   fi
-  if pgrep -f "Xvfb $1 " >/dev/null; then
-    echo "display $1 is in use by an Xvfb that is not yours; free it or edit MAIN/FULL/REMOTE"; exit 1
-  fi
-  rm -f "/tmp/.X${n}-lock" "/tmp/.X11-unix/X${n}"
   Xvfb "$1" -screen 0 "${2}x24" -nolisten tcp -noreset >/dev/null 2>&1 & PIDS+=($!)
-  for i in $(seq 40); do [ -S "/tmp/.X11-unix/X${n}" ] && return 0; sleep 0.25; done
+  for _ in $(seq 40); do [ -S "/tmp/.X11-unix/X${n}" ] && return 0; sleep 0.25; done
   echo "Xvfb $1 did not start"; exit 1
 }
 cat > "$WORK/ob-client.xml" <<'EOF'
@@ -165,10 +174,13 @@ convert -size 1280x800 radial-gradient:'#3b4a8c-#0f1530' \( -size 1280x800 gradi
   xterm -u8 -T "top - srv-app01" -geometry 84x13+330+468 -fa "JetBrains Mono" -fs 10 -bg '#181825' -fg '#bac2de' -b 10 -e "$WORK/top.sh" &
 )
 sleep 2
-pkill -f "freerdp-shadow-cli3 /port:3389" 2>/dev/null
-(cd /tmp && DISPLAY=$REMOTE setsid freerdp-shadow-cli3 /port:3389 /sam-file:"$SHADOW_SAM" >"$WORK/shadow.log" 2>&1 &)
+if ss -ltn | grep -q ':3389 '; then
+  echo "port 3389 is already in use; stop that server first (this script only stops what it started)"; exit 1
+fi
+(cd /tmp && DISPLAY=$REMOTE setsid sh -c 'echo $$ > "$1"; exec freerdp-shadow-cli3 /port:3389 /sam-file:"$2"' _ "$WORK/shadow.pid" "$SHADOW_SAM" >"$WORK/shadow.log" 2>&1 &)
 for _ in $(seq 20); do ss -ltn | grep -q ':3389 ' && break; sleep 0.5; done
 ss -ltn | grep -q ':3389 ' || { echo "freerdp-shadow-cli3 is not listening on port 3389"; exit 1; }
+SHADOW_PID=$(cat "$WORK/shadow.pid" 2>/dev/null)
 
 # ---- client helpers -------------------------------------------------------------------
 D=$MAIN
@@ -179,9 +191,13 @@ seed_drives() { # fixture directories for the demo drives of the "More..." dialo
   echo "demo" > "$WORK/drives/data/report.csv"
   echo "demo" > "$WORK/drives/data/projects/readme.md"
 }
+stop_client() { # the client this script started, if any
+  [ -n "$CLIENT_PID" ] && { kill "$CLIENT_PID" 2>/dev/null; wait "$CLIENT_PID" 2>/dev/null; }
+  CLIENT_PID=''
+}
 launch() { # theme hosts(0/1) [args...]
   local theme=$1 hosts=$2; shift 2
-  pkill -f rdspan-shots-client 2>/dev/null; sleep 0.7; seed_env
+  stop_client; sleep 0.7; seed_env
   [ "$hosts" = 1 ] || seed_drives
   cp "$BIN" "$WORK/rdspan-shots-client"
   DISPLAY=$D HOSTS=$hosts WORKDIR=$WORK HOME=$ENVD/home XDG_CONFIG_HOME=$ENVD/config XDG_DATA_HOME=$ENVD/data \
@@ -199,11 +215,12 @@ launch() { # theme hosts(0/1) [args...]
         set +e
       fi
       exec "$@"' _ "$WORK/rdspan-shots-client" "$@" >"$WORK/client.log" 2>&1 &
+  CLIENT_PID=$!
   W=$(waitwin '^Remote Desktop Connection$' 15) || { echo "no main window"; return 1; }
 }
 waitwin() { # name-regex timeout -> newest matching mapped window id
-  local i id
-  for i in $(seq $(($2 * 4))); do
+  local id
+  for _ in $(seq $(($2 * 4))); do
     id=$(DISPLAY=$D xdotool search --onlyvisible --name "$1" 2>/dev/null | tail -1)
     [ -n "$id" ] && { echo "$id"; return 0; }
     sleep 0.25
@@ -211,8 +228,8 @@ waitwin() { # name-regex timeout -> newest matching mapped window id
   return 1
 }
 other_main() { # id of a visible "Remote Desktop Connection" window other than $1
-  local i id
-  for i in $(seq 60); do
+  local id
+  for _ in $(seq 60); do
     id=$(DISPLAY=$D xdotool search --onlyvisible --name '^Remote Desktop Connection$' | grep -vx "$1" | tail -1)
     [ -n "$id" ] && { echo "$id"; return 0; }; sleep 0.25
   done; return 1
@@ -221,7 +238,8 @@ xd() { DISPLAY=$D xdotool "$@"; }
 click() { xd mousemove --window "$1" "$2" "$3" click 1; sleep 0.7; }   # window x y
 typ()   { xd type --delay 25 -- "$1"; sleep 0.3; }
 cap()   { # name window-id
-  DISPLAY=$D timeout 20 import -window "$2" "$OUT/$1.png" && echo "  $1: $(identify -format '%wx%h' "$OUT/$1.png")"
+  DISPLAY=$D timeout 20 import -window "$2" "$OUT/$1.png" || { echo "capture of $1 failed"; exit 1; }
+  echo "  $1: $(identify -format '%wx%h' "$OUT/$1.png")"
 }
 fill_general() { # window computer user
   click "$1" 330 257; typ "$3"; click "$1" 330 217; typ "$2"
@@ -259,10 +277,10 @@ cap dialog-general-light "$W"
 # ---- 3. consent dialog for an .rdp file -----------------------------------------------
 echo "consent"
 printf 'full address:s:srv-app01.corp.example\r\nusername:s:CORP\\andrew\r\nscreen mode id:i:1\r\ndesktopwidth:i:1280\r\ndesktopheight:i:800\r\n' > "$WORK/srv-app01.rdp"
-launch Adwaita:dark 0 "$WORK/srv-app01.rdp"
+launch Adwaita:dark 0 "$WORK/srv-app01.rdp" || exit 1
 sleep 1; click "$W" 480 60
 cap consent-dialog "$W"
-pkill -f rdspan-shots-client
+stop_client
 
 fi
 # ---- 4. credentials, certificate trust, windowed session (dark, then light) -----------
@@ -272,23 +290,23 @@ session() { # theme suffix
   tab "$W" display; slider_1280x800 "$W"
   tab "$W" general
   click "$W" 455 590
-  CR=$(waitwin '^Windows Security$|credentials' 10)
+  CR=$(waitwin '^Windows Security$|credentials' 10) || { echo "no credentials window"; return 1; }
   if [ "$2" = "" ]; then   # credentials shot: the displayed account, then the real one
     click "$CR" 280 96; xd key ctrl+a; typ 'CORP\andrew'; click "$CR" 280 138; typ 'hunter2hunter2'
     cap credentials "$CR"
     click "$CR" 280 96; xd key ctrl+a; typ "$SHADOW_USER"
   fi
   click "$CR" 280 138; xd key ctrl+a; typ "$SHADOW_PASSWORD"; xd key Return
-  sleep 1; T=$(other_main "$W")
+  sleep 1; T=$(other_main "$W") || { echo "no certificate window"; return 1; }
   [ "$2" = "" ] && cap certificate-trust "$T"
   click "$T" 512 274
-  S=$(waitwin ' - Remote Desktop Connection$' 15)
+  S=$(waitwin ' - Remote Desktop Connection$' 15) || { echo "no session window"; return 1; }
   xd windowsize "$S" 1292 862; sleep 2   # fit the 1280x800 remote desktop: no scrollbars
   sleep 12   # let the remote screen arrive (the shadow server sends it in strips)
   cap "session-windowed$2" "$S"
 }
-echo "session dark";  session Adwaita:dark ""
-echo "session light"; session Adwaita -light
+echo "session dark";  session Adwaita:dark "" || exit 1
+echo "session light"; session Adwaita -light || exit 1
 
 # ---- 5. full screen with the connection bar -------------------------------------------
 echo "full screen"
@@ -296,14 +314,15 @@ D=$FULL
 launch Adwaita:dark 1 || exit 1
 fill_general "$W" srv-app01.corp.example "$SHADOW_USER"
 click "$W" 455 590
-CR=$(waitwin '^Windows Security$|credentials' 10)
+CR=$(waitwin '^Windows Security$|credentials' 10) || { echo "no credentials window"; exit 1; }
 click "$CR" 280 138; typ "$SHADOW_PASSWORD"; xd key Return
-sleep 2; T=$(other_main "$W")
+sleep 2; T=$(other_main "$W") || { echo "no certificate window"; exit 1; }
 click "$T" 512 274
 sleep 14
 xd mousemove 640 2; sleep 1
-DISPLAY=$D import -window root "$OUT/session-connection-bar.png"; echo "  session-connection-bar: $(identify -format '%wx%h' "$OUT/session-connection-bar.png")"
-pkill -f rdspan-shots-client
+DISPLAY=$D import -window root "$OUT/session-connection-bar.png" || { echo "capture of session-connection-bar failed"; exit 1; }
+echo "  session-connection-bar: $(identify -format '%wx%h' "$OUT/session-connection-bar.png")"
+stop_client
 
 # ---- 6. size optimisation (lossless only; no PNG is ever colour-quantised) -----------
 # Every shot stays truecolour. Session shots may be up to 700 KB (RemoteFX noise over the

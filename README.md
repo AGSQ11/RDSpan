@@ -16,7 +16,7 @@ RDSpan is a desktop client for Remote Desktop servers that looks and works like 
 
 ## What's new in 1.1.1
 
-- **First release with the Windows build and the keyboard fixes.** The v1.1.0 tag was never published because its release build failed on Windows and aarch64.
+- **First release with the Windows build and the keyboard fixes.** v1.1.0 was tagged, but no release was published because its release build failed on Windows and aarch64.
 - **Windows keyboard fix**: virtual-key codes now map to RDP scancodes, the mstsc local shortcuts compare virtual-key codes, and Ctrl+Alt+Pause, the numpad and Print Screen work.
 - **Opt-in key trace**: `RDSPAN_KEY_TRACE=1` logs one line per key event to stderr. It records every key you type, passwords included, so do not share the log. See the [Environment variables](#environment-variables) table.
 - **Screenshots and project documents**: the screenshots are retaken, and `SECURITY.md`, `CONTRIBUTING.md` and `CREDITS.md` are new.
@@ -470,11 +470,12 @@ MIT - see [LICENSE](LICENSE).
 
 | Language | Lines |
 |---|---|
-| Rust, `crates/rdspan-core/src` | 27,843 |
-| Rust, `crates/rdspan/src` | 13,669 |
-| Rust, integration tests (`crates/*/tests`) | 2,433 |
+| Rust, `crates/rdspan-core/src` | 27,845 |
+| Rust, `crates/rdspan/src` | 13,705 |
+| Rust, integration tests (`crates/*/tests`, `.rs` files only) | 2,433 |
 | Rust, vendored `ironrdp-connector` (upstream code plus one patch) | 5,437 |
-| Shell, Python, YAML, TOML | 1,580 |
-| Markdown | 1,445 |
+| Shell, Python, YAML, TOML | 1,599 |
+| Markdown | 1,494 |
+| **Total** | **52,513** |
 
-<sub>Counted with `git ls-files` and `wc -l` on the 1.1.1 tree (every file tracked by git; the vendored crate's Markdown and the screenshots are excluded; `tokei` was not available), so blank lines and comments are included. The Shell, Python, YAML and TOML row counts every tracked `.sh`, `.py`, `.yml` and `.toml` file. The tree has 387 `#[test]` functions in `crates/`; most of the live tests are off by default (see [Testing](#testing)).</sub>
+<sub>Lines are counted with `git ls-files` and `cat | wc -l` on the tracked files of this branch after the last edit of the pull request that prepared 1.1.1, so blank lines and comments are included. Rust rows count `.rs` files only (test fixtures such as `.rdp` and `.h264` files are not counted). The Shell, Python, YAML and TOML row counts every tracked `.sh`, `.py`, `.yml` and `.toml` file, including the vendored crate's `Cargo.toml`. The Markdown row counts every tracked `.md` file except the vendored crate's own `CHANGELOG.md` and `README.md` (upstream documentation); screenshots and licence files are not counted. `tokei` was not available. The tree has 388 `#[test]` attributes in `crates/`; most of the live tests are off by default (see [Testing](#testing)). Reproduce with `c(){ git ls-files -z -- "$@" | xargs -0 cat | wc -l; }; c 'crates/rdspan-core/src/*.rs'; c 'crates/rdspan/src/*.rs'; c 'crates/*/tests/*.rs'; c 'vendor/ironrdp-connector/src/*.rs'; c '*.sh' '*.py' '*.yml' '*.toml'; c '*.md' ':!vendor/ironrdp-connector/*'; git grep -h '#\[test\]' -- crates | wc -l`.</sub>

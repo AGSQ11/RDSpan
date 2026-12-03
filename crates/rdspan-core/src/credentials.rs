@@ -1,5 +1,5 @@
 //! Saved credentials: the Secret Service through libsecret when the `keyring`
-//! feature is on and the service answers, otherwise a `0600` JSON file.
+//! feature is on and the service answers, otherwise a JSON file (mode `0600` on Unix).
 //!
 //! # Threading
 //!
@@ -13,8 +13,10 @@
 //! [`FileCredentialStore`] only **base64-encodes** passwords. That is
 //! obfuscation, not encryption: anyone who can read the file can recover the
 //! password. It exists so the app still works on systems without a Secret
-//! Service (minimal desktops, containers). The file is created with mode
-//! `0600` in a `0700` directory.
+//! Service (minimal desktops, containers). On Unix the file is created with
+//! mode `0600` in a `0700` directory. That applies to Unix only: on Windows
+//! (`%APPDATA%\rdspan\credentials.json`) the passwords are base64 and RDSpan
+//! sets no ACL, so the file has whatever access the profile directory gives.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -55,7 +57,7 @@ pub enum CredentialError {
 pub enum StoreKind {
     /// The desktop Secret Service (gnome-keyring, KWallet) through libsecret.
     SecretService,
-    /// A `0600` file with base64-obfuscated passwords (not encrypted).
+    /// A file (mode `0600` on Unix) with base64-obfuscated passwords (not encrypted).
     File,
     /// No backend at all: nothing can be saved on this system.
     Unavailable,
