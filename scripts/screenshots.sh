@@ -178,9 +178,14 @@ if ss -ltn | grep -q ':3389 '; then
   echo "port 3389 is already in use; stop that server first (this script only stops what it started)"; exit 1
 fi
 (cd /tmp && DISPLAY=$REMOTE setsid sh -c 'echo $$ > "$1"; exec freerdp-shadow-cli3 /port:3389 /sam-file:"$2"' _ "$WORK/shadow.pid" "$SHADOW_SAM" >"$WORK/shadow.log" 2>&1 &)
+# Record the pid first so cleanup stops the detached server on every exit path.
+for _ in $(seq 20); do SHADOW_PID=$(cat "$WORK/shadow.pid" 2>/dev/null) && [ -n "$SHADOW_PID" ] && break; sleep 0.1; done
 for _ in $(seq 20); do ss -ltn | grep -q ':3389 ' && break; sleep 0.5; done
-ss -ltn | grep -q ':3389 ' || { echo "freerdp-shadow-cli3 is not listening on port 3389"; exit 1; }
-SHADOW_PID=$(cat "$WORK/shadow.pid" 2>/dev/null)
+ss -ltn | grep -q ':3389 ' || {
+  echo "freerdp-shadow-cli3 is not listening on port 3389; last lines of its log:"
+  tail -n 20 "$WORK/shadow.log" 2>/dev/null
+  exit 1
+}
 
 # ---- client helpers -------------------------------------------------------------------
 D=$MAIN

@@ -587,6 +587,7 @@ fn install_keyboard(
                 );
                 return glib::Propagation::Stop;
             }
+            rdspan_core::keymap::begin_forwarded_press(&mut ks.consumed.borrow_mut(), keycode);
             let cmd = key_command(keyval, keycode, true);
             if crate::keytrace::enabled() {
                 trace_key("press", keyval, keycode, state, None, cmd.as_slice());
@@ -602,7 +603,13 @@ fn install_keyboard(
         let ks = state_rc.clone();
         let shot = cfg.screenshot.clone();
         key.connect_key_released(move |_, keyval, keycode, state| {
-            if ks.consumed.borrow_mut().remove(&keycode) {
+            let aliasing = cfg!(windows) && !ks.sent.borrow().contains_key(&keycode);
+            if rdspan_core::keymap::take_consumed_release(
+                &mut ks.consumed.borrow_mut(),
+                keycode,
+                aliasing,
+                |k| rdspan_core::keymap::gdk_keycode_to_rdp(k).map(|r| r.scancode),
+            ) {
                 trace_key(
                     "release",
                     keyval,
@@ -1128,25 +1135,24 @@ mod tests {
     #[test]
     fn shortcuts() {
         let ca = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+        // The X11 keycode set, whatever platform the tests run on.
+        let ls = |kv, kc, st| local_shortcut_for(&rdspan_core::keymap::X11_HW_KEYS, kv, kc, st);
         assert_eq!(
-            local_shortcut(gdk::Key::Pause, 127, ca),
+            ls(gdk::Key::Pause, 127, ca),
             Some(LocalShortcut::ToggleFullscreen)
         );
         assert_eq!(
-            local_shortcut(gdk::Key::Break, 0, ca),
+            ls(gdk::Key::Break, 0, ca),
             Some(LocalShortcut::ToggleFullscreen)
         );
-        assert_eq!(
-            local_shortcut(gdk::Key::End, 115, ca),
-            Some(LocalShortcut::CtrlAltDel)
-        );
+        assert_eq!(ls(gdk::Key::End, 115, ca), Some(LocalShortcut::CtrlAltDel));
         // Microsoft: Ctrl+Alt+Plus = whole desktop, Ctrl+Alt+Minus = active window.
         assert_eq!(
-            local_shortcut(gdk::Key::KP_Add, 86, ca),
+            ls(gdk::Key::KP_Add, 86, ca),
             Some(LocalShortcut::ScreenshotDesktop)
         );
         assert_eq!(
-            local_shortcut(gdk::Key::KP_Subtract, 82, ca),
+            ls(gdk::Key::KP_Subtract, 82, ca),
             Some(LocalShortcut::ScreenshotWindow)
         );
         let alt = gdk::ModifierType::ALT_MASK;
@@ -1156,19 +1162,16 @@ mod tests {
             (gdk::Key::Insert, 118, AltKey::Insert),
             (gdk::Key::Home, 110, AltKey::Home),
         ] {
-            assert_eq!(
-                local_shortcut(kv, kc, alt),
-                Some(LocalShortcut::AltEquivalent(k))
-            );
+            assert_eq!(ls(kv, kc, alt), Some(LocalShortcut::AltEquivalent(k)));
             // Without Alt (or with Ctrl) the key goes to the remote untouched.
-            assert_eq!(local_shortcut(kv, kc, gdk::ModifierType::empty()), None);
-            assert_eq!(local_shortcut(kv, kc, ca), None);
+            assert_eq!(ls(kv, kc, gdk::ModifierType::empty()), None);
+            assert_eq!(ls(kv, kc, ca), None);
         }
         assert_eq!(
-            local_shortcut(gdk::Key::End, 115, gdk::ModifierType::CONTROL_MASK),
+            ls(gdk::Key::End, 115, gdk::ModifierType::CONTROL_MASK),
             None
         );
-        assert_eq!(local_shortcut(gdk::Key::a, 38, ca), None);
+        assert_eq!(ls(gdk::Key::a, 38, ca), None);
     }
 
     #[test]

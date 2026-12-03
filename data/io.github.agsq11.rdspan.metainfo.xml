@@ -44,7 +44,7 @@
   <releases>
     <release version="1.1.1" date="2026-12-03">
       <description>
-        <p>First release with the Windows build and keyboard fixes (v1.1.0 was tagged but never released); adds an opt-in key trace, retaken screenshots and project documents.</p>
+        <p>First release with the Windows build and keyboard fixes, not yet verified on a real Windows host (v1.1.0 was tagged but never released); adds an opt-in key trace, retaken screenshots and project documents.</p>
       </description>
     </release>
     <release version="1.1.0" date="2026-12-01">

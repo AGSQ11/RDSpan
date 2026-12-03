@@ -13,6 +13,7 @@
 //! [`PAUSE_SCANCODE`] (`0xE145`) with `extended: false`. The engine expands the
 //! sentinel into the E1 sequence (see `engine::input`).
 
+use std::collections::HashSet;
 use std::env;
 
 mod table {
@@ -231,6 +232,41 @@ pub fn held_alias(
         .filter(|(_, s)| *s == scancode)
         .map(|(k, _)| k)
         .min()
+}
+
+/// A key whose press is forwarded supersedes any stale "consumed" entry for its keycode, so
+/// its own release is not swallowed.
+pub fn begin_forwarded_press(consumed: &mut HashSet<u32>, keycode: u32) {
+    consumed.remove(&keycode);
+}
+
+/// Whether the release of `keycode` belongs to a press that was consumed locally (and so must
+/// not be forwarded), removing that entry. With `aliasing` (Windows, and the key was not sent
+/// as pressed) a NumLock-sensitive release also matches a consumed key with the same scancode,
+/// because the VK can change between press and release (End vs numpad 1 when Shift went up).
+pub fn take_consumed_release(
+    consumed: &mut HashSet<u32>,
+    keycode: u32,
+    aliasing: bool,
+    scancode_of: impl Fn(u32) -> Option<u16>,
+) -> bool {
+    if consumed.remove(&keycode) {
+        return true;
+    }
+    if !aliasing {
+        return false;
+    }
+    let Some(sc) = scancode_of(keycode) else {
+        return false;
+    };
+    let held: Vec<(u32, u16)> = consumed
+        .iter()
+        .filter_map(|&k| Some((k, scancode_of(k)?)))
+        .collect();
+    match held_alias(held, keycode, sc) {
+        Some(k) => consumed.remove(&k),
+        None => false,
+    }
 }
 
 /// Hardware keycodes of the keys the GUI checks by keycode (in addition to the keyval), in the
@@ -708,7 +744,14 @@ mod tests {
 
     #[test]
     fn hw_keys_per_platform() {
-        assert_eq!(NATIVE_HW_KEYS, X11_HW_KEYS); // tests run on Linux
+        assert_eq!(
+            NATIVE_HW_KEYS,
+            if cfg!(windows) {
+                WIN32_HW_KEYS
+            } else {
+                X11_HW_KEYS
+            }
+        );
         // The Windows set is VK codes: no key code collides with a harmless key by accident
         // in the way F4 (0x73) used to collide with the X11 End code (115).
         for v in [
@@ -786,6 +829,31 @@ mod tests {
         assert!(!numlock_sensitive_vk(0x11));
         assert!(!numlock_sensitive_vk(0xA2));
         assert!(!numlock_sensitive_vk(0x12));
+    }
+
+    #[test]
+    fn stale_consumed_key_does_not_swallow_a_later_release() {
+        // Shift+Ctrl+Alt+numpad 1 (VK_END 0x23) consumed; Shift went up, so the release
+        // arrives as VK_NUMPAD1 (0x61), same scancode 0x4F.
+        let sc = |k: u32| match k {
+            0x23 | 0x61 => Some(0x4F),
+            _ => None,
+        };
+        let mut c = HashSet::from([0x23]);
+        // Without aliasing (the old behaviour) the entry stays behind...
+        assert!(!take_consumed_release(&mut c, 0x61, false, sc));
+        assert!(c.contains(&0x23));
+        // ...and a later plain End would have its release swallowed. A fresh press clears it.
+        begin_forwarded_press(&mut c, 0x23);
+        assert!(!take_consumed_release(&mut c, 0x23, true, sc));
+        // With aliasing the original release clears the entry itself.
+        let mut c = HashSet::from([0x23]);
+        assert!(take_consumed_release(&mut c, 0x61, true, sc));
+        assert!(c.is_empty());
+        // Ctrl is not NumLock-sensitive: right Ctrl never clears left Ctrl's entry.
+        let sc = |k: u32| (k == 0xA2 || k == 0xA3).then_some(0x1D);
+        let mut c = HashSet::from([0xA2]);
+        assert!(!take_consumed_release(&mut c, 0xA3, true, sc));
     }
 
     #[test]
