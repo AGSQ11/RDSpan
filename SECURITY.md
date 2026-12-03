@@ -28,6 +28,7 @@ The full list is in the [Security section of the README](README.md#security). In
 - **Saved passwords** go to the Secret Service (system keyring) when there is one. Without one they are written to `~/.config/rdspan/credentials.json` with mode 0600, but only **base64-encoded, not encrypted**, so anyone who can read your home directory can read them. The credentials prompt shows which of the two will be used.
 - **Restricted admin and remote guard** are refused, because connecting with either set would delegate the password.
 - **RemoteApp** windows come from the server; treat their contents as untrusted.
+- **Key trace.** Setting `RDSPAN_KEY_TRACE=1` logs one line per key event to stderr, including every key you type, so passwords typed into the remote session end up in the log. It is off by default, prints a warning when on, and nothing about keys is logged without it. Do not share the log.
 
 ## Test coverage and known limits
 

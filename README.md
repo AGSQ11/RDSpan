@@ -14,6 +14,16 @@ RDSpan is a desktop client for Remote Desktop servers that looks and works like 
 </p>
 <p align="center"><sub>A windowed session and the General tab. The session is a real capture of RDSpan connected over NLA to a local FreeRDP 3.32 shadow server; the remote desktop is a staged demo (two terminals with sample text on an Xvfb display) and <code>srv-app01.corp.example</code> points at localhost. RDSpan has been tested against xrdp and the FreeRDP 3.32 shadow server only, never against a real Windows host (see <a href="#parity-with-mstsc">Parity with mstsc</a>). More in <a href="#screenshots">Screenshots</a>.</sub></p>
 
+## What's new in 1.1.1
+
+- **First release with the Windows build and the keyboard fixes.** The v1.1.0 tag was never published because its release build failed on Windows and aarch64.
+- **Windows keyboard fix**: virtual-key codes now map to RDP scancodes, the mstsc local shortcuts compare virtual-key codes, and Ctrl+Alt+Pause, the numpad and Print Screen work.
+- **Opt-in key trace**: `RDSPAN_KEY_TRACE=1` logs one line per key event to stderr. It records every key you type, passwords included, so do not share the log. See the [Environment variables](#environment-variables) table.
+- **Screenshots and project documents**: the screenshots are retaken, and `SECURITY.md`, `CONTRIBUTING.md` and `CREDITS.md` are new.
+- **Known issues**: Windows input lag is not diagnosed yet. AltGr and Japanese and Korean keys are not handled on Windows. Nothing in the Windows keyboard work is verified on a real Windows host.
+
+Every change is listed in [CHANGELOG.md](CHANGELOG.md).
+
 ## What's new in 1.1.0
 
 - **Closer to mstsc**: time zone redirection (the Linux zone is sent as a Windows zone name with bias and DST rules; `RDSPAN_TIMEZONE` overrides it), audio "play on remote computer", the mstsc key equivalents (Alt+Page Up/Down, Alt+Insert, Alt+Home, Ctrl+Alt+End) and screenshot shortcuts (Ctrl+Alt+numpad Plus/Minus), the `<host> - Remote Desktop Connection` window title and `winposstr` window size and position. See [Keyboard shortcuts](#keyboard-shortcuts).
