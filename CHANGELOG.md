@@ -15,7 +15,7 @@ All notable changes to RDSpan are listed here. The format follows
 ### Fixed
 - Drive names: a folder name whose DOS name cannot be changed by a `_2` suffix (`Q&A`, `Übungen`, `(archive)`, names starting with a non-ASCII character or a symbol) no longer ends up as `Q_10000` or `_100000` after up to about 100000 attempts; the counter now goes in front (`2_Q&A`) and the search is bounded. This also applies to Linux when two shares have such a name (for example two sticks called `Übungen`); names that were already unique are unchanged.
 - `drivestoredirect` on Windows: `C:\\Users\me` is now refused like `C:\Users\\me` (empty path component); one trailing separator is still accepted, and `C:\\` is no longer read as the drive `C:`.
-- Windows drives: a drive plugged in while the connection is being made (before the logon) is now announced after the logon; before, the hot-plug command was dropped with the other internal commands queued while connecting. The Linux mount watcher has the same gap and is unchanged.
+- Windows drives: a drive plugged in while the connection is being made (before the logon) is now announced after the logon, and a drive removed during that time is removed again; before, the hot-plug commands were dropped with the other internal commands queued while connecting. One failing drive in that catch-up no longer discards the announcements of the others. The Linux mount watcher has the same gap and is unchanged.
 - Non-Unix, non-Windows targets now stop with a readable `compile_error!` in `engine/mod.rs`.
 
 ### Changed

@@ -425,6 +425,39 @@ pub fn unannounced_drive_ids(current: &[u32], built: &[u32]) -> Vec<u32> {
     ids
 }
 
+/// Drive letter device ids (1 to 26) that a backend built with the ids in `built` announced
+/// and that are not in `current` (selected and mapped) any more. The watcher's removal
+/// command is dropped like its arrivals when it reaches the loop before the logon, so the
+/// catch-up removes these. Sorted, unique.
+pub fn vanished_drive_ids(current: &[u32], built: &[u32]) -> Vec<u32> {
+    let mut ids: Vec<u32> = built
+        .iter()
+        .copied()
+        .filter(|id| (1..=26).contains(id) && !current.contains(id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
+/// Merge the results of several independent per-drive RDPDR calls made in one command: the
+/// messages of the drives that succeeded (in order) and `(id, error text)` for the others.
+/// One failing drive must not discard the messages of the others, because the upstream calls
+/// have already registered those drives and re-announcing a live id is a no-op.
+pub fn merge_drive_results<M, E: std::fmt::Display>(
+    results: impl IntoIterator<Item = (u32, Result<Vec<M>, E>)>,
+) -> (Vec<M>, Vec<(u32, String)>) {
+    let mut msgs = Vec::new();
+    let mut failed = Vec::new();
+    for (id, r) in results {
+        match r {
+            Ok(m) => msgs.extend(m),
+            Err(e) => failed.push((id, e.to_string())),
+        }
+    }
+    (msgs, failed)
+}
+
 // ---------------------------------------------------------------------------------
 // Folder checks on Windows
 // ---------------------------------------------------------------------------------
@@ -664,6 +697,31 @@ mod tests {
         assert!(unannounced_drive_ids(&[3], &[3, 4]).is_empty());
         // Folder ids (27 and up) and 0 are never letters; duplicates collapse; sorted.
         assert_eq!(unannounced_drive_ids(&[27, 0, 6, 5, 6], &[]), vec![5, 6]);
+    }
+
+    #[test]
+    fn vanished_ids_are_built_letters_not_current() {
+        assert!(vanished_drive_ids(&[], &[]).is_empty());
+        // Built with C: and E:, E: was ejected during the handshake.
+        assert_eq!(vanished_drive_ids(&[3], &[3, 5]), vec![5]);
+        assert!(vanished_drive_ids(&[3, 5], &[3, 5]).is_empty());
+        // A drive that arrived is not vanished.
+        assert!(vanished_drive_ids(&[3, 5], &[3]).is_empty());
+        // Folder ids and 0 are never removed here; sorted, unique.
+        assert_eq!(vanished_drive_ids(&[], &[28, 0, 6, 5, 6]), vec![5, 6]);
+    }
+
+    #[test]
+    fn merge_keeps_messages_of_drives_that_succeeded() {
+        let (m, f) = merge_drive_results(vec![
+            (5, Ok(vec!["e"])),
+            (6, Err("unmapped")),
+            (7, Ok(vec!["g1", "g2"])),
+        ]);
+        assert_eq!(m, vec!["e", "g1", "g2"]);
+        assert_eq!(f, vec![(6, "unmapped".to_owned())]);
+        let (m, f) = merge_drive_results(Vec::<(u32, Result<Vec<u8>, String>)>::new());
+        assert!(m.is_empty() && f.is_empty());
     }
 
     #[test]

@@ -26,7 +26,7 @@
 //! * The session loop drops internal commands queued while the connection is being made,
 //!   so a drive plugged in during the handshake is not announced by the watcher's command.
 //!   On the first logon the backend therefore queues a catch-up ([`resync_command`]) that
-//!   announces the selected, mapped drives it was not built with.
+//!   announces the selected, mapped drives it was not built with and removes the built ones that are gone.
 //!
 //! # Path confinement (upstream behaviour, read from `ironrdp-rdpdr-native` 0.9.0)
 //!
@@ -71,8 +71,8 @@ use super::channels::{EngineContext, InternalCommand, SessionInput};
 use super::config::client_name;
 use super::devices::{
     DEFERRED_POLL_INTERVAL, DeviceSupport, PollTicker, SkippedFolder, WinFolder, WindowsDrivePlan,
-    apply_folder_check, explicitly_requested_unsupported, plan_windows_drives, reparse_ancestor,
-    unannounced_drive_ids,
+    apply_folder_check, explicitly_requested_unsupported, merge_drive_results, plan_windows_drives,
+    reparse_ancestor, unannounced_drive_ids, vanished_drive_ids,
 };
 use crate::settings::ConnectionSettings;
 
@@ -290,8 +290,9 @@ struct WatchedBackend {
 /// The session loop drops internal commands queued while the connection is being made, so
 /// a drive plugged in during the handshake would never be announced on this connection
 /// (the backend was built from the earlier snapshot, the shared selection already holds
-/// the new letter). After the logon the channel is attached: [`resync_command`] announces
-/// what is selected and mapped now but was not built in.
+/// the new letter, or still holds a letter that was ejected). After the logon the channel
+/// is attached: [`resync_command`] announces what is selected and mapped now but was not
+/// built in, and removes what was built in but is gone.
 #[derive(Debug)]
 struct Resync {
     tx: mpsc::UnboundedSender<SessionInput>,
@@ -300,9 +301,13 @@ struct Resync {
     built: Vec<u32>,
 }
 
-/// Command that announces the drives in `selection` that are mapped now and not in
-/// `built`. Announcing a live id is a no-op, so a drive the watcher announced meanwhile is
-/// not announced twice.
+/// Command that brings the server in line with `selection`: announces the drives mapped now
+/// that are not in `built`, and removes the drives in `built` that are not mapped now.
+/// Announcing a live id is a no-op, so a drive the watcher announced meanwhile is not
+/// announced twice; removing an id that is not registered is an upstream error that is only
+/// logged. Each drive is handled on its own (see [`merge_drive_results`]): the upstream call
+/// registers a drive before it returns its messages, so one failure must not drop the
+/// messages of the others.
 fn resync_command(
     token: &Weak<()>,
     selection: LogicalDriveSelection,
@@ -314,13 +319,24 @@ fn resync_command(
             .iter()
             .map(LogicalDrive::device_id)
             .collect();
-        let mut msgs = Vec::new();
+        let mut results = Vec::new();
+        for id in vanished_drive_ids(&current, &built) {
+            let Some(d) = LogicalDrive::from_device_id(id) else {
+                continue;
+            };
+            info!(drive = %d, id, "drive removed during the handshake; removing");
+            results.push((id, rdpdr.remove_drive(id)));
+        }
         for id in unannounced_drive_ids(&current, &built) {
             let Some(d) = LogicalDrive::from_device_id(id) else {
                 continue;
             };
             info!(drive = %d, id, "drive arrived during the handshake; announcing");
-            msgs.extend(rdpdr.add_dynamic_drive(id, d.display_name())?);
+            results.push((id, rdpdr.add_dynamic_drive(id, d.display_name())));
+        }
+        let (msgs, failed) = merge_drive_results(results);
+        for (id, error) in failed {
+            warn!(id, %error, "drive catch-up failed");
         }
         Ok(msgs)
     })

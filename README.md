@@ -478,12 +478,12 @@ MIT - see [LICENSE](LICENSE).
 
 | Language | Lines |
 |---|---|
-| Rust, `crates/rdspan-core/src` | 29,269 |
+| Rust, `crates/rdspan-core/src` | 29,343 |
 | Rust, `crates/rdspan/src` | 13,728 |
 | Rust, integration tests (`crates/*/tests`, `.rs` files only) | 2,433 |
 | Rust, vendored `ironrdp-connector` (upstream code plus one patch) | 5,437 |
 | Shell, Python, YAML, TOML | 1,604 |
 | Markdown | 1,542 |
-| **Total** | **54,013** |
+| **Total** | **54,087** |
 
-<sub>Lines are counted with `git ls-files` and `cat | wc -l` on the tracked files of this branch after the commit that added Windows drive redirection, so blank lines and comments are included. Rust rows count `.rs` files only (test fixtures such as `.rdp` and `.h264` files are not counted). The Shell, Python, YAML and TOML row counts every tracked `.sh`, `.py`, `.yml` and `.toml` file, including the vendored crate's `Cargo.toml`. The Markdown row counts every tracked `.md` file except the vendored crate's own `CHANGELOG.md` and `README.md` (upstream documentation); screenshots and licence files are not counted. `tokei` was not available. The tree has 412 `#[test]` attributes in `crates/`; most of the live tests are off by default (see [Testing](#testing)). Reproduce with `c(){ git ls-files -z -- "$@" | xargs -0 cat | wc -l; }; c 'crates/rdspan-core/src/*.rs'; c 'crates/rdspan/src/*.rs'; c 'crates/*/tests/*.rs'; c 'vendor/ironrdp-connector/src/*.rs'; c '*.sh' '*.py' '*.yml' '*.toml'; c '*.md' ':!vendor/ironrdp-connector/*'; git grep -h '#\[test\]' -- crates | wc -l`.</sub>
+<sub>Lines are counted with `git ls-files` and `cat | wc -l` on the tracked files of this branch after the commit that added Windows drive redirection, so blank lines and comments are included. Rust rows count `.rs` files only (test fixtures such as `.rdp` and `.h264` files are not counted). The Shell, Python, YAML and TOML row counts every tracked `.sh`, `.py`, `.yml` and `.toml` file, including the vendored crate's `Cargo.toml`. The Markdown row counts every tracked `.md` file except the vendored crate's own `CHANGELOG.md` and `README.md` (upstream documentation); screenshots and licence files are not counted. `tokei` was not available. The tree has 414 `#[test]` attributes in `crates/`; most of the live tests are off by default (see [Testing](#testing)). Reproduce with `c(){ git ls-files -z -- "$@" | xargs -0 cat | wc -l; }; c 'crates/rdspan-core/src/*.rs'; c 'crates/rdspan/src/*.rs'; c 'crates/*/tests/*.rs'; c 'vendor/ironrdp-connector/src/*.rs'; c '*.sh' '*.py' '*.yml' '*.toml'; c '*.md' ':!vendor/ironrdp-connector/*'; git grep -h '#\[test\]' -- crates | wc -l`.</sub>
