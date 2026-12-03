@@ -1600,6 +1600,25 @@ broken line
     }
 
     #[test]
+    fn registry_names_with_symbols_and_non_ascii_stay_unique() {
+        // Two sticks both called `Q&A` or `Übungen`, then one more with another symbol name.
+        let mut r = Registry::new();
+        let mut names = Vec::new();
+        for n in ["Q&A", "Q&A", "Übungen", "Übungen", "Ärzte", "(x)", "(y)"] {
+            let (_, name) = r.alloc(PathBuf::from(format!("/mnt/{n}")), n).unwrap();
+            names.push(name);
+        }
+        let mut full = HashSet::new();
+        let mut dos = HashSet::new();
+        for n in &names {
+            assert!(full.insert(n.to_lowercase()), "{names:?}");
+            assert!(dos.insert(dos_prefix(n)), "{names:?}");
+        }
+        assert_eq!(names[0], "Q&A");
+        assert_eq!(names[2], "Übungen");
+    }
+
+    #[test]
     fn plan_all_list_dynamic() {
         let all = parse_mountinfo(SAMPLE);
         let home = Path::new("/home/me");

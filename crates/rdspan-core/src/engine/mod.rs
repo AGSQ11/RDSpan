@@ -34,6 +34,8 @@ pub mod gateway;
 pub mod h264;
 pub mod input;
 pub mod rail;
+#[cfg(not(any(unix, windows)))]
+compile_error!("rdspan-core supports Unix and Windows targets only");
 #[cfg(unix)]
 mod rdpdr;
 // Windows: drives only, through the native backend of `ironrdp-rdpdr-native`.

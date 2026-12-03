@@ -82,8 +82,11 @@ const REPARSE_POINT: u32 = 0x400;
 #[derive(Debug, Clone, Default)]
 pub struct RdpdrPlan {
     drives: WindowsDrivePlan,
-    /// Letters selected for redirection. Shared by every connection of this session so a
-    /// drive that arrived earlier is announced again after an automatic reconnect.
+    /// Letters selected for redirection. `LogicalDriveSelection` is a handle on shared
+    /// state (an `Arc` of an atomic mask), so the clones given to the backend factory and
+    /// to the watcher see each other's changes. `prepare` runs once per session and the
+    /// plan is reused by every connection, so a drive that arrived earlier is announced
+    /// again after an automatic reconnect.
     selection: LogicalDriveSelection,
     /// Folder shares that passed the up-front checks (ids from
     /// `FIRST_NAMED_DRIVE_DEVICE_ID`, in the order of `drives.folders`). Upstream opens the

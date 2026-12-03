@@ -7,10 +7,15 @@ All notable changes to RDSpan are listed here. The format follows
 ## [Unreleased]
 
 ### Added
-- Windows: drive redirection through `ironrdp-rdpdr-native` (drive letters, folders, `*` and `DynamicDrives` with hot plug). Implemented, compiled and unit tested for the setting parser only; not verified on a real Windows host (checklist in docs/TESTPLAN.md section 5.6). The log lines `redirecting drive` and `server accepted redirected drive` are written on Windows too.
+- Windows: drive redirection through `ironrdp-rdpdr-native` (drive letters, folders, `*` and `DynamicDrives` with hot plug). Implemented and compiled; the pure parts (setting parser, drive naming, folder-check and poll-ticker logic in `engine::devices`) are unit tested on Linux, while the Win32 glue in `rdpdr_windows.rs` is only compile-checked; not verified on a real Windows host (checklist in docs/TESTPLAN.md section 5.6). The log lines `redirecting drive` and `server accepted redirected drive` are written on Windows too.
 - Windows drives: finished directory change notifications and waiting locks are now sent to the server (a poll every 200 ms collects them from the upstream backend), so remote Explorer refreshes on client-side changes. The poller stops with the connection.
 - Windows: the Printers, Smart cards and Ports controls in Local Resources are greyed out with the tooltip "Not available in the Windows build yet"; saved values are not changed. There is no session banner. Linux is unchanged.
-- `engine::devices`: platform-neutral drive naming, `drivestoredirect` classification, the unsupported-device list (`unsupported_devices()`, empty on Unix) and the folder check and poll helpers, with unit tests.
+- `engine::devices`: platform-neutral drive naming, `drivestoredirect` classification, the unsupported-device list (`unsupported_devices()`, empty on Unix) and the folder check and poll helpers; these pure functions have unit tests, the Win32 glue has none.
+
+### Fixed
+- Drive names: a folder name whose DOS name cannot be changed by a `_2` suffix (`Q&A`, `Übungen`, `(archive)`, names starting with a non-ASCII character or a symbol) no longer ends up as `Q_10000` or `_100000` after up to about 100000 attempts; the counter now goes in front (`2_Q&A`) and the search is bounded. This also applies to Linux when two shares have such a name (for example two sticks called `Übungen`); names that were already unique are unchanged.
+- `drivestoredirect` on Windows: `C:\\Users\me` is now refused like `C:\Users\\me` (empty path component); one trailing separator is still accepted, and `C:\\` is no longer read as the drive `C:`.
+- Non-Unix, non-Windows targets now stop with a readable `compile_error!` in `engine/mod.rs`.
 
 ### Changed
 - The Windows RDPDR stub (`rdpdr_stub.rs`) is replaced by `rdpdr_windows.rs`; its claim that the native backend is Unix only was wrong.
@@ -19,7 +24,7 @@ All notable changes to RDSpan are listed here. The format follows
 
 ### Known issues
 - Printers, serial ports and smart cards are not implemented in RDSpan on Windows yet (upstream supports them).
-- Windows drive redirection is compiled and unit tested only, not verified on a real Windows host. UNC folders and share roots that are, or lie below, symbolic links or junctions (including volume mount folders) are not supported: the folder is validated up front and skipped with a log line, because upstream refuses reparse points in any part of the path on every access. Folders inside the Windows 11 `OneDrive` folder are expected to be skipped this way; not yet verified on Windows 11.
+- Windows drive redirection is compiled and partly unit tested (pure logic only, see Added), not verified on a real Windows host. UNC folders and share roots that are, or lie below, symbolic links or junctions (including volume mount folders) are not supported: the folder is validated up front and skipped with a log line, because upstream refuses reparse points in any part of the path on every access. Folders inside the Windows 11 `OneDrive` folder are expected to be skipped this way; not yet verified on Windows 11.
 
 ## [1.1.1] - 2026-12-03
 

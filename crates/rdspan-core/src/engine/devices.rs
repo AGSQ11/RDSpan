@@ -60,23 +60,38 @@ pub(super) fn dos_prefix(name: &str) -> String {
 }
 
 /// Make `name` unique against `taken` (lower-cased full names), both as a whole
-/// (case-insensitively, like Windows) and on its 7-character DOS prefix, by appending
-/// `_2`, `_3`, ... inside the first 7 characters.
+/// (case-insensitively, like Windows) and on its 7-character DOS prefix.
+///
+/// First `_2`, `_3`, ... is appended inside the first 7 characters, which works for names
+/// whose DOS prefix reaches the suffix. When the DOS prefix stops earlier (`Q&A`, a name
+/// starting with a non-ASCII character) no suffix can help, so a counter is put in front
+/// instead (`2_Q&A`): its DOS prefix is `2_...` and differs for every counter. Both loops
+/// are bounded by the number of taken names, so this always terminates.
 pub(super) fn unique_name(name: &str, taken: &HashSet<String>) -> String {
     let taken_dos: HashSet<String> = taken.iter().map(|t| dos_prefix(t)).collect();
-    if !taken.contains(&name.to_lowercase()) && !taken_dos.contains(&dos_prefix(name)) {
+    let free = |cand: &str| {
+        !taken.contains(&cand.to_lowercase()) && !taken_dos.contains(&dos_prefix(cand))
+    };
+    if free(name) {
         return name.to_owned();
     }
-    for n in 2u32.. {
+    // Every taken entry can block one counter by full name and one by DOS name.
+    let tries = 2 * taken.len() as u32 + 3;
+    let suffixed = (2..=tries + 1).find_map(|n| {
         let suffix = format!("_{n}");
         let keep = 7usize.saturating_sub(suffix.len());
         let base: String = name.chars().take(keep).collect();
         let cand = format!("{base}{suffix}");
-        if !taken.contains(&cand.to_lowercase()) && !taken_dos.contains(&dos_prefix(&cand)) {
-            return cand;
-        }
-    }
-    name.to_owned()
+        free(&cand).then_some(cand)
+    });
+    suffixed
+        .or_else(|| {
+            (2..=tries + 1).find_map(|n| {
+                let cand: String = format!("{n}_{name}").chars().take(MAX_DRIVE_NAME).collect();
+                free(&cand).then_some(cand)
+            })
+        })
+        .unwrap_or_else(|| name.to_owned())
 }
 
 // ---------------------------------------------------------------------------------
@@ -128,11 +143,14 @@ pub fn classify_drive_entry(entry: &str) -> DriveEntry {
     if !rest.starts_with(['\\', '/']) {
         return DriveEntry::Invalid("drive-relative path (use C:\\folder)");
     }
+    // Exactly one separator follows the colon (`rest` starts with one); at most one may
+    // end the path. Empty components are refused wherever they occur.
     let body = rest.replace('/', "\\");
-    let body = body.trim_matches('\\');
+    let body = &body[1..];
     if body.is_empty() {
         return DriveEntry::Letter(letter);
     }
+    let body = body.strip_suffix('\\').unwrap_or(body);
     let mut comps = Vec::new();
     for c in body.split('\\') {
         if c.is_empty() {
@@ -684,5 +702,132 @@ mod tests {
         let skipped = apply_folder_check(&mut p, Some((vec![folder(r"D:\a")], vec![skip.clone()])));
         assert_eq!(skipped, vec![skip]);
         assert_eq!(p.folders, vec![folder(r"D:\a")]);
+    }
+
+    /// Run `f` on a thread and fail instead of hanging when it does not finish.
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5))
+            .expect("did not terminate within 5 s")
+    }
+
+    fn assert_unique(names: &[String]) {
+        let mut full = HashSet::new();
+        let mut dos = HashSet::new();
+        for n in names {
+            assert!(full.insert(n.to_lowercase()), "duplicate name {n}");
+            assert!(dos.insert(dos_prefix(n)), "duplicate DOS name for {n}");
+            assert!(n.chars().count() <= MAX_DRIVE_NAME, "{n} too long");
+        }
+    }
+
+    fn plan_names(paths: &[&str]) -> Vec<String> {
+        let items: Vec<String> = paths.iter().map(|s| (*s).to_owned()).collect();
+        within(move || {
+            plan_windows_drives(&RedirectDrives::List(items))
+                .folders
+                .into_iter()
+                .map(|f| f.name)
+                .collect()
+        })
+    }
+
+    #[test]
+    fn symbol_and_non_ascii_folders_terminate() {
+        // `Q&A` has the DOS name `q`, which the seeded `q:` already holds.
+        let n = plan_names(&[r"D:\Q&A"]);
+        assert_eq!(n.len(), 1);
+        assert_unique(&n);
+        for p in [r"C:\Übungen", r"C:\(archive)"] {
+            let n = plan_names(&[p]);
+            assert_eq!(n.len(), 1);
+            assert_unique(&n);
+        }
+    }
+
+    #[test]
+    fn several_non_ascii_folders_in_one_plan() {
+        let n = plan_names(&[
+            r"C:\Übungen",
+            r"C:\Ärzte",
+            r"D:\Öl",
+            r"D:\日本語",
+            r"E:\Übungen",
+        ]);
+        assert_eq!(n.len(), 5);
+        assert_unique(&n);
+        assert_eq!(n[0], "Übungen", "the first name is unchanged");
+    }
+
+    #[test]
+    fn sixteen_colliding_folders() {
+        let items: Vec<String> = (0..MAX_FOLDER_DRIVES + 2)
+            .map(|i| format!(r"C:\d{i}\Q&A"))
+            .collect();
+        let n: Vec<String> = within(move || {
+            let p = plan_windows_drives(&RedirectDrives::List(items));
+            assert_eq!(p.over_limit, 2);
+            p.folders.into_iter().map(|f| f.name).collect()
+        });
+        assert_eq!(n.len(), MAX_FOLDER_DRIVES);
+        assert_unique(&n);
+    }
+
+    #[test]
+    fn symbols_only_folders() {
+        let n = plan_names(&[r"C:\&&&", r"C:\a\###", r"C:\b\(((", r"C:\c\&&&"]);
+        assert_eq!(n.len(), 4);
+        assert_unique(&n);
+    }
+
+    #[test]
+    fn unique_name_always_terminates() {
+        // Pre-fill with names whose DOS prefix cannot be changed by a suffix.
+        let taken: HashSet<String> = ["drive", "q", "übungen"].map(str::to_owned).into();
+        for name in ["Q&A", "Übungen", "(archive)", "&&&"] {
+            let u = within({
+                let taken = taken.clone();
+                move || unique_name(name, &taken)
+            });
+            assert!(!taken.contains(&u.to_lowercase()), "{u}");
+            assert!(
+                !taken.iter().any(|t| dos_prefix(t) == dos_prefix(&u)),
+                "{u}"
+            );
+            assert!(u.contains(name), "{u} lost the folder name {name}");
+        }
+        // Names that work today keep their form.
+        let taken: HashSet<String> = ["docs".to_owned()].into();
+        assert_eq!(unique_name("Docs", &taken), "Docs_2");
+        assert_eq!(unique_name("Fresh", &taken), "Fresh");
+    }
+
+    #[test]
+    fn classify_separator_positions() {
+        use DriveEntry::*;
+        // One separator after the colon is required; one trailing separator is fine.
+        assert_eq!(
+            classify_drive_entry(r"C:\Users\me"),
+            Folder(r"C:\Users\me".into())
+        );
+        assert_eq!(
+            classify_drive_entry(r"C:\Users\me\"),
+            Folder(r"C:\Users\me".into())
+        );
+        assert_eq!(classify_drive_entry(r"C:\"), Letter('C'));
+        for bad in [
+            r"C:\\Users\me",  // doubled leading separator
+            r"C:\Users\\me",  // doubled inner separator
+            r"C:\Users\me\\", // doubled trailing separator
+            r"C:\\",          // only separators
+            "C://Users/me",
+            "C:/Users//me",
+            "C:/Users/me//",
+        ] {
+            assert!(matches!(classify_drive_entry(bad), Invalid(_)), "{bad:?}");
+        }
     }
 }
