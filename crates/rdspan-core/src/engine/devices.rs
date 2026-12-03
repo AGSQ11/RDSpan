@@ -409,6 +409,22 @@ impl PollTicker {
     }
 }
 
+/// Drive letter device ids (1 to 26) in `current` that a backend built with the ids in
+/// `built` has not announced. A hot-plug command that reaches the session loop before the
+/// RDPDR channel is attached to the active stage is dropped, so after the logon the
+/// connection announces what is selected and mapped now but was not part of the initial
+/// announcement. Announcing an id that is already live is a no-op upstream. Sorted, unique.
+pub fn unannounced_drive_ids(current: &[u32], built: &[u32]) -> Vec<u32> {
+    let mut ids: Vec<u32> = current
+        .iter()
+        .copied()
+        .filter(|id| (1..=26).contains(id) && !built.contains(id))
+        .collect();
+    ids.sort_unstable();
+    ids.dedup();
+    ids
+}
+
 // ---------------------------------------------------------------------------------
 // Folder checks on Windows
 // ---------------------------------------------------------------------------------
@@ -635,6 +651,19 @@ mod tests {
             path: p.into(),
             name: "x".into(),
         }
+    }
+
+    #[test]
+    fn unannounced_ids_are_those_selected_now_but_not_built() {
+        assert_eq!(unannounced_drive_ids(&[], &[]), Vec::<u32>::new());
+        // Built with C: and D:, E: arrived during the handshake.
+        assert_eq!(unannounced_drive_ids(&[3, 4, 5], &[3, 4]), vec![5]);
+        // Nothing new: nothing to announce.
+        assert!(unannounced_drive_ids(&[3, 4], &[3, 4]).is_empty());
+        // A drive removed again is not in `current` and is not announced.
+        assert!(unannounced_drive_ids(&[3], &[3, 4]).is_empty());
+        // Folder ids (27 and up) and 0 are never letters; duplicates collapse; sorted.
+        assert_eq!(unannounced_drive_ids(&[27, 0, 6, 5, 6], &[]), vec![5, 6]);
     }
 
     #[test]

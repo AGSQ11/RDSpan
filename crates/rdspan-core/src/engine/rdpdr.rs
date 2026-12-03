@@ -290,7 +290,7 @@ fn read_mounts() -> Vec<MountEntry> {
 
 /// Display name for a drive rooted at `path`: the last path component (`/` is `root`),
 /// with characters Windows forbids in names replaced by `_`, at most
-/// [`MAX_DRIVE_NAME`] characters; `drive` when nothing is left. `home` marks the user's
+/// [`MAX_DRIVE_NAME`](super::devices::MAX_DRIVE_NAME) characters; `drive` when nothing is left. `home` marks the user's
 /// home directory, which is always called `home`.
 pub fn drive_name_for(path: &Path, home: Option<&Path>) -> String {
     if home.is_some_and(|h| h == path) {

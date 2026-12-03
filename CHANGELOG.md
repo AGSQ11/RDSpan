@@ -15,6 +15,7 @@ All notable changes to RDSpan are listed here. The format follows
 ### Fixed
 - Drive names: a folder name whose DOS name cannot be changed by a `_2` suffix (`Q&A`, `Übungen`, `(archive)`, names starting with a non-ASCII character or a symbol) no longer ends up as `Q_10000` or `_100000` after up to about 100000 attempts; the counter now goes in front (`2_Q&A`) and the search is bounded. This also applies to Linux when two shares have such a name (for example two sticks called `Übungen`); names that were already unique are unchanged.
 - `drivestoredirect` on Windows: `C:\\Users\me` is now refused like `C:\Users\\me` (empty path component); one trailing separator is still accepted, and `C:\\` is no longer read as the drive `C:`.
+- Windows drives: a drive plugged in while the connection is being made (before the logon) is now announced after the logon; before, the hot-plug command was dropped with the other internal commands queued while connecting. The Linux mount watcher has the same gap and is unchanged.
 - Non-Unix, non-Windows targets now stop with a readable `compile_error!` in `engine/mod.rs`.
 
 ### Changed
@@ -24,7 +25,7 @@ All notable changes to RDSpan are listed here. The format follows
 
 ### Known issues
 - Printers, serial ports and smart cards are not implemented in RDSpan on Windows yet (upstream supports them).
-- Windows drive redirection is compiled and partly unit tested (pure logic only, see Added), not verified on a real Windows host. UNC folders and share roots that are, or lie below, symbolic links or junctions (including volume mount folders) are not supported: the folder is validated up front and skipped with a log line, because upstream refuses reparse points in any part of the path on every access. Folders inside the Windows 11 `OneDrive` folder are expected to be skipped this way; not yet verified on Windows 11.
+- Windows drive redirection is compiled and partly unit tested (pure logic only, see Added), not verified on a real Windows host. A folder entry is redirected only if it is an absolute `X:\folder` path (UNC paths such as `\\server\share`, `\\?\` and `\\.\` paths, relative paths and drive-relative paths such as `C:docs` are refused), with no `.`, `..` or empty component, no stream or wildcard syntax (`:`, `*`, `?`) or other character Windows forbids in names (`<`, `>`, `"`, `|`, control characters), and no component ending in a space or a dot; it must name an existing directory, have no reparse point (symbolic link, junction, volume mount folder, the Windows 11 `OneDrive` folder) in the path, and fit the limit of 16 folders. Anything else is skipped with a log line (`drive entry not usable` for the syntax rules, `drive folder skipped` after the file system check, `folder limit reached` beyond 16) and drive letters keep working, so `drivestoredirect:s:\\server\share\docs` is refused, not shared. Upstream refuses reparse points in any part of the path on every access, hence the up-front check. Folders inside the Windows 11 `OneDrive` folder are expected to be skipped this way; not yet verified on Windows 11.
 
 ## [1.1.1] - 2026-12-03
 

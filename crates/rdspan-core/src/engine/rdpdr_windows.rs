@@ -23,6 +23,10 @@
 //!   worker threads and are only collected by `Rdpdr::poll_deferred_messages`, which has no
 //!   wake-up callback. A small thread per connection ([`spawn_deferred_poller`]) queues that
 //!   call every [`DEFERRED_POLL_INTERVAL`] until the connection is gone.
+//! * The session loop drops internal commands queued while the connection is being made,
+//!   so a drive plugged in during the handshake is not announced by the watcher's command.
+//!   On the first logon the backend therefore queues a catch-up ([`resync_command`]) that
+//!   announces the selected, mapped drives it was not built with.
 //!
 //! # Path confinement (upstream behaviour, read from `ironrdp-rdpdr-native` 0.9.0)
 //!
@@ -56,8 +60,8 @@ use ironrdp_rdpdr::pdu::esc::{ScardCall, ScardIoCtlCode};
 use ironrdp_rdpdr::pdu::esp::PortIoRequest;
 use ironrdp_rdpdr::{Rdpdr, RdpdrBackend, RdpdrBackendFactory};
 use ironrdp_rdpdr_native::{
-    FIRST_NAMED_DRIVE_DEVICE_ID, LogicalDriveChange, LogicalDriveSelection, LogicalDriveWatcher,
-    RedirectedDrive, WindowsRdpdrBackendFactory,
+    FIRST_NAMED_DRIVE_DEVICE_ID, LogicalDrive, LogicalDriveChange, LogicalDriveSelection,
+    LogicalDriveWatcher, RedirectedDrive, WindowsRdpdrBackendFactory,
 };
 use ironrdp_svc::{SvcMessage, SvcProcessorMessages};
 use tokio::sync::mpsc;
@@ -68,6 +72,7 @@ use super::config::client_name;
 use super::devices::{
     DEFERRED_POLL_INTERVAL, DeviceSupport, PollTicker, SkippedFolder, WinFolder, WindowsDrivePlan,
     apply_folder_check, explicitly_requested_unsupported, plan_windows_drives, reparse_ancestor,
+    unannounced_drive_ids,
 };
 use crate::settings::ConnectionSettings;
 
@@ -242,6 +247,7 @@ fn stage_cmd_for(
     let token = Weak::clone(token);
     SessionInput::Internal(InternalCommand::WithStage(Box::new(move |stage| {
         let Some(rdpdr) = stage.get_svc_processor_mut::<Rdpdr>() else {
+            debug!("rdpdr command dropped: the channel is not attached to the stage");
             return Ok(Vec::new());
         };
         let live = rdpdr
@@ -276,6 +282,48 @@ struct WatchedBackend {
     inner: Box<dyn RdpdrBackend>,
     token: ConnectionToken,
     _watcher: Option<DropOnThread<LogicalDriveWatcher>>,
+    /// Hot plug only: what to re-check once the user has logged on. Taken on first use.
+    resync: Option<Resync>,
+}
+
+/// Catch-up for drives that arrived before the channel was attached to the active stage.
+/// The session loop drops internal commands queued while the connection is being made, so
+/// a drive plugged in during the handshake would never be announced on this connection
+/// (the backend was built from the earlier snapshot, the shared selection already holds
+/// the new letter). After the logon the channel is attached: [`resync_command`] announces
+/// what is selected and mapped now but was not built in.
+#[derive(Debug)]
+struct Resync {
+    tx: mpsc::UnboundedSender<SessionInput>,
+    selection: LogicalDriveSelection,
+    /// Device ids announced when the backend was built.
+    built: Vec<u32>,
+}
+
+/// Command that announces the drives in `selection` that are mapped now and not in
+/// `built`. Announcing a live id is a no-op, so a drive the watcher announced meanwhile is
+/// not announced twice.
+fn resync_command(
+    token: &Weak<()>,
+    selection: LogicalDriveSelection,
+    built: Vec<u32>,
+) -> SessionInput {
+    stage_cmd_for(token, move |rdpdr| {
+        let current: Vec<u32> = selection
+            .mapped()
+            .iter()
+            .map(LogicalDrive::device_id)
+            .collect();
+        let mut msgs = Vec::new();
+        for id in unannounced_drive_ids(&current, &built) {
+            let Some(d) = LogicalDrive::from_device_id(id) else {
+                continue;
+            };
+            info!(drive = %d, id, "drive arrived during the handshake; announcing");
+            msgs.extend(rdpdr.add_dynamic_drive(id, d.display_name())?);
+        }
+        Ok(msgs)
+    })
 }
 
 /// Drops its value on a plain thread. `LogicalDriveWatcher::drop` joins the watcher
@@ -298,8 +346,10 @@ impl<T: Send + 'static> Drop for DropOnThread<T> {
 /// Queue `Rdpdr::poll_deferred_messages` for the session loop every
 /// [`DEFERRED_POLL_INTERVAL`] while the connection of `token` lives. The thread holds only
 /// a weak reference to the token, so it ends within one interval after the backend is
-/// dropped (or at once when the session channel is closed); it is detached and never keeps
-/// the engine alive. Each tick is one queued closure that finds an empty queue in the
+/// dropped (or at once when the session loop has gone and its receiver is dropped). It is
+/// detached. Holding a sender does not keep the session loop alive: the loop ends on
+/// `Disconnect` (the router sends one when the UI goes away), never on the channel
+/// closing, because the engine context keeps a sender of its own for the whole run. Each tick is one queued closure that finds an empty queue in the
 /// normal case.
 fn spawn_deferred_poller(token: &ConnectionToken, tx: mpsc::UnboundedSender<SessionInput>) {
     let ticker = PollTicker::new(token);
@@ -389,6 +439,11 @@ impl RdpdrBackend for WatchedBackend {
     }
 
     fn handle_user_logged_on(&mut self, rdpdr: &mut Rdpdr) -> PduResult<Vec<SvcMessage>> {
+        // `rdpdr` has no backend while this runs, so the catch-up is queued for the loop.
+        if let Some(r) = self.resync.take() {
+            let cmd = resync_command(&Arc::downgrade(&self.token), r.selection, r.built);
+            let _ = r.tx.send(cmd);
+        }
         self.inner.handle_user_logged_on(rdpdr)
     }
 
@@ -489,10 +544,17 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
         .ok()
     });
     spawn_deferred_poller(&token, ctx.session_tx.clone());
+    let watcher = watcher.flatten();
+    let resync = watcher.is_some().then(|| Resync {
+        tx: ctx.session_tx.clone(),
+        selection: plan.selection.clone(),
+        built: initial.iter().map(|(id, _)| *id).collect(),
+    });
     let backend = WatchedBackend {
         inner: backend,
         token,
-        _watcher: watcher.flatten().map(|w| DropOnThread(Some(w))),
+        _watcher: watcher.map(|w| DropOnThread(Some(w))),
+        resync,
     };
     Some(Rdpdr::new(Box::new(backend), client_name()).with_drives(Some(initial)))
 }
