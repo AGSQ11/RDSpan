@@ -18,7 +18,7 @@ RDSpan is a desktop client for Remote Desktop servers that looks and works like 
 
 - **Windows drive redirection (implemented, not verified on a real Windows host)**: the Windows build now redirects drive letters, folders, `*` and `DynamicDrives` through `ironrdp-rdpdr-native`. It compiles and its setting parser is unit tested, but it has never run on a Windows host; the checklist is [docs/TESTPLAN.md](docs/TESTPLAN.md) section 5.6.
 - **Local Resources on Windows**: the Printers, Smart cards and Ports controls are greyed out with the tooltip "Not available in the Windows build yet" (their saved values are kept). There is no banner in the session.
-- **Known issues**: printers, serial ports and smart cards are not implemented in RDSpan on Windows yet; Windows drives are untested on a real host. A folder below a reparse point, such as one inside the `OneDrive` folder of Windows 11, is refused by the upstream backend and skipped with a log line (`drive folder skipped`); share a drive letter instead.
+- **Known issues**: printers, serial ports and smart cards are not implemented in RDSpan on Windows yet; Windows drives are untested on a real host. Folders are validated up front (existing directory, no reparse point in the path, within the folder limit) and skipped with a log line (`drive folder skipped`) otherwise; this includes folders inside the `OneDrive` folder of Windows 11 and volume mount folders, so share a drive letter instead. Whether OneDrive folders behave this way on a real Windows 11 host is still to be verified.
 
 ## What's new in 1.1.1
 
@@ -88,7 +88,7 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | Microphone | Done | Channel liveness tested against xrdp; captured audio content never verified. |
 | Keyboard: Windows key and shortcuts | Partial | mstsc key equivalents and screenshot shortcuts (see [Keyboard shortcuts](#keyboard-shortcuts)). Wayland needs compositor support for shortcut inhibit; verified under sway only |
 | Clipboard: text, images, files | Done | Files both ways (`text/uri-list` and FileGroupDescriptorW); received files go to a private cache dir; caps: 2 GiB and 10 000 entries per paste, 30 s stall timeout. No live file paste test. |
-| Drives | Done (Linux), Implemented, untested (Windows) | Linux: `*`, lists, hot plug of `/media`, `/run/media`, `/mnt`; symlinks not followed. Windows: drive letters (`C:\`), folders (`C:\Users\me\Docs`), `*` and `DynamicDrives` through `ironrdp-rdpdr-native`; reparse points (symlinks, junctions) are not followed and UNC folders are refused. Compiled and unit tested for the setting parser only: it has never run on a real Windows host (see docs/TESTPLAN.md section 5.6). |
+| Drives | Done (Linux), Implemented, untested (Windows) | Linux: `*`, lists, hot plug of `/media`, `/run/media`, `/mnt`; symlinks not followed. Windows: drive letters (`C:\`), folders (`C:\Users\me\Docs`), `*` and `DynamicDrives` through `ironrdp-rdpdr-native`; reparse points (symlinks, junctions) are not followed, folders below a reparse point and UNC folders are skipped. Compiled and unit tested for the setting parser and the up-front check logic only: it has never run on a real Windows host (see docs/TESTPLAN.md section 5.6). |
 | Printers | Partial (Linux only) | CUPS, PostScript queue only. No raw drivers. On Windows nothing is redirected and the session shows a notice. |
 | Smart cards (redirection) | Partial (Linux only) | PC/SC. Never tried with a physical reader or a Windows server. On Windows nothing is redirected and the session shows a notice. |
 | Smart card logon at connect time | Not possible | PC/SC cannot export the private key CredSSP needs |
@@ -478,12 +478,12 @@ MIT - see [LICENSE](LICENSE).
 
 | Language | Lines |
 |---|---|
-| Rust, `crates/rdspan-core/src` | 28,937 |
+| Rust, `crates/rdspan-core/src` | 29,009 |
 | Rust, `crates/rdspan/src` | 13,728 |
 | Rust, integration tests (`crates/*/tests`, `.rs` files only) | 2,433 |
 | Rust, vendored `ironrdp-connector` (upstream code plus one patch) | 5,437 |
 | Shell, Python, YAML, TOML | 1,604 |
-| Markdown | 1,534 |
-| **Total** | **53,673** |
+| Markdown | 1,535 |
+| **Total** | **53,746** |
 
-<sub>Lines are counted with `git ls-files` and `cat | wc -l` on the tracked files of this branch after the commit that added Windows drive redirection, so blank lines and comments are included. Rust rows count `.rs` files only (test fixtures such as `.rdp` and `.h264` files are not counted). The Shell, Python, YAML and TOML row counts every tracked `.sh`, `.py`, `.yml` and `.toml` file, including the vendored crate's `Cargo.toml`. The Markdown row counts every tracked `.md` file except the vendored crate's own `CHANGELOG.md` and `README.md` (upstream documentation); screenshots and licence files are not counted. `tokei` was not available. The tree has 402 `#[test]` attributes in `crates/`; most of the live tests are off by default (see [Testing](#testing)). Reproduce with `c(){ git ls-files -z -- "$@" | xargs -0 cat | wc -l; }; c 'crates/rdspan-core/src/*.rs'; c 'crates/rdspan/src/*.rs'; c 'crates/*/tests/*.rs'; c 'vendor/ironrdp-connector/src/*.rs'; c '*.sh' '*.py' '*.yml' '*.toml'; c '*.md' ':!vendor/ironrdp-connector/*'; git grep -h '#\[test\]' -- crates | wc -l`.</sub>
+<sub>Lines are counted with `git ls-files` and `cat | wc -l` on the tracked files of this branch after the commit that added Windows drive redirection, so blank lines and comments are included. Rust rows count `.rs` files only (test fixtures such as `.rdp` and `.h264` files are not counted). The Shell, Python, YAML and TOML row counts every tracked `.sh`, `.py`, `.yml` and `.toml` file, including the vendored crate's `Cargo.toml`. The Markdown row counts every tracked `.md` file except the vendored crate's own `CHANGELOG.md` and `README.md` (upstream documentation); screenshots and licence files are not counted. `tokei` was not available. The tree has 404 `#[test]` attributes in `crates/`; most of the live tests are off by default (see [Testing](#testing)). Reproduce with `c(){ git ls-files -z -- "$@" | xargs -0 cat | wc -l; }; c 'crates/rdspan-core/src/*.rs'; c 'crates/rdspan/src/*.rs'; c 'crates/*/tests/*.rs'; c 'vendor/ironrdp-connector/src/*.rs'; c '*.sh' '*.py' '*.yml' '*.toml'; c '*.md' ':!vendor/ironrdp-connector/*'; git grep -h '#\[test\]' -- crates | wc -l`.</sub>

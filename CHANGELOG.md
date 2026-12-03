@@ -14,11 +14,12 @@ All notable changes to RDSpan are listed here. The format follows
 
 ### Changed
 - The Windows RDPDR stub (`rdpdr_stub.rs`) is replaced by `rdpdr_windows.rs`; its claim that the native backend is Unix only was wrong.
+- Windows drives: the hot-plug watcher and queued commands hold only a weak connection token, so a watcher stuck on a dead network drive no longer keeps the old poller running.
 - Windows drives: when the 5 s folder check times out only the folders are dropped; drive letters, `*` and `DynamicDrives` stay. Skipped folders are logged with their path. The drive watcher is stopped on a plain thread so a dead network drive cannot stall the async runtime.
 
 ### Known issues
 - Printers, serial ports and smart cards are not implemented in RDSpan on Windows yet (upstream supports them).
-- Windows drive redirection is compiled and unit tested only, not verified on a real Windows host. UNC folders and share roots that are, or lie below, symbolic links or junctions are not supported (this includes folders inside the Windows 11 `OneDrive` folder); they are skipped with a log line.
+- Windows drive redirection is compiled and unit tested only, not verified on a real Windows host. UNC folders and share roots that are, or lie below, symbolic links or junctions (including volume mount folders) are not supported: the folder is validated up front and skipped with a log line, because upstream refuses reparse points in any part of the path on every access. Folders inside the Windows 11 `OneDrive` folder are expected to be skipped this way; not yet verified on Windows 11.
 
 ## [1.1.1] - 2026-12-03
 

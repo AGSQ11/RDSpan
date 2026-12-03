@@ -28,18 +28,22 @@
 //!
 //! Server paths are validated before use (no `..`, `.`, rooted or UNC forms, DOS device
 //! names, stream syntax limited to the last component) and opened one component at a time
-//! relative to the share's root handle, never joined into a host path. Reparse points
-//! (symbolic links and junctions) are not traversed, so, like the Linux code, links inside
-//! a share are not followed. The share root is opened without following reparse points
-//! anywhere in its path, so a folder below a reparse point (for example below the
-//! `OneDrive` folder of Windows 11) is refused; [`prepare`] opens each root up front, on a
-//! blocking thread, skips refused folders with a warning and keeps them in
-//! [`RdpdrPlan::skipped`]. UNC roots are not supported.
+//! relative to the share's root, never joined into a host path. Reparse points (symbolic
+//! links and junctions) are not traversed, so, like the Linux code, links inside a share
+//! are not followed. Upstream only parses the folder into an NT path when the share is
+//! created (`RedirectedDrive::new` makes no file system call); each access then opens the
+//! whole root path with `OBJ_DONT_REPARSE`, so a reparse point in ANY component of the
+//! path (for example the `OneDrive` folder of Windows 11, a junction, a volume mount
+//! folder) makes every access fail. [`prepare`] therefore validates each folder up front,
+//! on a blocking thread: it must be an existing directory, neither it nor any parent below
+//! the drive root may be a reparse point, and the folder limit applies. Other folders are
+//! skipped with a warning and kept in [`RdpdrPlan::skipped`]. The server-side confinement
+//! itself is done by upstream on every access. UNC roots are not supported.
 //!
 //! This module is compile-checked only; it has not run on a Windows host.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use ironrdp_core::impl_as_any;
@@ -63,7 +67,7 @@ use super::channels::{EngineContext, InternalCommand, SessionInput};
 use super::config::client_name;
 use super::devices::{
     DEFERRED_POLL_INTERVAL, DeviceSupport, PollTicker, SkippedFolder, WinFolder, WindowsDrivePlan,
-    apply_folder_check, explicitly_requested_unsupported, plan_windows_drives,
+    apply_folder_check, explicitly_requested_unsupported, plan_windows_drives, reparse_ancestor,
 };
 use crate::settings::ConnectionSettings;
 
@@ -81,18 +85,21 @@ pub struct RdpdrPlan {
     /// Letters selected for redirection. Shared by every connection of this session so a
     /// drive that arrived earlier is announced again after an automatic reconnect.
     selection: LogicalDriveSelection,
-    /// Folder shares that passed the checks, opened once already (ids from
-    /// `FIRST_NAMED_DRIVE_DEVICE_ID`, in the order of `drives.folders`).
+    /// Folder shares that passed the up-front checks (ids from
+    /// `FIRST_NAMED_DRIVE_DEVICE_ID`, in the order of `drives.folders`). Upstream opens the
+    /// root again on every access.
     folder_drives: Vec<RedirectedDrive>,
     /// Folders that were not redirected and why, kept so the UI can show them later.
     #[expect(dead_code, reason = "kept for a UI that lists skipped folders")]
     pub skipped: Vec<SkippedFolder>,
 }
 
-/// Why a folder cannot be served, or the opened share. Runs blocking file system calls.
+/// Why a folder cannot be served, or its share. Runs blocking file system calls (the
+/// caller applies the deadline).
 fn check_folder(id: u32, f: &WinFolder) -> Result<RedirectedDrive, String> {
     use std::os::windows::fs::MetadataExt;
-    match std::fs::symlink_metadata(Path::new(&f.path)) {
+    let path = Path::new(&f.path);
+    match std::fs::symlink_metadata(path) {
         Ok(m) if m.file_attributes() & REPARSE_POINT != 0 => {
             return Err("it is a symbolic link or junction".to_owned());
         }
@@ -100,13 +107,30 @@ fn check_folder(id: u32, f: &WinFolder) -> Result<RedirectedDrive, String> {
         Ok(_) => {}
         Err(err) => return Err(format!("it cannot be read: {err}")),
     }
-    // The upstream open refuses a root below any reparse point (a OneDrive folder, a
-    // junction higher up) and a folder it cannot open.
-    RedirectedDrive::new(id, f.name.clone(), &f.path, false).map_err(|e| {
-        format!(
-            "{e}; a reparse point (such as the OneDrive folder) higher in the path also causes this"
-        )
-    })
+    // Upstream opens the whole root path without following reparse points on every
+    // access, so a reparse point in any parent below the drive root (OneDrive folder,
+    // junction, volume mount folder) would make every access fail. A parent that cannot
+    // be read is left to upstream.
+    let parents: Vec<(String, bool)> = path
+        .ancestors()
+        .skip(1)
+        .filter(|a| a.parent().is_some())
+        .filter_map(|a| {
+            let m = std::fs::symlink_metadata(a).ok()?;
+            Some((
+                a.display().to_string(),
+                m.file_attributes() & REPARSE_POINT != 0,
+            ))
+        })
+        .collect();
+    if let Some(parent) = reparse_ancestor(&parents) {
+        warn!(entry = %f.path, %parent, "drive folder is below a reparse point");
+        return Err(format!(
+            "{parent} is a reparse point (symbolic link, junction or similar, such as the OneDrive folder) and cannot be served below"
+        ));
+    }
+    RedirectedDrive::new(id, f.name.clone(), &f.path, false)
+        .map_err(|e| format!("the path is not accepted: {e}"))
 }
 
 /// Check the folders one by one: those that can be served with their opened share, and
@@ -204,20 +228,22 @@ pub async fn prepare(settings: &ConnectionSettings) -> RdpdrPlan {
 type ConnectionToken = Arc<()>;
 
 /// Command for the session loop that runs `f` on the channel when `token` belongs to the
-/// live backend. A failure is logged, never propagated: a failed hot-plug must not end the
-/// session.
+/// live backend. The queued closure holds the token only weakly (the allocation stays
+/// valid while a `Weak` exists, so the pointer comparison is sound), so nothing queued or
+/// stuck elsewhere keeps a dead connection alive. A failure is logged, never propagated: a
+/// failed hot-plug must not end the session.
 fn stage_cmd_for(
-    token: &ConnectionToken,
+    token: &Weak<()>,
     f: impl FnOnce(&mut Rdpdr) -> PduResult<Vec<SvcMessage>> + Send + 'static,
 ) -> SessionInput {
-    let token = Arc::clone(token);
+    let token = Weak::clone(token);
     SessionInput::Internal(InternalCommand::WithStage(Box::new(move |stage| {
         let Some(rdpdr) = stage.get_svc_processor_mut::<Rdpdr>() else {
             return Ok(Vec::new());
         };
         let live = rdpdr
             .downcast_backend::<WatchedBackend>()
-            .is_some_and(|b| Arc::ptr_eq(&b.token, &token));
+            .is_some_and(|b| Weak::ptr_eq(&Arc::downgrade(&b.token), &token));
         if !live {
             debug!("stale rdpdr command dropped");
             return Ok(Vec::new());
@@ -283,9 +309,9 @@ fn spawn_deferred_poller(token: &ConnectionToken, tx: mpsc::UnboundedSender<Sess
                 let Some(live) = ticker.token(sent) else {
                     break;
                 };
-                sent = tx
-                    .send(stage_cmd_for(&live, |r| r.poll_deferred_messages()))
-                    .is_ok();
+                let cmd = stage_cmd_for(&Arc::downgrade(&live), |r| r.poll_deferred_messages());
+                drop(live);
+                sent = tx.send(cmd).is_ok();
             }
         });
     if let Err(e) = spawned {
@@ -434,8 +460,14 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
     let token: ConnectionToken = Arc::new(());
     let watcher = plan.drives.dynamic.then(|| {
         let tx = ctx.session_tx.clone();
-        let t = Arc::clone(&token);
+        // Weak: a watcher stuck on a dead network drive outlives the connection (it is
+        // dropped on a detached thread) and must not keep the token, and with it the
+        // poller, alive.
+        let t = Arc::downgrade(&token);
         LogicalDriveWatcher::spawn(plan.selection.clone(), move |change| {
+            if t.upgrade().is_none() {
+                return true; // connection gone: nothing to announce
+            }
             let cmd = match change {
                 LogicalDriveChange::Arrived(d) => {
                     info!(drive = %d, id = d.device_id(), "new drive; announcing");
@@ -453,12 +485,11 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
         .map_err(|e| warn!(error = %e, "cannot start the drive watcher; drives will not hot-plug"))
         .ok()
     });
-    let token_for_poller = Arc::clone(&token);
+    spawn_deferred_poller(&token, ctx.session_tx.clone());
     let backend = WatchedBackend {
         inner: backend,
         token,
         _watcher: watcher.flatten().map(|w| DropOnThread(Some(w))),
     };
-    spawn_deferred_poller(&token_for_poller, ctx.session_tx.clone());
     Some(Rdpdr::new(Box::new(backend), client_name()).with_drives(Some(initial)))
 }

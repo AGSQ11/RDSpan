@@ -395,6 +395,18 @@ impl PollTicker {
 // Folder checks on Windows
 // ---------------------------------------------------------------------------------
 
+/// The first folder in `ancestors` (the parents of a share root below the drive root,
+/// nearest first, each with whether it is a reparse point) that is a reparse point. The
+/// upstream backend opens the whole root path without following reparse points, so a share
+/// below one (the `OneDrive` folder of Windows 11, a junction, a volume mount folder) can
+/// never be accessed and is refused up front.
+pub fn reparse_ancestor(ancestors: &[(String, bool)]) -> Option<&str> {
+    ancestors
+        .iter()
+        .find(|(_, reparse)| *reparse)
+        .map(|(path, _)| path.as_str())
+}
+
 /// A folder that was not redirected, with the reason.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkippedFolder {
@@ -621,6 +633,35 @@ mod tests {
         // A later connection has a different token and does not revive the old ticker.
         let next = std::sync::Arc::new(());
         assert!(t.token(true).is_none() && PollTicker::new(&next).token(true).is_some());
+    }
+
+    #[test]
+    fn ticker_ends_when_only_weak_references_remain() {
+        // The hot-plug callback holds a weak token: it must not keep the poller alive.
+        let token = std::sync::Arc::new(());
+        let callback_side = std::sync::Arc::downgrade(&token);
+        let t = PollTicker::new(&token);
+        drop(token);
+        assert!(callback_side.upgrade().is_none());
+        assert!(t.token(true).is_none());
+    }
+
+    #[test]
+    fn reparse_ancestor_picks_the_nearest_reparse_point() {
+        let a = |p: &str, r: bool| (p.to_owned(), r);
+        assert_eq!(reparse_ancestor(&[]), None);
+        assert_eq!(
+            reparse_ancestor(&[a(r"C:\Users\u\OneDrive", false), a(r"C:\Users\u", false)]),
+            None
+        );
+        assert_eq!(
+            reparse_ancestor(&[
+                a(r"C:\Users\u\OneDrive", true),
+                a(r"C:\Users\u", false),
+                a(r"C:\Users", true),
+            ]),
+            Some(r"C:\Users\u\OneDrive")
+        );
     }
 
     #[test]
