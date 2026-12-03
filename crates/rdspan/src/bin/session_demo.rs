@@ -5,6 +5,9 @@
 #[path = "../clipboard/mod.rs"]
 mod clipboard;
 #[allow(dead_code)]
+#[path = "../keytrace.rs"]
+mod keytrace;
+#[allow(dead_code)]
 #[path = "../rail/mod.rs"]
 mod rail;
 #[allow(dead_code)]
@@ -368,8 +371,13 @@ fn spawn_engine(
 }
 
 fn main() -> glib::ExitCode {
+    keytrace::init();
+    let mut filter = tracing_subscriber::EnvFilter::from_default_env();
+    if keytrace::enabled() {
+        filter = filter.add_directive(format!("{}=info", keytrace::TARGET).parse().unwrap());
+    }
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
     let args = Args::parse();
@@ -377,6 +385,7 @@ fn main() -> glib::ExitCode {
         .application_id("io.github.agsq11.rdspan.sessiondemo")
         .build();
     app.connect_activate(move |app| {
+        keytrace::startup_line();
         let plan = if args.real_monitors {
             let mm = ConnectionSettings {
                 use_multimon: !args.span,

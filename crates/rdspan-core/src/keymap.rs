@@ -13,6 +13,7 @@
 //! [`PAUSE_SCANCODE`] (`0xE145`) with `extended: false`. The engine expands the
 //! sentinel into the E1 sequence (see `engine::input`).
 
+use std::collections::HashSet;
 use std::env;
 
 mod table {
@@ -42,11 +43,284 @@ pub fn evdev_to_rdp(evdev_code: u16) -> Option<RdpKey> {
         })
 }
 
-/// Map a GDK hardware keycode (evdev + 8) to an RDP key.
+/// Map a GDK hardware keycode to an RDP key. What the keycode means depends on the GDK
+/// backend: evdev + 8 on X11 and Wayland ([`x11_keycode_to_rdp`]), the Windows virtual-key
+/// code on the Win32 backend ([`win32_vk_to_rdp`], with `MapVirtualKeyW` for the layout
+/// dependent keys). This function picks the one of the platform it was compiled for.
 pub fn gdk_keycode_to_rdp(hardware_keycode: u32) -> Option<RdpKey> {
+    #[cfg(windows)]
+    {
+        win32_vk_to_rdp(hardware_keycode, native_vk_to_vsc)
+    }
+    #[cfg(not(windows))]
+    {
+        x11_keycode_to_rdp(hardware_keycode)
+    }
+}
+
+/// Map a GDK X11/Wayland hardware keycode (evdev + 8) to an RDP key.
+pub fn x11_keycode_to_rdp(hardware_keycode: u32) -> Option<RdpKey> {
     let evdev = hardware_keycode.checked_sub(8)?;
     evdev_to_rdp(u16::try_from(evdev).ok()?)
 }
+
+/// `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)` for the keyboard layout of the calling thread: the
+/// scancode in the low byte, `0xE0` or `0xE1` in the high byte for an extended key, 0 when
+/// there is none. A VK that does not tell left from right gives the left-hand scancode.
+#[cfg(windows)]
+fn native_vk_to_vsc(vk: u32) -> u32 {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW};
+    // SAFETY: plain value-in value-out call, no pointers.
+    unsafe { MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX) }
+}
+
+/// Windows virtual-key code to the evdev keycode of the same key, for the keys whose VK does
+/// not depend on the keyboard layout. The evdev table then gives the RDP scancode, so both
+/// platforms send the same thing for the same key.
+///
+/// The GDK Win32 backend reports the VK in `keycode`, but for the right-hand Ctrl, Shift and
+/// Alt it reports `VK_RCONTROL`, `VK_RSHIFT` and `VK_RMENU`; the left-hand ones arrive as the
+/// generic `VK_CONTROL`, `VK_SHIFT` and `VK_MENU`.
+fn vk_fixed_evdev(vk: u32) -> Option<u16> {
+    let e = match vk {
+        0x08 => 14,                              // VK_BACK
+        0x09 => 15,                              // VK_TAB
+        0x0C => 76,                              // VK_CLEAR (numpad 5, NumLock off)
+        0x0D => 28,                              // VK_RETURN (the numpad Enter looks the same here)
+        0x10 | 0xA0 => 42,                       // VK_SHIFT, VK_LSHIFT
+        0xA1 => 54,                              // VK_RSHIFT
+        0x11 | 0xA2 => 29,                       // VK_CONTROL, VK_LCONTROL
+        0xA3 => 97,                              // VK_RCONTROL
+        0x12 | 0xA4 => 56,                       // VK_MENU, VK_LMENU
+        0xA5 => 100,                             // VK_RMENU
+        0x13 => 119,                             // VK_PAUSE
+        0x14 => 58,                              // VK_CAPITAL
+        0x1B => 1,                               // VK_ESCAPE
+        0x20 => 57,                              // VK_SPACE
+        0x21 => 104,                             // VK_PRIOR
+        0x22 => 109,                             // VK_NEXT
+        0x23 => 107,                             // VK_END
+        0x24 => 102,                             // VK_HOME
+        0x25 => 105,                             // VK_LEFT
+        0x26 => 103,                             // VK_UP
+        0x27 => 106,                             // VK_RIGHT
+        0x28 => 108,                             // VK_DOWN
+        0x2C => 99,                              // VK_SNAPSHOT
+        0x2D => 110,                             // VK_INSERT
+        0x2E => 111,                             // VK_DELETE
+        0x5B => 125,                             // VK_LWIN
+        0x5C => 126,                             // VK_RWIN
+        0x5D => 127,                             // VK_APPS
+        0x60 => 82,                              // VK_NUMPAD0
+        0x61 => 79,                              // VK_NUMPAD1
+        0x62 => 80,                              // VK_NUMPAD2
+        0x63 => 81,                              // VK_NUMPAD3
+        0x64 => 75,                              // VK_NUMPAD4
+        0x65 => 76,                              // VK_NUMPAD5
+        0x66 => 77,                              // VK_NUMPAD6
+        0x67 => 71,                              // VK_NUMPAD7
+        0x68 => 72,                              // VK_NUMPAD8
+        0x69 => 73,                              // VK_NUMPAD9
+        0x6A => 55,                              // VK_MULTIPLY
+        0x6B => 78,                              // VK_ADD
+        0x6D => 74,                              // VK_SUBTRACT
+        0x6E => 83,                              // VK_DECIMAL
+        0x6F => 98,                              // VK_DIVIDE
+        0x70..=0x79 => 59 + (vk - 0x70) as u16,  // VK_F1..VK_F10
+        0x7A => 87,                              // VK_F11
+        0x7B => 88,                              // VK_F12
+        0x7C..=0x87 => 183 + (vk - 0x7C) as u16, // VK_F13..VK_F24
+        0x90 => 69,                              // VK_NUMLOCK
+        0x91 => 70,                              // VK_SCROLL
+        0xA6 => 158,                             // VK_BROWSER_BACK
+        0xA7 => 159,                             // VK_BROWSER_FORWARD
+        0xA9 => 128,                             // VK_BROWSER_STOP
+        0xAB => 156,                             // VK_BROWSER_FAVORITES
+        0xAC => 150,                             // VK_BROWSER_HOME
+        0xAD => 113,                             // VK_VOLUME_MUTE
+        0xAE => 114,                             // VK_VOLUME_DOWN
+        0xAF => 115,                             // VK_VOLUME_UP
+        0xB0 => 163,                             // VK_MEDIA_NEXT_TRACK
+        0xB1 => 165,                             // VK_MEDIA_PREV_TRACK
+        0xB3 => 164,                             // VK_MEDIA_PLAY_PAUSE
+        0xB4 => 155,                             // VK_LAUNCH_MAIL
+        0xB6 => 148,                             // VK_LAUNCH_APP1
+        0xB7 => 149,                             // VK_LAUNCH_APP2
+        _ => return None,
+    };
+    Some(e)
+}
+
+/// Keys whose VK follows the keyboard layout (letters, digits, the OEM punctuation keys), so
+/// the scancode, which is the physical position, has to come from the layout.
+fn vk_is_layout_dependent(vk: u32) -> bool {
+    matches!(vk, 0x30..=0x39 | 0x41..=0x5A | 0xBA..=0xC2 | 0xDB..=0xDF | 0xE2)
+}
+
+/// Map a Windows virtual-key code, as the GDK Win32 backend reports it in `keycode`, to an RDP
+/// key. `native` is `MapVirtualKeyW(vk, MAPVK_VK_TO_VSC_EX)`, passed in so this stays testable
+/// on any platform. Keys that are not layout dependent come from a fixed table; the others go
+/// through `native`, which inverts the active layout and so gives the physical key.
+///
+/// Known limits: GDK drops `KF_EXTENDED` for everything but the modifiers, so the numpad Enter
+/// is sent as Enter, and a numpad key with NumLock off (reported as Home, Insert, ...) as the
+/// extended navigation key. `VK_CANCEL` (Ctrl+Break) is E0 46.
+pub fn win32_vk_to_rdp(vk: u32, native: impl Fn(u32) -> u32) -> Option<RdpKey> {
+    if vk == 0x03 {
+        return Some(RdpKey {
+            scancode: 0x46,
+            extended: true,
+        });
+    }
+    if let Some(e) = vk_fixed_evdev(vk) {
+        return evdev_to_rdp(e);
+    }
+    if !vk_is_layout_dependent(vk) {
+        return None;
+    }
+    let r = native(vk);
+    let scancode = (r & 0xFF) as u16;
+    // A set-1 make code is 7 bits; anything above is not a key (fall back to Unicode).
+    if scancode == 0 || scancode > 0x7F {
+        return None;
+    }
+    match r >> 8 {
+        0 => Some(RdpKey {
+            scancode,
+            extended: false,
+        }),
+        0xE0 => Some(RdpKey {
+            scancode,
+            extended: true,
+        }),
+        _ => None,
+    }
+}
+
+/// Windows only: the VK of a key whose press never reaches the window (`VK_SNAPSHOT`: Windows
+/// delivers only the key-up for Print Screen, see Dear ImGui `imgui_impl_win32.cpp`). Returns
+/// the key to tap (press then release) when such a release arrives without a press.
+pub fn pressless_release_tap(windows: bool, keycode: u32) -> Option<RdpKey> {
+    if windows && keycode == 0x2C {
+        win32_vk_to_rdp(keycode, |_| 0)
+    } else {
+        None
+    }
+}
+
+/// Windows: whether `vk` is a key whose VK depends on NumLock or Shift (numpad keys and the
+/// navigation keys they turn into), the only keys whose VK can change between press and release.
+pub fn numlock_sensitive_vk(vk: u32) -> bool {
+    matches!(vk, 0x0C | 0x21..=0x28 | 0x2D | 0x2E | 0x60..=0x69 | 0x6E)
+}
+
+/// Windows only: a key's VK can change between press and release (numpad 7 pressed with
+/// NumLock on is `VK_NUMPAD7`, released after Shift went down it is `VK_HOME`). `held` is
+/// (keycode, scancode) of every key sent as pressed; `release_vk` is the VK of the release.
+/// Returns the keycode of the held key whose scancode equals `scancode`, ignoring the extended
+/// flag (the lowest keycode if several), only when `release_vk` is NumLock-sensitive: left and
+/// right Ctrl (and Alt) share a scancode, and must not alias each other.
+pub fn held_alias(
+    held: impl IntoIterator<Item = (u32, u16)>,
+    release_vk: u32,
+    scancode: u16,
+) -> Option<u32> {
+    if !numlock_sensitive_vk(release_vk) {
+        return None;
+    }
+    held.into_iter()
+        .filter(|(_, s)| *s == scancode)
+        .map(|(k, _)| k)
+        .min()
+}
+
+/// A key whose press is forwarded supersedes any stale "consumed" entry for its keycode, so
+/// its own release is not swallowed.
+pub fn begin_forwarded_press(consumed: &mut HashSet<u32>, keycode: u32) {
+    consumed.remove(&keycode);
+}
+
+/// Whether the release of `keycode` belongs to a press that was consumed locally (and so must
+/// not be forwarded), removing that entry. With `aliasing` (Windows, and the key was not sent
+/// as pressed) a NumLock-sensitive release also matches a consumed key with the same scancode,
+/// because the VK can change between press and release (End vs numpad 1 when Shift went up).
+pub fn take_consumed_release(
+    consumed: &mut HashSet<u32>,
+    keycode: u32,
+    aliasing: bool,
+    scancode_of: impl Fn(u32) -> Option<u16>,
+) -> bool {
+    if consumed.remove(&keycode) {
+        return true;
+    }
+    if !aliasing {
+        return false;
+    }
+    let Some(sc) = scancode_of(keycode) else {
+        return false;
+    };
+    let held: Vec<(u32, u16)> = consumed
+        .iter()
+        .filter_map(|&k| Some((k, scancode_of(k)?)))
+        .collect();
+    match held_alias(held, keycode, sc) {
+        Some(k) => consumed.remove(&k),
+        None => false,
+    }
+}
+
+/// Hardware keycodes of the keys the GUI checks by keycode (in addition to the keyval), in the
+/// numbering of one GDK backend.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HwKeys {
+    pub page_up: u32,
+    pub page_down: u32,
+    pub insert: u32,
+    pub home: u32,
+    pub pause: u32,
+    /// A second code that counts as Pause: Windows reports Ctrl+Pause as `VK_CANCEL`.
+    pub pause_alt: u32,
+    pub end: u32,
+    pub kp_add: u32,
+    pub kp_subtract: u32,
+    /// Left and right Ctrl and Alt.
+    pub ctrl_alt: [u32; 4],
+}
+
+/// X11 and Wayland: evdev + 8.
+pub const X11_HW_KEYS: HwKeys = HwKeys {
+    page_up: 112,
+    page_down: 117,
+    insert: 118,
+    home: 110,
+    pause: 127,
+    pause_alt: 127,
+    end: 115,
+    kp_add: 86,
+    kp_subtract: 82,
+    ctrl_alt: [37, 105, 64, 108],
+};
+
+/// Windows: virtual-key codes (left Ctrl and Alt arrive as the generic `VK_CONTROL`/`VK_MENU`).
+pub const WIN32_HW_KEYS: HwKeys = HwKeys {
+    page_up: 0x21,
+    page_down: 0x22,
+    insert: 0x2D,
+    home: 0x24,
+    pause: 0x13,
+    pause_alt: 0x03,
+    end: 0x23,
+    kp_add: 0x6B,
+    kp_subtract: 0x6D,
+    ctrl_alt: [0x11, 0xA3, 0x12, 0xA5],
+};
+
+/// The keycodes of the platform this was compiled for.
+pub const NATIVE_HW_KEYS: HwKeys = if cfg!(windows) {
+    WIN32_HW_KEYS
+} else {
+    X11_HW_KEYS
+};
 
 /// Windows keyboard layout identifier (KLID) for a language/country, e.g. `"de"` -> 0x0407.
 fn klid_for(tag: &str) -> Option<u32> {
@@ -376,12 +650,210 @@ mod tests {
 
     #[test]
     fn gdk_offset_and_unmapped() {
-        assert_eq!(gdk_keycode_to_rdp(38), k(0x1E, false)); // A is 38 in GDK
-        assert_eq!(gdk_keycode_to_rdp(9), k(0x01, false)); // Esc
-        assert_eq!(gdk_keycode_to_rdp(3), None); // below the offset
-        assert_eq!(gdk_keycode_to_rdp(0), None);
+        assert_eq!(x11_keycode_to_rdp(38), k(0x1E, false)); // A is 38 in GDK
+        assert_eq!(x11_keycode_to_rdp(9), k(0x01, false)); // Esc
+        assert_eq!(x11_keycode_to_rdp(3), None); // below the offset
+        assert_eq!(x11_keycode_to_rdp(0), None);
         assert_eq!(evdev_to_rdp(0), None);
         assert_eq!(evdev_to_rdp(0xFFFF), None);
+    }
+
+    /// A US layout `MapVirtualKeyW` for the layout dependent keys, enough for these tests.
+    fn us_native(vk: u32) -> u32 {
+        match vk {
+            0x41 => 0x1E, // A
+            0x42 => 0x30, // B
+            0x38 => 0x09, // 8
+            0xBA => 0x27, // OEM_1
+            0xDB => 0x1A, // OEM_4
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn win32_reported_symptoms() {
+        // Ctrl (VK_CONTROL 17) must be Left Ctrl, not the 8 key; B (66) not Caps Lock; Backspace
+        // (8) must be Backspace.
+        assert_eq!(win32_vk_to_rdp(17, us_native), k(0x1D, false));
+        assert_eq!(win32_vk_to_rdp(66, us_native), k(0x30, false));
+        assert_eq!(win32_vk_to_rdp(8, us_native), k(0x0E, false));
+        assert_eq!(win32_vk_to_rdp(0x38, us_native), k(0x09, false)); // the 8 key itself
+    }
+
+    #[test]
+    fn win32_modifiers_left_right() {
+        assert_eq!(win32_vk_to_rdp(0x10, us_native), k(0x2A, false));
+        assert_eq!(win32_vk_to_rdp(0xA1, us_native), k(0x36, false));
+        assert_eq!(win32_vk_to_rdp(0x11, us_native), k(0x1D, false));
+        assert_eq!(win32_vk_to_rdp(0xA3, us_native), k(0x1D, true));
+        assert_eq!(win32_vk_to_rdp(0x12, us_native), k(0x38, false));
+        assert_eq!(win32_vk_to_rdp(0xA5, us_native), k(0x38, true)); // AltGr's Alt half
+        assert_eq!(win32_vk_to_rdp(0x5B, us_native), k(0x5B, true));
+        assert_eq!(win32_vk_to_rdp(0x5C, us_native), k(0x5C, true));
+        assert_eq!(win32_vk_to_rdp(0x5D, us_native), k(0x5D, true));
+    }
+
+    #[test]
+    fn win32_navigation_numpad_and_specials() {
+        assert_eq!(win32_vk_to_rdp(0x24, us_native), k(0x47, true)); // Home
+        assert_eq!(win32_vk_to_rdp(0x67, us_native), k(0x47, false)); // numpad 7
+        assert_eq!(win32_vk_to_rdp(0x2E, us_native), k(0x53, true)); // Delete
+        assert_eq!(win32_vk_to_rdp(0x6E, us_native), k(0x53, false)); // numpad .
+        assert_eq!(win32_vk_to_rdp(0x6F, us_native), k(0x35, true)); // numpad /
+        assert_eq!(win32_vk_to_rdp(0x2C, us_native), k(0x37, true)); // PrintScreen
+        assert_eq!(win32_vk_to_rdp(0x13, us_native), k(PAUSE_SCANCODE, false));
+        assert_eq!(win32_vk_to_rdp(0x03, us_native), k(0x46, true)); // Ctrl+Break
+        assert_eq!(win32_vk_to_rdp(0x90, us_native), k(0x45, false)); // NumLock
+        assert_eq!(win32_vk_to_rdp(0x70, us_native), k(0x3B, false)); // F1
+        assert_eq!(win32_vk_to_rdp(0x7B, us_native), k(0x58, false)); // F12
+        assert_eq!(win32_vk_to_rdp(0x7C, us_native), k(0x64, false)); // F13
+        assert_eq!(win32_vk_to_rdp(0x86, us_native), k(0x6E, false)); // F23
+    }
+
+    #[test]
+    fn win32_layout_keys_use_the_native_scancode() {
+        assert_eq!(win32_vk_to_rdp(0x41, us_native), k(0x1E, false));
+        // An extended result keeps the flag, an E1 prefix or no translation gives nothing.
+        assert_eq!(win32_vk_to_rdp(0x41, |_| 0xE01E), k(0x1E, true));
+        assert_eq!(win32_vk_to_rdp(0x41, |_| 0xE11D), None);
+        assert_eq!(win32_vk_to_rdp(0x41, |_| 0), None);
+        // A different layout moves the same VK to another physical key.
+        assert_eq!(win32_vk_to_rdp(0x41, |_| 0x10), k(0x10, false));
+        // Keys outside the layout dependent ranges never reach the native call.
+        assert_eq!(win32_vk_to_rdp(0xE5, |_| panic!("VK_PROCESSKEY")), None);
+        assert_eq!(win32_vk_to_rdp(0x15, |_| panic!("VK_KANA")), None);
+    }
+
+    #[test]
+    fn win32_fixed_table_is_consistent_with_evdev_table() {
+        let mut seen = std::collections::HashSet::new();
+        for vk in 0..=0xFFu32 {
+            if let Some(e) = vk_fixed_evdev(vk) {
+                assert!(
+                    evdev_to_rdp(e).is_some(),
+                    "VK {vk:#x} -> evdev {e} has no scancode"
+                );
+                assert!(!vk_is_layout_dependent(vk), "VK {vk:#x} is in both sets");
+                // Left/right, generic variants and VK_CLEAR (= numpad 5) may share an evdev code.
+                if !matches!(vk, 0x0C | 0x10 | 0x11 | 0x12 | 0xA0 | 0xA2 | 0xA4) {
+                    assert!(seen.insert(e), "evdev {e} reached twice (VK {vk:#x})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn hw_keys_per_platform() {
+        assert_eq!(
+            NATIVE_HW_KEYS,
+            if cfg!(windows) {
+                WIN32_HW_KEYS
+            } else {
+                X11_HW_KEYS
+            }
+        );
+        // The Windows set is VK codes: no key code collides with a harmless key by accident
+        // in the way F4 (0x73) used to collide with the X11 End code (115).
+        for v in [
+            WIN32_HW_KEYS.page_up,
+            WIN32_HW_KEYS.page_down,
+            WIN32_HW_KEYS.insert,
+            WIN32_HW_KEYS.home,
+            WIN32_HW_KEYS.pause,
+            WIN32_HW_KEYS.end,
+            WIN32_HW_KEYS.kp_add,
+            WIN32_HW_KEYS.kp_subtract,
+        ] {
+            assert!(vk_fixed_evdev(v).is_some());
+        }
+        assert_eq!(win32_vk_to_rdp(WIN32_HW_KEYS.end, us_native), k(0x4F, true));
+        assert_eq!(
+            win32_vk_to_rdp(WIN32_HW_KEYS.kp_add, us_native),
+            k(0x4E, false)
+        );
+    }
+
+    #[test]
+    fn win32_vk_clear_is_numpad5() {
+        assert_eq!(win32_vk_to_rdp(0x0C, us_native), k(0x4C, false));
+    }
+
+    #[test]
+    fn win32_rejects_scancodes_above_7f() {
+        assert_eq!(win32_vk_to_rdp(0x41, |_| 0x80), None);
+        assert_eq!(win32_vk_to_rdp(0x41, |_| 0xE0AA), None);
+        assert_eq!(win32_vk_to_rdp(0x41, |_| 0x7F), k(0x7F, false));
+    }
+
+    #[test]
+    fn pause_alt_is_vk_cancel_on_windows() {
+        assert_eq!(WIN32_HW_KEYS.pause_alt, 0x03);
+        assert_ne!(WIN32_HW_KEYS.pause_alt, WIN32_HW_KEYS.pause);
+        assert_eq!(X11_HW_KEYS.pause_alt, X11_HW_KEYS.pause);
+    }
+
+    #[test]
+    fn snapshot_tap_only_on_windows() {
+        assert_eq!(pressless_release_tap(true, 0x2C), k(0x37, true));
+        assert_eq!(pressless_release_tap(false, 0x2C), None);
+        assert_eq!(pressless_release_tap(true, 0x41), None);
+    }
+
+    #[test]
+    fn held_alias_ignores_extended_and_picks_lowest() {
+        // Numpad 7 (0x67) pressed; the release arrives as VK_HOME (0x24), scancode 0x47.
+        assert_eq!(
+            held_alias([(0x67, 0x47), (0x10, 0x2A)], 0x24, 0x47),
+            Some(0x67)
+        );
+        assert_eq!(
+            held_alias([(0x70, 0x47), (0x67, 0x47)], 0x24, 0x47),
+            Some(0x67)
+        );
+        assert_eq!(held_alias([(0x10, 0x2A)], 0x24, 0x47), None);
+        assert_eq!(held_alias([], 0x24, 0x47), None);
+    }
+
+    #[test]
+    fn held_alias_never_crosses_ctrl_or_alt() {
+        // Right Ctrl (0xA3) and right Alt (0xA5) held; left/generic releases must not match.
+        for vk in [0x11, 0xA2] {
+            assert_eq!(held_alias([(0xA3, 0x1D)], vk, 0x1D), None);
+        }
+        for vk in [0x12, 0xA4] {
+            assert_eq!(held_alias([(0xA5, 0x38)], vk, 0x38), None);
+        }
+        assert!(numlock_sensitive_vk(0x24));
+        assert!(numlock_sensitive_vk(0x67));
+        assert!(numlock_sensitive_vk(0x6E));
+        assert!(!numlock_sensitive_vk(0x11));
+        assert!(!numlock_sensitive_vk(0xA2));
+        assert!(!numlock_sensitive_vk(0x12));
+    }
+
+    #[test]
+    fn stale_consumed_key_does_not_swallow_a_later_release() {
+        // Shift+Ctrl+Alt+numpad 1 (VK_END 0x23) consumed; Shift went up, so the release
+        // arrives as VK_NUMPAD1 (0x61), same scancode 0x4F.
+        let sc = |k: u32| match k {
+            0x23 | 0x61 => Some(0x4F),
+            _ => None,
+        };
+        let mut c = HashSet::from([0x23]);
+        // Without aliasing (the old behaviour) the entry stays behind...
+        assert!(!take_consumed_release(&mut c, 0x61, false, sc));
+        assert!(c.contains(&0x23));
+        // ...and a later plain End would have its release swallowed. A fresh press clears it.
+        begin_forwarded_press(&mut c, 0x23);
+        assert!(!take_consumed_release(&mut c, 0x23, true, sc));
+        // With aliasing the original release clears the entry itself.
+        let mut c = HashSet::from([0x23]);
+        assert!(take_consumed_release(&mut c, 0x61, true, sc));
+        assert!(c.is_empty());
+        // Ctrl is not NumLock-sensitive: right Ctrl never clears left Ctrl's entry.
+        let sc = |k: u32| (k == 0xA2 || k == 0xA3).then_some(0x1D);
+        let mut c = HashSet::from([0xA2]);
+        assert!(!take_consumed_release(&mut c, 0xA3, true, sc));
     }
 
     #[test]

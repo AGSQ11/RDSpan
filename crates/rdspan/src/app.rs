@@ -123,6 +123,7 @@ fn load_css() {
 /// Open one connection window (or auto-connect) for `cli`. Called for the first command
 /// line and for every later `rdspan ...` invocation forwarded to the running instance.
 fn open_connection(app: &gtk::Application, cli: &CliArgs) {
+    crate::keytrace::startup_line();
     load_css();
     // Probe the credential backend once, off the main thread, for the prompt label.
     gtk::glib::spawn_future_local(async {

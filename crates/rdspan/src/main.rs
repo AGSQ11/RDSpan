@@ -15,6 +15,7 @@ mod connect;
 mod consent_dialog;
 mod credentials_dialog;
 mod dialog;
+mod keytrace;
 mod rail;
 mod session;
 mod ui_util;
@@ -148,9 +149,21 @@ fn early_exit(cli: &CliArgs) -> Option<(u8, &'static str)> {
     None
 }
 
+/// Log filter from `RUST_LOG`; the key trace target is always on when `RDSPAN_KEY_TRACE=1`.
+fn log_filter() -> tracing_subscriber::EnvFilter {
+    let f = tracing_subscriber::EnvFilter::from_default_env();
+    if keytrace::enabled() {
+        let d = format!("{}=info", keytrace::TARGET);
+        return f.add_directive(d.parse().expect("valid directive"));
+    }
+    f
+}
+
 fn main() -> glib::ExitCode {
+    keytrace::init();
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+        .with_env_filter(log_filter())
+        .with_writer(std::io::stderr)
         .init();
 
     // Parse before touching GTK so --help/--version work headless.

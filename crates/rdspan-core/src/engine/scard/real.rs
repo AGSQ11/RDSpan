@@ -240,6 +240,8 @@ fn scope_to_pcsc(s: Scope) -> pcsc::Scope {
 
 /// Translate a Windows `SCardControl` code into the pcsc-lite one. Codes that already
 /// look like pcsc-lite codes (`0x42......`) pass through.
+// DWORD is c_ulong: u64 on Linux (the try_from narrows), u32 on Windows (a no-op there).
+#[allow(clippy::useless_conversion)]
 pub fn translate_control_code(code: u32) -> u32 {
     const FILE_DEVICE_SMARTCARD: u32 = 0x31;
     if code >> 16 == FILE_DEVICE_SMARTCARD {
@@ -1003,6 +1005,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::useless_conversion)] // DWORD is u32 on Windows, u64 on Linux
     fn control_codes_are_translated() {
         // CM_IOCTL_GET_FEATURE_REQUEST as sent by Windows: CTL_CODE(0x31, 3400, BUFFERED, ANY).
         assert_eq!(

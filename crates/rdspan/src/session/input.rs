@@ -11,6 +11,7 @@ use gtk4::gdk;
 use gtk4::glib;
 use gtk4::prelude::*;
 use rdspan_core::engine::{EngineCommand, MouseButton};
+use rdspan_core::keymap::{HwKeys, NATIVE_HW_KEYS};
 use rdspan_core::settings::KeyboardHook;
 use tokio::sync::mpsc::UnboundedSender;
 
@@ -59,23 +60,37 @@ pub enum LocalShortcut {
     AltEquivalent(AltKey),
 }
 
-fn alt_key(keyval: gdk::Key, keycode: u32) -> Option<AltKey> {
-    if keyval == gdk::Key::Page_Up || keyval == gdk::Key::KP_Page_Up || keycode == 112 {
+fn alt_key(keys: &HwKeys, keyval: gdk::Key, keycode: u32) -> Option<AltKey> {
+    if keyval == gdk::Key::Page_Up || keyval == gdk::Key::KP_Page_Up || keycode == keys.page_up {
         Some(AltKey::PageUp)
-    } else if keyval == gdk::Key::Page_Down || keyval == gdk::Key::KP_Page_Down || keycode == 117 {
+    } else if keyval == gdk::Key::Page_Down
+        || keyval == gdk::Key::KP_Page_Down
+        || keycode == keys.page_down
+    {
         Some(AltKey::PageDown)
-    } else if keyval == gdk::Key::Insert || keyval == gdk::Key::KP_Insert || keycode == 118 {
+    } else if keyval == gdk::Key::Insert || keyval == gdk::Key::KP_Insert || keycode == keys.insert
+    {
         Some(AltKey::Insert)
-    } else if keyval == gdk::Key::Home || keyval == gdk::Key::KP_Home || keycode == 110 {
+    } else if keyval == gdk::Key::Home || keyval == gdk::Key::KP_Home || keycode == keys.home {
         Some(AltKey::Home)
     } else {
         None
     }
 }
 
-/// Classify a key press as a local shortcut. `keycode` is the GDK hardware keycode
-/// (evdev + 8), checked in addition to the keyval so it works on any layout.
+/// Classify a key press as a local shortcut. `keycode` is the GDK hardware keycode (evdev + 8
+/// on X11 and Wayland, the Windows virtual-key code on Windows), checked in addition to the
+/// keyval so it works on any layout.
 pub fn local_shortcut(
+    keyval: gdk::Key,
+    keycode: u32,
+    state: gdk::ModifierType,
+) -> Option<LocalShortcut> {
+    local_shortcut_for(&NATIVE_HW_KEYS, keyval, keycode, state)
+}
+
+fn local_shortcut_for(
+    keys: &HwKeys,
     keyval: gdk::Key,
     keycode: u32,
     state: gdk::ModifierType,
@@ -83,18 +98,22 @@ pub fn local_shortcut(
     let alt = state.contains(gdk::ModifierType::ALT_MASK);
     let ctrl = state.contains(gdk::ModifierType::CONTROL_MASK);
     if alt && !ctrl {
-        return alt_key(keyval, keycode).map(LocalShortcut::AltEquivalent);
+        return alt_key(keys, keyval, keycode).map(LocalShortcut::AltEquivalent);
     }
     if !(alt && ctrl) {
         return None;
     }
-    if keyval == gdk::Key::Pause || keyval == gdk::Key::Break || keycode == 127 {
+    if keyval == gdk::Key::Pause
+        || keyval == gdk::Key::Break
+        || keycode == keys.pause
+        || keycode == keys.pause_alt
+    {
         Some(LocalShortcut::ToggleFullscreen)
-    } else if keyval == gdk::Key::End || keyval == gdk::Key::KP_End || keycode == 115 {
+    } else if keyval == gdk::Key::End || keyval == gdk::Key::KP_End || keycode == keys.end {
         Some(LocalShortcut::CtrlAltDel)
-    } else if keyval == gdk::Key::KP_Add || keycode == 86 {
+    } else if keyval == gdk::Key::KP_Add || keycode == keys.kp_add {
         Some(LocalShortcut::ScreenshotDesktop)
-    } else if keyval == gdk::Key::KP_Subtract || keycode == 82 {
+    } else if keyval == gdk::Key::KP_Subtract || keycode == keys.kp_subtract {
         Some(LocalShortcut::ScreenshotWindow)
     } else {
         None
@@ -194,6 +213,23 @@ impl KeyState {
             .filter_map(|k| sent.remove(k))
             .filter_map(|c| release_of(&c))
             .collect()
+    }
+
+    /// Windows: the held key whose scancode equals the one `keycode` maps to, removed and
+    /// returned (the VK changed between press and release).
+    fn take_alias(&self, keycode: u32) -> Option<EngineCommand> {
+        let scancode = rdspan_core::keymap::gdk_keycode_to_rdp(keycode)?.scancode;
+        let mut sent = self.sent.borrow_mut();
+        let held = sent.iter().filter_map(|(k, c)| match c {
+            EngineCommand::Key {
+                scancode: s,
+                pressed: true,
+                ..
+            } => Some((*k, *s)),
+            _ => None,
+        });
+        let k = rdspan_core::keymap::held_alias(held, keycode, scancode)?;
+        sent.remove(&k)
     }
 
     fn held(&self, scancode: u16) -> bool {
@@ -495,15 +531,26 @@ fn install_keyboard(
         let toggle = cfg.toggle_fullscreen.clone();
         let shot = cfg.screenshot.clone();
         key.connect_key_pressed(move |_, keyval, keycode, state| {
-            if let Some(sc) = local_shortcut(keyval, keycode, state) {
+            let shortcut = local_shortcut(keyval, keycode, state);
+            if let Some(sc) = shortcut {
                 // `false` for an auto-repeat of a key whose press was already consumed.
                 let first = ks.consumed.borrow_mut().insert(keycode);
                 match sc {
                     LocalShortcut::ToggleFullscreen => toggle(),
                     LocalShortcut::CtrlAltDel => {
-                        for c in ctrl_alt_del_commands(ks.held(0x1D), ks.held(0x38)) {
+                        let cs = ctrl_alt_del_commands(ks.held(0x1D), ks.held(0x38));
+                        trace_key(
+                            "press",
+                            keyval,
+                            keycode,
+                            state,
+                            shortcut.as_ref().map(|s| s as _),
+                            &cs,
+                        );
+                        for c in cs {
                             send(&cmds, c);
                         }
+                        return glib::Propagation::Stop;
                     }
                     LocalShortcut::ScreenshotDesktop if first => shot(ShotKind::Desktop),
                     LocalShortcut::ScreenshotWindow if first => shot(ShotKind::Viewport),
@@ -515,14 +562,37 @@ fn install_keyboard(
                             Vec::new()
                         };
                         let shift = ks.held(0x2A) || ks.held(0x36);
-                        for c in alt_equivalent_commands(k, &alt_up, shift) {
+                        let cs = alt_equivalent_commands(k, &alt_up, shift);
+                        trace_key(
+                            "press",
+                            keyval,
+                            keycode,
+                            state,
+                            shortcut.as_ref().map(|s| s as _),
+                            &cs,
+                        );
+                        for c in cs {
                             send(&cmds, c);
                         }
+                        return glib::Propagation::Stop;
                     }
                 }
+                trace_key(
+                    "press",
+                    keyval,
+                    keycode,
+                    state,
+                    shortcut.as_ref().map(|s| s as _),
+                    &[],
+                );
                 return glib::Propagation::Stop;
             }
-            if let Some(c) = key_command(keyval, keycode, true) {
+            rdspan_core::keymap::begin_forwarded_press(&mut ks.consumed.borrow_mut(), keycode);
+            let cmd = key_command(keyval, keycode, true);
+            if crate::keytrace::enabled() {
+                trace_key("press", keyval, keycode, state, None, cmd.as_slice());
+            }
+            if let Some(c) = cmd {
                 ks.sent.borrow_mut().insert(keycode, c.clone());
                 send(&cmds, c);
             }
@@ -532,17 +602,55 @@ fn install_keyboard(
     {
         let ks = state_rc.clone();
         let shot = cfg.screenshot.clone();
-        key.connect_key_released(move |_, _keyval, keycode, state| {
-            if ks.consumed.borrow_mut().remove(&keycode) {
+        key.connect_key_released(move |_, keyval, keycode, state| {
+            let aliasing = cfg!(windows) && !ks.sent.borrow().contains_key(&keycode);
+            if rdspan_core::keymap::take_consumed_release(
+                &mut ks.consumed.borrow_mut(),
+                keycode,
+                aliasing,
+                |k| rdspan_core::keymap::gdk_keycode_to_rdp(k).map(|r| r.scancode),
+            ) {
+                trace_key(
+                    "release",
+                    keyval,
+                    keycode,
+                    state,
+                    Some(&"consumed press" as &dyn std::fmt::Debug),
+                    &[],
+                );
                 return;
             }
             let chord = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
             // On X11 the modifiers may be released before the numpad key's own release
             // arrives, so remember when a Ctrl or Alt was released out of the chord.
-            if matches!(keycode, 37 | 105 | 64 | 108) && state.contains(chord) {
+            if NATIVE_HW_KEYS.ctrl_alt.contains(&keycode) && state.contains(chord) {
                 ks.chord_released.set(Some(Instant::now()));
             }
-            let pressed = ks.sent.borrow_mut().remove(&keycode);
+            let mut pressed = ks.sent.borrow_mut().remove(&keycode);
+            if pressed.is_none() {
+                // Windows delivers only the key-up for Print Screen.
+                if let Some(k) = rdspan_core::keymap::pressless_release_tap(cfg!(windows), keycode)
+                {
+                    let tap = [true, false].map(|pressed| EngineCommand::Key {
+                        scancode: k.scancode,
+                        extended: k.extended,
+                        pressed,
+                    });
+                    trace_key("release", keyval, keycode, state, None, &tap);
+                    for c in tap {
+                        send(&cmds, c);
+                    }
+                    return;
+                }
+                // Windows: the VK may differ from the press (NumLock, Shift).
+                if cfg!(windows) {
+                    pressed = ks.take_alias(keycode);
+                }
+            }
+            if crate::keytrace::enabled() {
+                let r = pressed.as_ref().and_then(release_of);
+                trace_key("release", keyval, keycode, state, None, r.as_slice());
+            }
             match pressed {
                 // Release exactly what the press sent (the keyval may differ on release).
                 Some(c) => {
@@ -558,10 +666,10 @@ fn install_keyboard(
                         .is_some_and(|t| t.elapsed() < CHORD_GRACE) =>
                 {
                     ks.chord_released.set(None);
-                    match keycode {
-                        86 => shot(ShotKind::Desktop),
-                        82 => shot(ShotKind::Viewport),
-                        _ => {}
+                    if keycode == NATIVE_HW_KEYS.kp_add {
+                        shot(ShotKind::Desktop);
+                    } else if keycode == NATIVE_HW_KEYS.kp_subtract {
+                        shot(ShotKind::Viewport);
                     }
                 }
                 None => {}
@@ -569,6 +677,20 @@ fn install_keyboard(
         });
     }
     window.add_controller(key);
+}
+
+/// Key trace line (only when `RDSPAN_KEY_TRACE=1`).
+fn trace_key(
+    dir: &str,
+    keyval: gdk::Key,
+    keycode: u32,
+    state: gdk::ModifierType,
+    claimed: Option<&dyn std::fmt::Debug>,
+    cmds: &[EngineCommand],
+) {
+    if crate::keytrace::enabled() {
+        crate::keytrace::key(dir, keyval, keycode, state, claimed, cmds);
+    }
 }
 
 fn lock_state(display: &gdk::Display) -> (bool, bool, bool) {
@@ -612,6 +734,12 @@ impl Inhibitor {
             toplevel.restore_system_shortcuts();
         }
         self.inhibited.set(want);
+        if crate::keytrace::enabled() {
+            crate::keytrace::note(&format!(
+                "shortcut inhibit: requested={want} granted={}",
+                toplevel.is_shortcuts_inhibited()
+            ));
+        }
     }
 }
 
@@ -630,6 +758,10 @@ fn install_focus(
     {
         let inhibitor = inhibitor.clone();
         window.connect_is_active_notify(move |w| {
+            if crate::keytrace::enabled() {
+                let g = if w.is_active() { "gained" } else { "lost" };
+                crate::keytrace::note(&format!("focus {g}: session window"));
+            }
             if w.is_active() {
                 if !focus.active.replace(true) {
                     let (scroll, num, caps) = lock_state(&WidgetExt::display(w));
@@ -649,6 +781,11 @@ fn install_focus(
                     if !focus.any_active() && focus.active.replace(false) {
                         ks.consumed.borrow_mut().clear();
                         ks.sent.borrow_mut().clear();
+                        if crate::keytrace::enabled() {
+                            crate::keytrace::note(
+                                "sending ReleaseAllKeys (focus left the session)",
+                            );
+                        }
                         send(&cmds, EngineCommand::ReleaseAllKeys);
                     }
                 });
@@ -998,25 +1135,24 @@ mod tests {
     #[test]
     fn shortcuts() {
         let ca = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+        // The X11 keycode set, whatever platform the tests run on.
+        let ls = |kv, kc, st| local_shortcut_for(&rdspan_core::keymap::X11_HW_KEYS, kv, kc, st);
         assert_eq!(
-            local_shortcut(gdk::Key::Pause, 127, ca),
+            ls(gdk::Key::Pause, 127, ca),
             Some(LocalShortcut::ToggleFullscreen)
         );
         assert_eq!(
-            local_shortcut(gdk::Key::Break, 0, ca),
+            ls(gdk::Key::Break, 0, ca),
             Some(LocalShortcut::ToggleFullscreen)
         );
-        assert_eq!(
-            local_shortcut(gdk::Key::End, 115, ca),
-            Some(LocalShortcut::CtrlAltDel)
-        );
+        assert_eq!(ls(gdk::Key::End, 115, ca), Some(LocalShortcut::CtrlAltDel));
         // Microsoft: Ctrl+Alt+Plus = whole desktop, Ctrl+Alt+Minus = active window.
         assert_eq!(
-            local_shortcut(gdk::Key::KP_Add, 86, ca),
+            ls(gdk::Key::KP_Add, 86, ca),
             Some(LocalShortcut::ScreenshotDesktop)
         );
         assert_eq!(
-            local_shortcut(gdk::Key::KP_Subtract, 82, ca),
+            ls(gdk::Key::KP_Subtract, 82, ca),
             Some(LocalShortcut::ScreenshotWindow)
         );
         let alt = gdk::ModifierType::ALT_MASK;
@@ -1026,19 +1162,45 @@ mod tests {
             (gdk::Key::Insert, 118, AltKey::Insert),
             (gdk::Key::Home, 110, AltKey::Home),
         ] {
-            assert_eq!(
-                local_shortcut(kv, kc, alt),
-                Some(LocalShortcut::AltEquivalent(k))
-            );
+            assert_eq!(ls(kv, kc, alt), Some(LocalShortcut::AltEquivalent(k)));
             // Without Alt (or with Ctrl) the key goes to the remote untouched.
-            assert_eq!(local_shortcut(kv, kc, gdk::ModifierType::empty()), None);
-            assert_eq!(local_shortcut(kv, kc, ca), None);
+            assert_eq!(ls(kv, kc, gdk::ModifierType::empty()), None);
+            assert_eq!(ls(kv, kc, ca), None);
         }
         assert_eq!(
-            local_shortcut(gdk::Key::End, 115, gdk::ModifierType::CONTROL_MASK),
+            ls(gdk::Key::End, 115, gdk::ModifierType::CONTROL_MASK),
             None
         );
-        assert_eq!(local_shortcut(gdk::Key::a, 38, ca), None);
+        assert_eq!(ls(gdk::Key::a, 38, ca), None);
+    }
+
+    #[test]
+    fn local_shortcuts_with_windows_virtual_keys() {
+        use rdspan_core::keymap::WIN32_HW_KEYS as W;
+        let ca = gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::ALT_MASK;
+        let alt = gdk::ModifierType::ALT_MASK;
+        let ls = |kv, kc, st| local_shortcut_for(&W, kv, kc, st);
+        assert_eq!(ls(gdk::Key::End, 0x23, ca), Some(LocalShortcut::CtrlAltDel));
+        // Ctrl+Pause arrives as VK_CANCEL (keyval Cancel).
+        assert_eq!(
+            ls(gdk::Key::Cancel, 0x03, ca),
+            Some(LocalShortcut::ToggleFullscreen)
+        );
+        assert_eq!(
+            ls(gdk::Key::Pause, 0x13, ca),
+            Some(LocalShortcut::ToggleFullscreen)
+        );
+        assert_eq!(
+            ls(gdk::Key::Page_Up, 0x21, alt),
+            Some(LocalShortcut::AltEquivalent(AltKey::PageUp))
+        );
+        // The X11 codes are VK_F4 (115), VK_F1 (112), 'V' (86) and 'R' (82) on Windows: these
+        // must not trigger shortcuts.
+        assert_eq!(ls(gdk::Key::F4, 0x73, ca), None);
+        assert_eq!(ls(gdk::Key::F1, 0x70, alt), None);
+        assert_eq!(ls(gdk::Key::v, 0x56, ca), None);
+        assert_eq!(ls(gdk::Key::r, 0x52, ca), None);
+        assert_eq!(ls(gdk::Key::F16, 0x7F, ca), None);
     }
 
     #[test]

@@ -9,6 +9,20 @@
     <p>RDSpan is a native GTK4 clone of the Windows Remote Desktop Connection client (mstsc.exe), built on IronRDP.</p>
     <p>It has the same tabs and options, reads and writes standard .rdp files, and supports clipboard, drive, printer and audio redirection, multiple monitors, and RD Gateway.</p>
   </description>
+  <screenshots>
+    <screenshot type="default">
+      <caption>The connection dialog</caption>
+      <image type="source">https://raw.githubusercontent.com/AGSQ11/RDSpan/main/screenshots/dialog-general.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>A remote session in a window</caption>
+      <image type="source">https://raw.githubusercontent.com/AGSQ11/RDSpan/main/screenshots/session-windowed.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Local devices and resources</caption>
+      <image type="source">https://raw.githubusercontent.com/AGSQ11/RDSpan/main/screenshots/local-devices.png</image>
+    </screenshot>
+  </screenshots>
   <launchable type="desktop-id">io.github.agsq11.rdspan.desktop</launchable>
   <developer id="io.github.agsq11"><name>RDSpan contributors</name></developer>
   <url type="homepage">https://github.com/agsq11/RDSpan</url>
@@ -28,6 +42,11 @@
     <control>keyboard</control>
   </supports>
   <releases>
+    <release version="1.1.1" date="2026-12-03">
+      <description>
+        <p>First release with the Windows build and keyboard fixes, not yet verified on a real Windows host (v1.1.0 was tagged but never released); adds an opt-in key trace, retaken screenshots and project documents.</p>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-12-01">
       <description>
         <p>Adds time zone and serial port redirection, play-on-remote audio, mstsc key equivalents and public mode; NLA and EGFX verified against FreeRDP.</p>

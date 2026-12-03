@@ -5,7 +5,7 @@ Expected results follow the README parity matrix and docs/REVIEW.md sections 4 a
 Serial ports are item 5.4 and the time zone check is section 9.
 Hosts: W = Windows 10 or 11 Pro with RDP on. S = Server 2019 or 2022 (repeat sections 1 and 2 only).
 ```bash
-APP=./rdspan-1.1.0-x86_64.AppImage   # adjust
+APP=./rdspan-1.1.1-x86_64.AppImage   # adjust
 HOST=win11.example.lan
 LOG_CONN=rdspan=debug,rdspan_core=debug,ironrdp_connector=debug
 LOG_GFX=rdspan_core=debug,ironrdp_egfx=debug,ironrdp_session=debug
