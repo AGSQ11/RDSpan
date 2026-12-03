@@ -242,8 +242,13 @@ rdspan.exe /v:HOST 2> rdspan.log
 Local Resources, More, tick `C:\` (or set `drivestoredirect:s:C:\;` in the `.rdp` file). Repeat with a folder (`C:\Users\you\Docs;`), with `*`, and with `DynamicDrives` plus a USB stick plugged in after connecting.
 - Expected in remote Explorer: This PC lists Redirected drives and folders with `C on CLIENTNAME`, path `\\tsclient\C`. A folder share is `Docs on CLIENTNAME`.
 - In the remote: read a file from `\\tsclient\C`; write a new file and see it on the client; list a directory; rename a file; delete a file and see it gone on the client.
+- Letters are announced as `C:`: confirm the server shows `\\tsclient\C` and `C on CLIENTNAME`.
+- Change notifications: in remote Explorer open `\\tsclient\C\some folder`, create or delete a file in it on the client; the listing must refresh within about a second without pressing F5. With `DEBUG` log, `Draining completed RDPDR deferred operations` appears. A program waiting on a lock must not hang.
 - Not expected: `..` or a symlink or junction inside the share leading outside it; a junction as the share root is skipped with a log line.
-- Printers, serial ports and smart cards: the session shows a banner saying they are not redirected on Windows (printers and smart cards are on by default). No printer or card must appear on the remote.
+- OneDrive: share `C:\Users\you\OneDrive\Docs` (Windows 11 folder redirection). Upstream refuses roots below a reparse point, so it is expected to be skipped with `drive folder skipped` and the path in the log, while letters keep working. Note whether it is shared or skipped.
+- Slow folders: share a folder on a disconnected network drive plus `C:\`; after at most 5 s the connection continues with `C:\` shared and a `folders not redirected` warning.
+- Closing the session while a network drive is unreachable must not freeze the window (the drive watcher is stopped on its own thread).
+- Local Resources: Printers, and in More Smart cards and Ports, are greyed out with the tooltip "Not available in the Windows build yet"; there is no banner in the session. Save a `.rdp` file and confirm `redirectprinters`, `redirectsmartcards` and `redirectcomports` keep their previous values. No printer or card must appear on the remote.
 - Capture: `grep -i "redirect\|drive" rdspan.log` (`redirecting drive`, `server accepted redirected drive`, `new drive; announcing`).
 
 ## 6 Audio

@@ -1,8 +1,8 @@
 //! Drive redirection on Windows over the RDPDR static channel ("Local devices and
 //! resources" in mstsc), through the native backend of `ironrdp-rdpdr-native`
 //! (`WindowsRdpdrBackendFactory`). Only drives are redirected here; printers, serial ports
-//! and smart cards are not (see [`super::devices`], which also supplies the notice the UI
-//! shows for them).
+//! and smart cards are not wired up in RDSpan on Windows yet (upstream supports them; see
+//! [`super::devices`], which tells the settings dialog to disable those controls).
 //!
 //! # Design
 //!
@@ -16,7 +16,13 @@
 //!   `WM_DEVICECHANGE`, plus a 2 s `GetLogicalDrives` poll for network drives) reports
 //!   arrivals and removals, which are announced with [`Rdpdr::add_dynamic_drive`] and
 //!   [`Rdpdr::remove_drive`] through [`InternalCommand::WithStage`]. [`WatchedBackend`]
-//!   owns the watcher so it stops with the connection.
+//!   owns the watcher so it stops with the connection, and drops it on a plain thread
+//!   (the upstream `Drop` joins the watcher thread, which may sit in a call on a dead
+//!   network drive).
+//! * Deferred requests (directory change notifications, waiting locks) finish on upstream
+//!   worker threads and are only collected by `Rdpdr::poll_deferred_messages`, which has no
+//!   wake-up callback. A small thread per connection ([`spawn_deferred_poller`]) queues that
+//!   call every [`DEFERRED_POLL_INTERVAL`] until the connection is gone.
 //!
 //! # Path confinement (upstream behaviour, read from `ironrdp-rdpdr-native` 0.9.0)
 //!
@@ -24,8 +30,11 @@
 //! names, stream syntax limited to the last component) and opened one component at a time
 //! relative to the share's root handle, never joined into a host path. Reparse points
 //! (symbolic links and junctions) are not traversed, so, like the Linux code, links inside
-//! a share are not followed. A share root that is itself a reparse point is refused when
-//! it is opened, which is why [`prepare`] skips such folders. UNC roots are not supported.
+//! a share are not followed. The share root is opened without following reparse points
+//! anywhere in its path, so a folder below a reparse point (for example below the
+//! `OneDrive` folder of Windows 11) is refused; [`prepare`] opens each root up front, on a
+//! blocking thread, skips refused folders with a warning and keeps them in
+//! [`RdpdrPlan::skipped`]. UNC roots are not supported.
 //!
 //! This module is compile-checked only; it has not run on a Windows host.
 
@@ -47,11 +56,15 @@ use ironrdp_rdpdr_native::{
     RedirectedDrive, WindowsRdpdrBackendFactory,
 };
 use ironrdp_svc::{SvcMessage, SvcProcessorMessages};
+use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 use super::channels::{EngineContext, InternalCommand, SessionInput};
 use super::config::client_name;
-use super::devices::{WindowsDrivePlan, plan_windows_drives, platform_unsupported_notice};
+use super::devices::{
+    DEFERRED_POLL_INTERVAL, DeviceSupport, PollTicker, SkippedFolder, WinFolder, WindowsDrivePlan,
+    apply_folder_check, explicitly_requested_unsupported, plan_windows_drives,
+};
 use crate::settings::ConnectionSettings;
 
 /// Overall deadline of the folder checks in [`prepare`] (a hung network share must not
@@ -68,37 +81,72 @@ pub struct RdpdrPlan {
     /// Letters selected for redirection. Shared by every connection of this session so a
     /// drive that arrived earlier is announced again after an automatic reconnect.
     selection: LogicalDriveSelection,
+    /// Folder shares that passed the checks, opened once already (ids from
+    /// `FIRST_NAMED_DRIVE_DEVICE_ID`, in the order of `drives.folders`).
+    folder_drives: Vec<RedirectedDrive>,
+    /// Folders that were not redirected and why, kept so the UI can show them later.
+    #[expect(dead_code, reason = "kept for a UI that lists skipped folders")]
+    pub skipped: Vec<SkippedFolder>,
 }
 
-/// Keep the folders that exist and can be served: a directory, not a reparse point (the
-/// upstream backend refuses to open those as a share root).
-fn usable_folders(plan: &mut WindowsDrivePlan) {
+/// Why a folder cannot be served, or the opened share. Runs blocking file system calls.
+fn check_folder(id: u32, f: &WinFolder) -> Result<RedirectedDrive, String> {
     use std::os::windows::fs::MetadataExt;
-    plan.folders.retain(|f| {
-        match std::fs::symlink_metadata(Path::new(&f.path)) {
-            Ok(m) if m.file_type().is_dir() && m.file_attributes() & REPARSE_POINT == 0 => true,
-            Ok(m) if m.file_attributes() & REPARSE_POINT != 0 => {
-                warn!(entry = %f.path, "drive entry is a symbolic link or junction; not redirected");
-                false
+    match std::fs::symlink_metadata(Path::new(&f.path)) {
+        Ok(m) if m.file_attributes() & REPARSE_POINT != 0 => {
+            return Err("it is a symbolic link or junction".to_owned());
+        }
+        Ok(m) if !m.file_type().is_dir() => return Err("it is not a directory".to_owned()),
+        Ok(_) => {}
+        Err(err) => return Err(format!("it cannot be read: {err}")),
+    }
+    // The upstream open refuses a root below any reparse point (a OneDrive folder, a
+    // junction higher up) and a folder it cannot open.
+    RedirectedDrive::new(id, f.name.clone(), &f.path, false).map_err(|e| {
+        format!(
+            "{e}; a reparse point (such as the OneDrive folder) higher in the path also causes this"
+        )
+    })
+}
+
+/// Check the folders one by one: those that can be served with their opened share, and
+/// those skipped with the reason.
+fn check_folders(
+    folders: Vec<WinFolder>,
+) -> (Vec<WinFolder>, Vec<SkippedFolder>, Vec<RedirectedDrive>) {
+    let mut kept = Vec::new();
+    let mut skipped = Vec::new();
+    let mut drives = Vec::new();
+    let mut ids = FIRST_NAMED_DRIVE_DEVICE_ID..;
+    for f in folders {
+        let id = ids.next().unwrap_or(FIRST_NAMED_DRIVE_DEVICE_ID);
+        match check_folder(id, &f) {
+            Ok(d) => {
+                drives.push(d);
+                kept.push(f);
             }
-            Ok(_) => {
-                warn!(entry = %f.path, "drive entry is not a directory; not redirected");
-                false
-            }
-            Err(err) => {
-                warn!(entry = %f.path, error = %err, "drive entry not usable; not redirected");
-                false
+            Err(why) => {
+                warn!(entry = %f.path, %why, "drive folder skipped; not redirected");
+                skipped.push(SkippedFolder { path: f.path, why });
             }
         }
-    });
+    }
+    (kept, skipped, drives)
 }
 
-/// Read `drivestoredirect`, check the folders (blocking, off the async threads, 5 s
-/// deadline: on expiry nothing is redirected) and warn once about devices this platform
-/// cannot redirect. The runner calls this right before building the connector.
+/// Read `drivestoredirect` and check the folders (blocking, off the async threads, 5 s
+/// deadline: on expiry only the folders are dropped, drive letters stay). The runner calls
+/// this right before building the connector. Logs once per connection when the settings
+/// explicitly ask for a device that is not redirected on Windows yet.
 pub async fn prepare(settings: &ConnectionSettings) -> RdpdrPlan {
-    if let Some(notice) = platform_unsupported_notice(settings) {
-        warn!("{notice}");
+    let asked = explicitly_requested_unsupported(settings, DeviceSupport::current());
+    if asked.is_empty() {
+        debug!("printers, ports and smart cards are not redirected in the Windows build yet");
+    } else {
+        warn!(
+            devices = %asked.join(", "),
+            "not redirected: not implemented in RDSpan on Windows yet"
+        );
     }
     let mut drives = plan_windows_drives(&settings.drives_to_redirect);
     for (entry, why) in &drives.rejected {
@@ -111,25 +159,40 @@ pub async fn prepare(settings: &ConnectionSettings) -> RdpdrPlan {
             "folder limit reached; remaining folders not redirected"
         );
     }
+    let mut folder_drives = Vec::new();
+    let mut skipped = Vec::new();
     if !drives.folders.is_empty() {
-        let job = tokio::task::spawn_blocking(move || {
-            usable_folders(&mut drives);
-            drives
-        });
-        drives = match tokio::time::timeout(PREPARE_DEADLINE, job).await {
-            Ok(Ok(d)) => d,
+        let folders = drives.folders.clone();
+        let job = tokio::task::spawn_blocking(move || check_folders(folders));
+        let checked = match tokio::time::timeout(PREPARE_DEADLINE, job).await {
+            Ok(Ok((kept, skipped, ds))) => {
+                folder_drives = ds;
+                Some((kept, skipped))
+            }
             Ok(Err(e)) => {
-                warn!(error = %e, "drive discovery failed; no drives redirected");
-                return RdpdrPlan::default();
+                warn!(error = %e, "folder check failed");
+                None
             }
             Err(_) => {
-                warn!("drive discovery timed out; no drives redirected");
-                return RdpdrPlan::default();
+                warn!("folder check timed out");
+                None
             }
         };
+        skipped = apply_folder_check(&mut drives, checked);
+        if !skipped.is_empty() {
+            warn!(
+                skipped = skipped.len(),
+                "folders not redirected; drive letters are kept"
+            );
+        }
     }
     let selection = LogicalDriveSelection::from_letters(drives.all, drives.letters.iter().copied());
-    RdpdrPlan { drives, selection }
+    RdpdrPlan {
+        drives,
+        selection,
+        folder_drives,
+        skipped,
+    }
 }
 
 // ---------------------------------------------------------------------------------
@@ -183,7 +246,51 @@ fn stage_cmd_for(
 struct WatchedBackend {
     inner: Box<dyn RdpdrBackend>,
     token: ConnectionToken,
-    _watcher: Option<LogicalDriveWatcher>,
+    _watcher: Option<DropOnThread<LogicalDriveWatcher>>,
+}
+
+/// Drops its value on a plain thread. `LogicalDriveWatcher::drop` joins the watcher
+/// thread, which may be blocked in a call on an unreachable network drive; that must not
+/// stall the async thread that ends the connection.
+#[derive(Debug)]
+struct DropOnThread<T: Send + 'static>(Option<T>);
+
+impl<T: Send + 'static> Drop for DropOnThread<T> {
+    fn drop(&mut self) {
+        if let Some(v) = self.0.take() {
+            // If the thread cannot be started the closure, and with it `v`, is dropped here.
+            let _ = std::thread::Builder::new()
+                .name("rdspan-drive-watcher-stop".to_owned())
+                .spawn(move || drop(v));
+        }
+    }
+}
+
+/// Queue `Rdpdr::poll_deferred_messages` for the session loop every
+/// [`DEFERRED_POLL_INTERVAL`] while the connection of `token` lives. The thread holds only
+/// a weak reference to the token, so it ends within one interval after the backend is
+/// dropped (or at once when the session channel is closed); it is detached and never keeps
+/// the engine alive. Each tick is one queued closure that finds an empty queue in the
+/// normal case.
+fn spawn_deferred_poller(token: &ConnectionToken, tx: mpsc::UnboundedSender<SessionInput>) {
+    let ticker = PollTicker::new(token);
+    let spawned = std::thread::Builder::new()
+        .name("rdspan-drive-poll".to_owned())
+        .spawn(move || {
+            let mut sent = true;
+            loop {
+                std::thread::sleep(DEFERRED_POLL_INTERVAL);
+                let Some(live) = ticker.token(sent) else {
+                    break;
+                };
+                sent = tx
+                    .send(stage_cmd_for(&live, |r| r.poll_deferred_messages()))
+                    .is_ok();
+            }
+        });
+    if let Err(e) = spawned {
+        warn!(error = %e, "cannot start the drive poller; change notifications will not arrive");
+    }
 }
 
 impl_as_any!(WatchedBackend);
@@ -281,16 +388,10 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
         return None;
     }
 
-    let mut folders = Vec::new();
-    for (id, f) in (FIRST_NAMED_DRIVE_DEVICE_ID..).zip(&plan.drives.folders) {
-        match RedirectedDrive::new(id, f.name.clone(), &f.path, false) {
-            Ok(d) => {
-                info!(path = %f.path, id, name = %f.name, "redirecting drive");
-                folders.push(d);
-            }
-            Err(e) => warn!(path = %f.path, error = %e, "drive entry refused; not redirected"),
-        }
+    for (d, f) in plan.folder_drives.iter().zip(&plan.drives.folders) {
+        info!(path = %f.path, id = d.device_id(), name = %f.name, "redirecting drive");
     }
+    let folders = plan.folder_drives.clone();
     let mut factory = match WindowsRdpdrBackendFactory::from_drives(folders) {
         Ok(f) => f,
         Err(e) => {
@@ -352,10 +453,12 @@ pub fn build_rdpdr(ctx: &EngineContext) -> Option<Rdpdr> {
         .map_err(|e| warn!(error = %e, "cannot start the drive watcher; drives will not hot-plug"))
         .ok()
     });
+    let token_for_poller = Arc::clone(&token);
     let backend = WatchedBackend {
         inner: backend,
         token,
-        _watcher: watcher.flatten(),
+        _watcher: watcher.flatten().map(|w| DropOnThread(Some(w))),
     };
+    spawn_deferred_poller(&token_for_poller, ctx.session_tx.clone());
     Some(Rdpdr::new(Box::new(backend), client_name()).with_drives(Some(initial)))
 }

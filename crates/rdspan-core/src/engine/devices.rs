@@ -249,6 +249,28 @@ pub fn plan_windows_drives(setting: &RedirectDrives) -> WindowsDrivePlan {
 // Devices a platform cannot redirect
 // ---------------------------------------------------------------------------------
 
+/// A non-drive device kind that may be unavailable on a platform.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DeviceKind {
+    /// Printers.
+    Printers,
+    /// Serial ports.
+    SerialPorts,
+    /// Smart card readers.
+    SmartCards,
+}
+
+impl DeviceKind {
+    /// Lower-case name for log lines and the UI hint.
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Printers => "printers",
+            Self::SerialPorts => "ports",
+            Self::SmartCards => "smart cards",
+        }
+    }
+}
+
 /// Which non-drive device kinds the running platform can redirect.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DeviceSupport {
@@ -267,7 +289,8 @@ impl DeviceSupport {
         serial_ports: true,
         smart_cards: true,
     };
-    /// Only drives are redirected (Windows).
+    /// Only drives are redirected (the Windows build; upstream supports more, RDSpan has
+    /// not wired it up yet).
     pub const DRIVES_ONLY: Self = Self {
         printers: false,
         serial_ports: false,
@@ -282,38 +305,126 @@ impl DeviceSupport {
             Self::ALL
         }
     }
+
+    /// The kinds this value cannot redirect.
+    pub fn unsupported(self) -> Vec<DeviceKind> {
+        let mut v = Vec::new();
+        if !self.printers {
+            v.push(DeviceKind::Printers);
+        }
+        if !self.serial_ports {
+            v.push(DeviceKind::SerialPorts);
+        }
+        if !self.smart_cards {
+            v.push(DeviceKind::SmartCards);
+        }
+        v
+    }
 }
 
-/// Names of the device kinds the settings ask for that `support` cannot redirect.
-pub fn unsupported_devices(s: &ConnectionSettings, support: DeviceSupport) -> Vec<&'static str> {
+/// Device kinds the running platform cannot redirect; always empty on Unix. The settings
+/// dialog disables the matching controls from this (no `cfg` in the UI crate).
+pub fn unsupported_devices() -> Vec<DeviceKind> {
+    DeviceSupport::current().unsupported()
+}
+
+/// Tooltip for a control that is disabled because of [`unsupported_devices`].
+pub const UNSUPPORTED_TOOLTIP: &str = "Not available in the Windows build yet";
+
+/// Names of the unsupported kinds that the settings ask for *explicitly*, meaning
+/// requested although the default is off. Printers and smart cards default to on and the
+/// UI cannot turn them off while unsupported, so they would warn on every connection; they
+/// are left to a debug line.
+pub fn explicitly_requested_unsupported(
+    s: &ConnectionSettings,
+    support: DeviceSupport,
+) -> Vec<&'static str> {
+    let d = ConnectionSettings::default();
     let mut v = Vec::new();
-    if s.redirect_printers && !support.printers {
-        v.push("printers");
-    }
-    if s.redirect_comports && !support.serial_ports {
-        v.push("serial ports");
-    }
-    if s.redirect_smartcards && !support.smart_cards {
-        v.push("smart cards");
+    for kind in support.unsupported() {
+        let (asked, by_default) = match kind {
+            DeviceKind::Printers => (s.redirect_printers, d.redirect_printers),
+            DeviceKind::SerialPorts => (s.redirect_comports, d.redirect_comports),
+            DeviceKind::SmartCards => (s.redirect_smartcards, d.redirect_smartcards),
+        };
+        if asked && !by_default {
+            v.push(kind.name());
+        }
     }
     v
 }
 
-/// The text shown to the user (and logged) for [`unsupported_devices`]; `None` when
-/// everything asked for is supported.
-pub fn unsupported_notice(s: &ConnectionSettings, support: DeviceSupport) -> Option<String> {
-    let v = unsupported_devices(s, support);
-    (!v.is_empty()).then(|| {
-        format!(
-            "Not redirected on this platform (not implemented yet): {}. Drives are redirected.",
-            v.join(", ")
-        )
-    })
+// ---------------------------------------------------------------------------------
+// Deferred completions on Windows
+// ---------------------------------------------------------------------------------
+
+/// How often the Windows backend is asked for finished deferred requests (directory
+/// change notifications, waiting locks). The upstream backend completes them on worker
+/// threads and has no wake-up callback, so they must be collected by polling.
+pub const DEFERRED_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Decides whether the polling of one connection goes on. It only holds a weak reference
+/// to the connection token, so it neither keeps the backend alive nor needs telling when
+/// the connection ends: once the backend (and with it the token) is dropped, the ticker
+/// reports stop.
+#[derive(Debug, Clone)]
+pub struct PollTicker {
+    token: std::sync::Weak<()>,
 }
 
-/// [`unsupported_notice`] for the platform this build runs on; always `None` on Unix.
-pub fn platform_unsupported_notice(s: &ConnectionSettings) -> Option<String> {
-    unsupported_notice(s, DeviceSupport::current())
+impl PollTicker {
+    /// Follow the connection that owns `token`.
+    pub fn new(token: &std::sync::Arc<()>) -> Self {
+        Self {
+            token: std::sync::Arc::downgrade(token),
+        }
+    }
+
+    /// The token to poll with, or `None` when polling ends: the connection is gone or the
+    /// last command could not be queued.
+    pub fn token(&self, last_send_ok: bool) -> Option<std::sync::Arc<()>> {
+        if last_send_ok {
+            self.token.upgrade()
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------
+// Folder checks on Windows
+// ---------------------------------------------------------------------------------
+
+/// A folder that was not redirected, with the reason.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedFolder {
+    /// `X:\dir\sub`.
+    pub path: String,
+    /// Why it was skipped.
+    pub why: String,
+}
+
+/// Fold the outcome of the folder checks into `plan`: `Some((kept, skipped))` when the
+/// checks finished, `None` when they timed out or failed, in which case only the folders
+/// are dropped (drive letters, `*` and `DynamicDrives` need no check and stay). Returns
+/// everything skipped.
+pub fn apply_folder_check(
+    plan: &mut WindowsDrivePlan,
+    checked: Option<(Vec<WinFolder>, Vec<SkippedFolder>)>,
+) -> Vec<SkippedFolder> {
+    match checked {
+        Some((kept, skipped)) => {
+            plan.folders = kept;
+            skipped
+        }
+        None => std::mem::take(&mut plan.folders)
+            .into_iter()
+            .map(|f| SkippedFolder {
+                path: f.path,
+                why: "the folder check did not finish in time".to_owned(),
+            })
+            .collect(),
+    }
 }
 
 #[cfg(test)]
@@ -461,33 +572,76 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_list_follows_settings_and_platform() {
-        let s = settings(true, false, true);
+    fn unsupported_kinds_follow_support() {
+        assert!(DeviceSupport::ALL.unsupported().is_empty());
         assert_eq!(
-            unsupported_devices(&s, DeviceSupport::DRIVES_ONLY),
-            vec!["printers", "smart cards"]
+            DeviceSupport::DRIVES_ONLY.unsupported(),
+            vec![
+                DeviceKind::Printers,
+                DeviceKind::SerialPorts,
+                DeviceKind::SmartCards
+            ]
         );
+        if !cfg!(windows) {
+            assert!(unsupported_devices().is_empty());
+        }
+    }
+
+    #[test]
+    fn only_explicit_requests_are_named() {
+        // Defaults (printers and smart cards on, ports off) name nothing.
+        let d = ConnectionSettings::default();
+        assert!(explicitly_requested_unsupported(&d, DeviceSupport::DRIVES_ONLY).is_empty());
         let s = settings(true, true, true);
         assert_eq!(
-            unsupported_devices(&s, DeviceSupport::DRIVES_ONLY),
-            vec!["printers", "serial ports", "smart cards"]
+            explicitly_requested_unsupported(&s, DeviceSupport::DRIVES_ONLY),
+            vec!["ports"]
         );
-        assert!(unsupported_devices(&s, DeviceSupport::ALL).is_empty());
-        let s = settings(false, false, false);
-        assert!(unsupported_notice(&s, DeviceSupport::DRIVES_ONLY).is_none());
+        assert!(explicitly_requested_unsupported(&s, DeviceSupport::ALL).is_empty());
     }
 
-    #[test]
-    fn notice_names_devices() {
-        let s = settings(false, true, false);
-        let n = unsupported_notice(&s, DeviceSupport::DRIVES_ONLY).unwrap();
-        assert!(n.contains("serial ports") && !n.contains("printers"), "{n}");
-    }
-
-    #[test]
-    fn unix_never_warns() {
-        if !cfg!(windows) {
-            assert!(platform_unsupported_notice(&settings(true, true, true)).is_none());
+    fn folder(p: &str) -> WinFolder {
+        WinFolder {
+            path: p.into(),
+            name: "x".into(),
         }
+    }
+
+    #[test]
+    fn ticker_stops_with_the_connection() {
+        let token = std::sync::Arc::new(());
+        let t = PollTicker::new(&token);
+        assert!(
+            t.token(true)
+                .is_some_and(|l| std::sync::Arc::ptr_eq(&l, &token))
+        );
+        assert!(t.token(false).is_none(), "a failed send ends polling");
+        drop(token);
+        assert!(t.token(true).is_none(), "a dropped connection ends polling");
+        // A later connection has a different token and does not revive the old ticker.
+        let next = std::sync::Arc::new(());
+        assert!(t.token(true).is_none() && PollTicker::new(&next).token(true).is_some());
+    }
+
+    #[test]
+    fn folder_check_timeout_keeps_letters() {
+        let mut p = plan_windows_drives(&list(&["C:", r"D:\a", r"D:\b", "DynamicDrives"]));
+        let skipped = apply_folder_check(&mut p, None);
+        assert_eq!(skipped.len(), 2);
+        assert!(p.folders.is_empty());
+        assert_eq!(p.letters, vec!['C']);
+        assert!(p.dynamic && p.uses_letters() && !p.is_empty());
+    }
+
+    #[test]
+    fn folder_check_result_replaces_folders() {
+        let mut p = plan_windows_drives(&list(&[r"D:\a", r"D:\b"]));
+        let skip = SkippedFolder {
+            path: r"D:\b".into(),
+            why: "reparse".into(),
+        };
+        let skipped = apply_folder_check(&mut p, Some((vec![folder(r"D:\a")], vec![skip.clone()])));
+        assert_eq!(skipped, vec![skip]);
+        assert_eq!(p.folders, vec![folder(r"D:\a")]);
     }
 }

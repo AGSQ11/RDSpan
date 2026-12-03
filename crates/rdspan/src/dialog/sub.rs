@@ -8,6 +8,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
+use rdspan_core::engine::devices::{DeviceKind, UNSUPPORTED_TOOLTIP, unsupported_devices};
 use rdspan_core::settings::{
     AudioCaptureMode, AudioMode, ConnectionSettings, GatewayCredentialsSource,
 };
@@ -179,6 +180,18 @@ pub fn more_dialog(parent: &gtk::Window, state: State) {
     smart.set_active(base.redirect_smartcards);
     let ports = check("Po_rts");
     ports.set_active(base.redirect_comports);
+    // Disabled (value kept, so saving changes nothing) where the platform cannot redirect
+    // the device; the list is empty on Unix.
+    let unsupported = unsupported_devices();
+    for (kind, w) in [
+        (DeviceKind::SmartCards, &smart),
+        (DeviceKind::SerialPorts, &ports),
+    ] {
+        if unsupported.contains(&kind) {
+            w.set_sensitive(false);
+            w.set_tooltip_text(Some(UNSUPPORTED_TOOLTIP));
+        }
+    }
     tree.append(&smart);
     tree.append(&ports);
 

@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use gtk4::prelude::*;
 use gtk4::{self as gtk};
+use rdspan_core::engine::devices::{DeviceKind, UNSUPPORTED_TOOLTIP, unsupported_devices};
 use rdspan_core::settings::{ConnectionSettings, KeyboardHook};
 
 use super::mapping::keep_or;
@@ -68,6 +69,12 @@ impl LocalTab {
         row.append(&printers);
         row.append(&clipboard);
         dev.append(&row);
+        // Disabled (value kept, so saving changes nothing) where the platform cannot
+        // redirect printers.
+        if unsupported_devices().contains(&DeviceKind::Printers) {
+            printers.set_sensitive(false);
+            printers.set_tooltip_text(Some(UNSUPPORTED_TOOLTIP));
+        }
         let more = gtk::Button::with_mnemonic("Mo_re...");
         more.set_halign(gtk::Align::Start);
         dev.append(&more);

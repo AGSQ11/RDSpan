@@ -8,15 +8,17 @@ All notable changes to RDSpan are listed here. The format follows
 
 ### Added
 - Windows: drive redirection through `ironrdp-rdpdr-native` (drive letters, folders, `*` and `DynamicDrives` with hot plug). Implemented, compiled and unit tested for the setting parser only; not verified on a real Windows host (checklist in docs/TESTPLAN.md section 5.6). The log lines `redirecting drive` and `server accepted redirected drive` are written on Windows too.
-- Windows: a banner is shown once per connection when printers, serial ports or smart cards are requested, because they are not redirected there. Linux is unchanged.
-- `engine::devices`: platform-neutral drive naming, `drivestoredirect` classification and the unsupported-device list, with unit tests.
+- Windows drives: finished directory change notifications and waiting locks are now sent to the server (a poll every 200 ms collects them from the upstream backend), so remote Explorer refreshes on client-side changes. The poller stops with the connection.
+- Windows: the Printers, Smart cards and Ports controls in Local Resources are greyed out with the tooltip "Not available in the Windows build yet"; saved values are not changed. There is no session banner. Linux is unchanged.
+- `engine::devices`: platform-neutral drive naming, `drivestoredirect` classification, the unsupported-device list (`unsupported_devices()`, empty on Unix) and the folder check and poll helpers, with unit tests.
 
 ### Changed
 - The Windows RDPDR stub (`rdpdr_stub.rs`) is replaced by `rdpdr_windows.rs`; its claim that the native backend is Unix only was wrong.
+- Windows drives: when the 5 s folder check times out only the folders are dropped; drive letters, `*` and `DynamicDrives` stay. Skipped folders are logged with their path. The drive watcher is stopped on a plain thread so a dead network drive cannot stall the async runtime.
 
 ### Known issues
-- Printers, serial ports and smart cards are still Linux only; on Windows they are not redirected.
-- Windows drive redirection is compiled and unit tested only, not verified on a real Windows host. UNC folders and share roots that are symbolic links or junctions are not supported.
+- Printers, serial ports and smart cards are not implemented in RDSpan on Windows yet (upstream supports them).
+- Windows drive redirection is compiled and unit tested only, not verified on a real Windows host. UNC folders and share roots that are, or lie below, symbolic links or junctions are not supported (this includes folders inside the Windows 11 `OneDrive` folder); they are skipped with a log line.
 
 ## [1.1.1] - 2026-12-03
 

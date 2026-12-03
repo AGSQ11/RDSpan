@@ -244,7 +244,6 @@ async fn drive(
 
         let was_reconnect = attempt > 0;
         attempt = 0;
-        let first_connect = !ever_connected;
         ever_connected = true;
         let size = est.result.desktop_size;
         // A redirect (or consumed password cookie) applies to one connection only.
@@ -263,14 +262,6 @@ async fn drive(
                 server_name: est.host.clone(),
             })
             .await;
-        // Tell the user once per connection (not per reconnect) which requested devices
-        // this platform cannot redirect; nothing on Unix.
-        if first_connect
-            && let Some(notice) = super::devices::platform_unsupported_notice(&ctx.settings)
-        {
-            let _ = ctx.events.send(EngineEvent::Warning(notice)).await;
-        }
-
         match run_session(est, ctx, rx, &mut state, was_reconnect).await {
             SessionEnd::User => return DisconnectReason::UserInitiated,
             SessionEnd::Server(r) => return r,
