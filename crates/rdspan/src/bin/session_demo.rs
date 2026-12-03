@@ -380,7 +380,6 @@ fn main() -> glib::ExitCode {
         .with_env_filter(filter)
         .with_writer(std::io::stderr)
         .init();
-    keytrace::init();
     let args = Args::parse();
     let app = gtk4::Application::builder()
         .application_id("io.github.agsq11.rdspan.sessiondemo")

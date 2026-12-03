@@ -25,7 +25,7 @@ The full list is in the [Security section of the README](README.md#security). In
 - **Links and files are untrusted.** A `.rdp` file or `rdp://` link that turns on drive, clipboard, printer, smart card, port, USB or microphone redirection shows the "unknown publisher" dialog first. Drives, USB, microphone and camera start unticked. A link cannot set the authentication level, an RD Gateway, a shell and a few other keys.
 - **Certificates** go through normal validation first, then through the server authentication level (0 to 3). Level 1 connects only to pinned certificates.
 - **NLA.** CredSSP is offered unless disabled. If the server answers with TLS only, RDSpan connects and shows a warning banner; set `negotiate security layer:i:0` to refuse such servers.
-- **Saved passwords** go to the Secret Service (system keyring) when there is one. Without one they are written to `~/.config/rdspan/credentials.json` with mode 0600, but only **base64-encoded, not encrypted**, so anyone who can read your home directory can read them. The credentials prompt shows which of the two will be used.
+- **Saved passwords** on Linux go to the Secret Service (system keyring) when there is one. Without one they are written to `~/.config/rdspan/credentials.json` with mode 0600, but only **base64-encoded, not encrypted**, so anyone who can read your home directory can read them. The credentials prompt shows which of the two will be used. On Windows there is no Secret Service and no Windows credential store backend: passwords always go to `%APPDATA%\rdspan\credentials.json`, base64-encoded and **not encrypted**. RDSpan sets no permissions or ACL on that file or its folder (POSIX modes do not exist there); it is protected only by the access rules the Windows user profile already gives it, so anyone who can read your profile can read the passwords.
 - **Restricted admin and remote guard** are refused, because connecting with either set would delegate the password.
 - **RemoteApp** windows come from the server; treat their contents as untrusted.
 - **Key trace.** Setting `RDSPAN_KEY_TRACE=1` logs one line per key event to stderr, including every key you type, so passwords typed into the remote session end up in the log. It is off by default, prints a warning when on, and nothing about keys is logged without it. Do not share the log.
@@ -36,7 +36,7 @@ RDSpan has been tested against xrdp and the FreeRDP 3.32 shadow server, never ag
 
 ## Recommendations
 
-- Install a Secret Service (gnome-keyring or KWallet) so saved passwords are kept in the keyring and not in the base64 file, or do not tick **Allow me to save credentials**.
+- On Linux, install a Secret Service (gnome-keyring or KWallet) so saved passwords are kept in the keyring and not in the base64 file. On Windows there is no keyring option, so do not tick **Allow me to save credentials** for accounts you care about.
 - Leave the server authentication level at 2 or 3 (or 1 for pinned hosts only) unless you have a reason; level 0 accepts every certificate without a prompt.
 - Do not share `*` drives with servers you do not trust: that exposes the credentials file too.
 - Treat `.rdp` files and `rdp://` links from other people as untrusted, and read the "unknown publisher" dialog before you connect.

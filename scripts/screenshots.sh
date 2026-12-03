@@ -10,18 +10,28 @@
 #     gtk.css that only hides the keyboard focus ring on buttons and combos.
 #   * A "remote desktop": its own Xvfb :96 (1280x800) with openbox (Breeze-ob), a
 #     gradient wallpaper and two xterms, shared by `freerdp-shadow-cli3` on port 3389
-#     (NLA, SAM file of the test lane). The client runs in a private mount namespace
+#     (NLA, SAM file). The client runs in a private mount namespace
 #     (`unshare -m`) where a bind-mounted /etc/hosts maps srv-app01.corp.example to
-#     127.0.0.1, so no system file is touched and the window title reads like a host.
+#     127.0.0.1 and, for the dialog shots, tmpfs mounts over /media and /mnt hold two demo
+#     drives (bind mounts of fixture directories under $WORK). Both live only in that
+#     namespace and vanish with it, so nothing on the host is changed and the window
+#     title reads like a host. Needs root (mount).
+#     The dialog also lists any other real storage mount of the machine you run it on
+#     (ext4, xfs, ...), so the drive list of a retake depends on the host.
 #   * Captures are `import -window <id>` of the toplevel (no black band, no border),
 #     then size-optimised losslessly (convert -strip, optipng if installed; never quantised).
 #
-# Needs: Xvfb xdotool xwininfo imagemagick (import, convert) openbox xterm unshare
-#        freerdp-shadow-cli3 the Inter and JetBrains Mono fonts and a
+# Needs: Xvfb xdotool xwininfo imagemagick (import, convert, display) openbox xterm unshare
+#        ss freerdp-shadow-cli3 the Inter and JetBrains Mono fonts and a
 #        built client (cargo build --release -p rdspan).
-# Credentials: the documented shadow lane test account (testinfra/README.md):
-#        SHADOW_USER (default shadowtest), SHADOW_PASSWORD (default ShadowTest123!),
-#        SAM file SHADOW_SAM (default /home/user/testinfra/shadow/sam).
+# Credentials: SHADOW_USER (default shadowtest), SHADOW_PASSWORD (default ShadowTest123!)
+#        and the FreeRDP SAM file SHADOW_SAM (default ~/.cache/rdspan-shots/sam), which must
+#        hold that account. Create it once with the FreeRDP tools (the program is called
+#        winpr-hash3 in the Debian/Ubuntu package winpr3-utils, winpr-hash elsewhere):
+#          mkdir -p ~/.cache/rdspan-shots
+#          winpr-hash3 -u shadowtest -p 'ShadowTest123!' -f sam > ~/.cache/rdspan-shots/sam
+#        (one line, user:domain:LMhash:NThash:::). The script stops with this hint when the
+#        file or freerdp-shadow-cli3 is missing.
 # Usage: scripts/screenshots.sh [outdir]      (default: <repo>/screenshots)
 #        ONLY=sessions scripts/screenshots.sh  retakes only the session shots
 set -u
@@ -30,14 +40,36 @@ OUT=${1:-$REPO/screenshots}
 BIN=${RDSPAN_BIN:-${CARGO_TARGET_DIR:-$REPO/target}/release/rdspan}
 SHADOW_USER=${SHADOW_USER:-shadowtest}
 SHADOW_PASSWORD=${SHADOW_PASSWORD:-ShadowTest123!}
-SHADOW_SAM=${SHADOW_SAM:-/home/user/testinfra/shadow/sam}
+SHADOW_SAM=${SHADOW_SAM:-${XDG_CACHE_HOME:-$HOME/.cache}/rdspan-shots/sam}
 [ -x "$BIN" ] || { echo "build first: cargo build --release -p rdspan ($BIN)"; exit 1; }
+missing=()
+for t in Xvfb xdotool xwininfo import convert display openbox xterm unshare ss freerdp-shadow-cli3; do
+  command -v "$t" >/dev/null || missing+=("$t")
+done
+[ ${#missing[@]} -eq 0 ] || { echo "missing tools: ${missing[*]}"; exit 1; }
+[ -s "$SHADOW_SAM" ] || {
+  echo "SAM file not found: $SHADOW_SAM"
+  echo "create it with the FreeRDP tools (winpr-hash3 is winpr-hash on some distributions):"
+  echo "  mkdir -p \"$(dirname "$SHADOW_SAM")\""
+  echo "  winpr-hash3 -u '$SHADOW_USER' -p '<password>' -f sam > \"$SHADOW_SAM\""
+  echo "or point SHADOW_SAM at an existing one (SHADOW_USER and SHADOW_PASSWORD must match it)"
+  exit 1
+}
 WORK=$(mktemp -d /tmp/rdspan-shots.XXXXXX)
 mkdir -p "$OUT"
 MAIN=:97 FULL=:98 REMOTE=:96
 SIZE_MAIN=1920x1200 SIZE_FULL=1280x800
 PIDS=()
-cleanup() { pkill -f "rdspan-shots-client" 2>/dev/null; kill "${PIDS[@]}" 2>/dev/null; pkill -f "freerdp-shadow-cli3 /port:3389" 2>/dev/null; rm -rf "$WORK"; }
+cleanup() {
+  local rc=$?
+  if [ $rc -ne 0 ]; then # keep the evidence visible: the logs go with $WORK
+    for l in shadow client; do
+      [ -s "$WORK/$l.log" ] && { echo "--- last lines of the $l log ($WORK/$l.log) ---"; tail -n 20 "$WORK/$l.log"; }
+    done
+  fi
+  pkill -f "rdspan-shots-client" 2>/dev/null; kill "${PIDS[@]}" 2>/dev/null; pkill -f "freerdp-shadow-cli3 /port:3389" 2>/dev/null; rm -rf "$WORK"
+  return $rc
+}
 trap cleanup EXIT
 
 # ---- private environment --------------------------------------------------------------
@@ -60,9 +92,21 @@ EOF
 
 # ---- X servers ------------------------------------------------------------------------
 start_x() { # display size
-  pkill -f "Xvfb $1 " 2>/dev/null; rm -f "/tmp/.X${1#:}-lock" "/tmp/.X11-unix/X${1#:}"
+  local n=${1#:} i
+  # Stop our own earlier server on this display and wait until it has exited: its shutdown
+  # removes the lock and socket, which must not happen after the new server created them.
+  pkill -u "$(id -u)" -f "Xvfb $1 " 2>/dev/null
+  for i in $(seq 20); do pgrep -f "Xvfb $1 " >/dev/null || break; sleep 0.25; done
+  if pgrep -f "Xvfb $1 " >/dev/null; then
+    pkill -9 -u "$(id -u)" -f "Xvfb $1 " 2>/dev/null; sleep 0.5
+  fi
+  if pgrep -f "Xvfb $1 " >/dev/null; then
+    echo "display $1 is in use by an Xvfb that is not yours; free it or edit MAIN/FULL/REMOTE"; exit 1
+  fi
+  rm -f "/tmp/.X${n}-lock" "/tmp/.X11-unix/X${n}"
   Xvfb "$1" -screen 0 "${2}x24" -nolisten tcp -noreset >/dev/null 2>&1 & PIDS+=($!)
-  for _ in $(seq 40); do [ -S "/tmp/.X11-unix/X${1#:}" ] && break; sleep 0.25; done
+  for i in $(seq 40); do [ -S "/tmp/.X11-unix/X${n}" ] && return 0; sleep 0.25; done
+  echo "Xvfb $1 did not start"; exit 1
 }
 cat > "$WORK/ob-client.xml" <<'EOF'
 <openbox_config xmlns="http://openbox.org/3.4/rc"><applications><application class="*"><decor>no</decor></application></applications></openbox_config>
@@ -124,12 +168,21 @@ sleep 2
 pkill -f "freerdp-shadow-cli3 /port:3389" 2>/dev/null
 (cd /tmp && DISPLAY=$REMOTE setsid freerdp-shadow-cli3 /port:3389 /sam-file:"$SHADOW_SAM" >"$WORK/shadow.log" 2>&1 &)
 for _ in $(seq 20); do ss -ltn | grep -q ':3389 ' && break; sleep 0.5; done
+ss -ltn | grep -q ':3389 ' || { echo "freerdp-shadow-cli3 is not listening on port 3389"; exit 1; }
 
 # ---- client helpers -------------------------------------------------------------------
 D=$MAIN
+seed_drives() { # fixture directories for the demo drives of the "More..." dialog
+  rm -rf "$WORK/drives"; mkdir -p "$WORK/drives/Backup/2026-11" "$WORK/drives/data/projects"
+  echo "demo" > "$WORK/drives/Backup/2026-11/archive.tar.gz"
+  echo "demo" > "$WORK/drives/Backup/notes.txt"
+  echo "demo" > "$WORK/drives/data/report.csv"
+  echo "demo" > "$WORK/drives/data/projects/readme.md"
+}
 launch() { # theme hosts(0/1) [args...]
   local theme=$1 hosts=$2; shift 2
   pkill -f rdspan-shots-client 2>/dev/null; sleep 0.7; seed_env
+  [ "$hosts" = 1 ] || seed_drives
   cp "$BIN" "$WORK/rdspan-shots-client"
   DISPLAY=$D HOSTS=$hosts WORKDIR=$WORK HOME=$ENVD/home XDG_CONFIG_HOME=$ENVD/config XDG_DATA_HOME=$ENVD/data \
     XDG_CACHE_HOME=$ENVD/cache GTK_THEME=$theme GSETTINGS_BACKEND=memory NO_AT_BRIDGE=1 \
@@ -137,10 +190,13 @@ launch() { # theme hosts(0/1) [args...]
       if [ "$HOSTS" = 1 ]; then
         printf "127.0.0.1 localhost\n127.0.0.1 srv-app01.corp.example srv-app01\n" > "$WORKDIR/hosts"
         mount --bind "$WORKDIR/hosts" /etc/hosts
-      else # plausible drives for the "More..." dialog
+      else # plausible drives for the "More..." dialog, only in this mount namespace
+        set -e
+        mount -t tmpfs tmpfs /media; mount -t tmpfs tmpfs /mnt   # mkdir below never reaches the host
         mkdir -p /media/andrew/Backup /mnt/data
-        mount --bind /opt/claude-code /media/andrew/Backup 2>/dev/null; mount --bind /opt/env-runner /mnt/data 2>/dev/null
-        for m in /opt/rclone /opt/claude-code /opt/env-runner /mnt/skills/public /mnt/skills/examples; do umount -l $m 2>/dev/null; done
+        mount --bind "$WORKDIR/drives/Backup" /media/andrew/Backup
+        mount --bind "$WORKDIR/drives/data" /mnt/data
+        set +e
       fi
       exec "$@"' _ "$WORK/rdspan-shots-client" "$@" >"$WORK/client.log" 2>&1 &
   W=$(waitwin '^Remote Desktop Connection$' 15) || { echo "no main window"; return 1; }

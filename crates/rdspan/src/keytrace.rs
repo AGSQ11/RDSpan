@@ -1,8 +1,9 @@
 //! Opt-in key trace for diagnosing keyboard reports (`RDSPAN_KEY_TRACE=1`).
 //!
 //! Off by default: without the variable nothing here logs at any level, because a key trace
-//! reveals typed passwords. The variable is read once; every hot path call site guards with
-//! [`enabled`], a cached bool.
+//! reveals typed passwords. The variable is read once. [`key`] and [`note`] check [`enabled`]
+//! (a cached bool) themselves, so the invariant holds in one place; hot path call sites also
+//! guard with it to skip building the arguments.
 
 use std::fmt::Debug;
 use std::sync::{Once, OnceLock};
@@ -36,11 +37,13 @@ pub fn enabled() -> bool {
     *ON.get_or_init(|| parse_flag(std::env::var("RDSPAN_KEY_TRACE").ok().as_deref()))
 }
 
-/// Call once at startup, before the log filter is built: reads the variable and prints the
-/// one-time warning.
+/// Call once at startup: reads the variable and prints the one-time warning straight to
+/// stderr (not through `tracing`, so it does not depend on a subscriber or the log filter).
+/// Later calls do nothing.
 pub fn init() {
+    static ONCE: Once = Once::new();
     if enabled() {
-        tracing::warn!(target: "rdspan_key_trace", "{WARNING}");
+        ONCE.call_once(|| eprintln!("rdspan: warning: {WARNING}"));
     }
 }
 
@@ -82,6 +85,9 @@ pub fn key(
     claimed: Option<&dyn Debug>,
     cmds: &[EngineCommand],
 ) {
+    if !enabled() {
+        return;
+    }
     let name = keyval.name();
     tracing::info!(
         target: "rdspan_key_trace",
@@ -92,12 +98,56 @@ pub fn key(
 
 /// A free-form trace line (focus, ReleaseAllKeys, inhibit state).
 pub fn note(msg: &str) {
+    if !enabled() {
+        return;
+    }
     tracing::info!(target: "rdspan_key_trace", "{msg}");
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse_flag;
+    use super::*;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone, Default)]
+    struct Buf(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for Buf {
+        fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(b);
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// With the trace off, `key` and `note` log nothing even at the most verbose filter.
+    #[test]
+    fn key_and_note_log_nothing_when_off() {
+        if enabled() {
+            return; // run with RDSPAN_KEY_TRACE=1: nothing to prove
+        }
+        let buf = Buf::default();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::TRACE)
+            .with_writer({
+                let b = buf.clone();
+                move || b.clone()
+            })
+            .finish();
+        tracing::subscriber::with_default(sub, || {
+            key(
+                "press",
+                gdk::Key::a,
+                38,
+                gdk::ModifierType::empty(),
+                None,
+                &[],
+            );
+            note("focus");
+        });
+        assert!(buf.0.lock().unwrap().is_empty());
+    }
 
     #[test]
     fn only_one_turns_it_on() {

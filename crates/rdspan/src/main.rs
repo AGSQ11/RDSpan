@@ -165,8 +165,6 @@ fn main() -> glib::ExitCode {
         .with_env_filter(log_filter())
         .with_writer(std::io::stderr)
         .init();
-    // The warning was emitted before the subscriber existed; repeat it now it can print.
-    keytrace::init();
 
     // Parse before touching GTK so --help/--version work headless.
     let mut raw = std::env::args();

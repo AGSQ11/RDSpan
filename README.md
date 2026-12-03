@@ -20,7 +20,7 @@ RDSpan is a desktop client for Remote Desktop servers that looks and works like 
 - **Windows keyboard fix**: virtual-key codes now map to RDP scancodes, the mstsc local shortcuts compare virtual-key codes, and Ctrl+Alt+Pause, the numpad and Print Screen work.
 - **Opt-in key trace**: `RDSPAN_KEY_TRACE=1` logs one line per key event to stderr. It records every key you type, passwords included, so do not share the log. See the [Environment variables](#environment-variables) table.
 - **Screenshots and project documents**: the screenshots are retaken, and `SECURITY.md`, `CONTRIBUTING.md` and `CREDITS.md` are new.
-- **Known issues**: Windows input lag is not diagnosed yet. AltGr and Japanese and Korean keys are not handled on Windows. Nothing in the Windows keyboard work is verified on a real Windows host.
+- **Known issues**: Windows input lag is not diagnosed yet. AltGr and Japanese and Korean keys are not handled on Windows, and the numpad Enter key is sent as Enter. Nothing in the Windows keyboard work is verified on a real Windows host.
 
 Every change is listed in [CHANGELOG.md](CHANGELOG.md).
 
@@ -52,7 +52,7 @@ There is a Windows build too, but it is newer and less tested; Linux is where th
 | **Dialog and files** | The mstsc tabs (General, Display, Local Resources, Experience, Advanced), `.rdp` files (save, save as, open, `Default.rdp`), a list of recent computers and saved credentials. User guide: [docs/USAGE.md](docs/USAGE.md). |
 | **Command line** | mstsc switches (`/v:`, `/f`, `/w:`, `/h:`, `/multimon`, `/admin`, `/public`, `/edit`, `/prompt` and more) plus GNU long options, `.rdp` files and `rdp://` links. A second launch opens a window in the running instance. See [Command line](#command-line). |
 | **Sign-in and trust** | NLA (CredSSP) and TLS, server authentication levels 0 to 3 with certificate pinning (like ssh `known_hosts`), a certificate prompt, a warning banner when the server falls back to TLS only, and the "unknown publisher" dialog for files and links that turn on redirection. |
-| **Saved passwords** | The Secret Service (libsecret) when there is one; otherwise a 0600 file with base64-encoded, **not encrypted** passwords. The credentials prompt says which. Public mode saves nothing. |
+| **Saved passwords** | The Secret Service (libsecret) when there is one; otherwise a 0600 file with base64-encoded, **not encrypted** passwords. On Windows always that file (`%APPDATA%\rdspan`, no ACL set by RDSpan). The credentials prompt says which. Public mode saves nothing. |
 | **Display** | Window, full screen and multi-monitor sessions, colour depth, a connection bar, dynamic resolution and smart sizing, RemoteFX, Progressive, Planar and the classic bitmap path, and H.264 through EGFX when Cisco's OpenH264 is present. |
 | **Input** | Windows key and shortcut capture (Wayland needs compositor support), mstsc key equivalents, screenshot shortcuts and a keyboard layout announced to the server. |
 | **Local resources** | Clipboard (text, images and files both ways), drives, printers (CUPS), smart cards (PC/SC), serial ports, optional USB, audio playback, "play on remote computer" and microphone. |
@@ -284,11 +284,15 @@ connection window in the running instance.
 - **NLA.** CredSSP is offered unless disabled; if the server answers with TLS only, RDSpan
   connects and shows "Network Level Authentication is not in use; the password will be sent
   inside TLS". Set `negotiate security layer:i:0` to refuse such servers.
-- **Saved passwords.** With a Secret Service they are in the system keyring. Without one
-  they are in `~/.config/rdspan/credentials.json`: mode 0600, but only **base64-encoded,
-  not encrypted**; anyone who can read your home directory can read them. The credentials
-  prompt shows which of the two will be used. Do not share `*` drives with servers you
-  do not trust: that exposes this file too.
+- **Saved passwords.** On Linux, with a Secret Service they are in the system keyring.
+  Without one they are in `~/.config/rdspan/credentials.json`: mode 0600, but only
+  **base64-encoded, not encrypted**; anyone who can read your home directory can read them.
+  The credentials prompt shows which of the two will be used. On Windows there is no
+  keyring backend: passwords are always in `%APPDATA%\rdspan\credentials.json`,
+  base64-encoded and **not encrypted**, with no permissions or ACL set by RDSpan (POSIX
+  modes do not exist there), so they are protected only by the Windows user profile's
+  existing access rules. Do not share `*` drives with servers you do not trust: that
+  exposes this file too.
 - **RemoteApp** windows come from the server: they are kept on the monitors, capped at
   256, and raised only while RDSpan is active, but treat their contents as untrusted.
 
@@ -300,7 +304,7 @@ connection window in the running instance.
 | Your `.rdp` files | Anywhere. The dialog opens in `~/Documents`. |
 | App state (recent computers, window size, trusted hosts) | `~/.config/rdspan/state.json` |
 | Trusted certificates (like ssh `known_hosts`) | `~/.local/share/rdspan/known_hosts` |
-| Saved passwords | Secret Service; else `~/.config/rdspan/credentials.json` (mode 0600, passwords only base64-encoded, not encrypted) |
+| Saved passwords | Secret Service; else `~/.config/rdspan/credentials.json` (mode 0600, passwords only base64-encoded, not encrypted). Windows: `%APPDATA%\rdspan\credentials.json`, same format, no mode or ACL set by RDSpan |
 | Clipboard files received from the server | `~/.cache/rdspan/clipboard/<pid>-<n>/` (mode 0700; stale ones are purged after a day) |
 | OpenH264 (user install) | `~/.local/share/rdspan/libopenh264.so` |
 
@@ -426,7 +430,8 @@ crates/
                 windows, clipboard, consent and credentials dialogs, rdp:// link parsing
 data/           .desktop file, icons, shared-mime-info for .rdp, AppStream metadata
 vendor/         patched ironrdp-connector (see vendor/README.md)
-scripts/        package-linux.sh and package-windows.sh (used by the release workflow)
+scripts/        package-linux.sh and package-windows.sh (used by the release workflow),
+                screenshots.sh (retakes the images in screenshots/)
 docs/           USAGE, ARCHITECTURE, REVIEW and TESTPLAN
 screenshots/    the images in this README
 assets/         the banner at the top of this README
@@ -465,11 +470,11 @@ MIT - see [LICENSE](LICENSE).
 
 | Language | Lines |
 |---|---|
-| Rust, `crates/rdspan-core/src` | 27,436 |
-| Rust, `crates/rdspan/src` | 13,258 |
-| Rust, integration tests (`crates/rdspan-core/tests`) | 2,397 |
+| Rust, `crates/rdspan-core/src` | 27,843 |
+| Rust, `crates/rdspan/src` | 13,669 |
+| Rust, integration tests (`crates/*/tests`) | 2,433 |
 | Rust, vendored `ironrdp-connector` (upstream code plus one patch) | 5,437 |
-| Shell, Python, YAML, TOML | 1,051 |
-| Markdown | 1,395 |
+| Shell, Python, YAML, TOML | 1,580 |
+| Markdown | 1,445 |
 
-<sub>Counted with `git ls-files` and `wc -l` on the working tree at 1.1.0 (the files tracked by git or added by this change, screenshots excluded; `tokei` was not available), so blank lines and comments are included. The tree has 370 `#[test]` functions in `crates/`; most of the live tests are off by default (see [Testing](#testing)).</sub>
+<sub>Counted with `git ls-files` and `wc -l` on the 1.1.1 tree (every file tracked by git; the vendored crate's Markdown and the screenshots are excluded; `tokei` was not available), so blank lines and comments are included. The Shell, Python, YAML and TOML row counts every tracked `.sh`, `.py`, `.yml` and `.toml` file. The tree has 387 `#[test]` functions in `crates/`; most of the live tests are off by default (see [Testing](#testing)).</sub>

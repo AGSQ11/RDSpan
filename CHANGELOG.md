@@ -6,6 +6,13 @@ All notable changes to RDSpan are listed here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Key trace: the password warning is printed once, straight to stderr, when `RDSPAN_KEY_TRACE=1` (it no longer depends on the log subscriber), and `key` and `note` check the switch themselves so nothing is logged without it.
+- `scripts/screenshots.sh`: no longer creates directories on the host (demo drives are fixture directories under a tmpfs in the private mount namespace), waits for an old Xvfb to exit, and stops with a clear message when the SAM file or `freerdp-shadow-cli3` is missing.
+
+### Documentation
+- SECURITY.md and README state what the Windows build does with saved passwords (a base64 file under `%APPDATA%\rdspan`, no ACL set by RDSpan); README lists `scripts/screenshots.sh`, the numpad Enter known issue and refreshed code statistics.
+
 ## [1.1.1] - 2026-12-03
 
 The v1.1.0 tag was never published because its release build failed on Windows and aarch64. This is the first release that carries the Windows fixes.
