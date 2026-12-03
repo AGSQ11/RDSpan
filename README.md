@@ -171,8 +171,8 @@ Every screenshot in this README is a real capture of the RDSpan application, and
 
 ## Install
 
-Every tagged version has a [GitHub release](https://github.com/AGSQ11/RDSpan/releases)
-with these files (`SHA256SUMS` lists their checksums):
+Each [GitHub release](https://github.com/AGSQ11/RDSpan/releases)
+has these files (`SHA256SUMS` lists their checksums):
 
 | File | For |
 |---|---|
