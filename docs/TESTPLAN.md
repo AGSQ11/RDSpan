@@ -234,6 +234,17 @@ lsusb      # note VID:PID
 ```
 - Expected: device in remote Device Manager. Storage, HID, hub, audio and smart card classes stay local with `*`.
 - Capture: `RUST_LOG=rdspan_core=debug`, `lsusb -v`, `ls -l /dev/bus/usb/*/*`.
+5.6 Drives from the Windows build of RDSpan (run on a Windows client host against a Windows server; the Windows drive code has only been compiled, never run).
+```
+set RUST_LOG=rdspan_core=debug
+rdspan.exe /v:HOST 2> rdspan.log
+```
+Local Resources, More, tick `C:\` (or set `drivestoredirect:s:C:\;` in the `.rdp` file). Repeat with a folder (`C:\Users\you\Docs;`), with `*`, and with `DynamicDrives` plus a USB stick plugged in after connecting.
+- Expected in remote Explorer: This PC lists Redirected drives and folders with `C on CLIENTNAME`, path `\\tsclient\C`. A folder share is `Docs on CLIENTNAME`.
+- In the remote: read a file from `\\tsclient\C`; write a new file and see it on the client; list a directory; rename a file; delete a file and see it gone on the client.
+- Not expected: `..` or a symlink or junction inside the share leading outside it; a junction as the share root is skipped with a log line.
+- Printers, serial ports and smart cards: the session shows a banner saying they are not redirected on Windows (printers and smart cards are on by default). No printer or card must appear on the remote.
+- Capture: `grep -i "redirect\|drive" rdspan.log` (`redirecting drive`, `server accepted redirected drive`, `new drive; announcing`).
 
 ## 6 Audio
 6.1 Play on this computer. Play a video on the remote.

@@ -14,6 +14,12 @@ RDSpan is a desktop client for Remote Desktop servers that looks and works like 
 </p>
 <p align="center"><sub>A windowed session and the General tab. The session is a real capture of RDSpan connected over NLA to a local FreeRDP 3.32 shadow server; the remote desktop is a staged demo (two terminals with sample text on an Xvfb display) and <code>srv-app01.corp.example</code> points at localhost. RDSpan has been tested against xrdp and the FreeRDP 3.32 shadow server only, never against a real Windows host (see <a href="#parity-with-mstsc">Parity with mstsc</a>). More in <a href="#screenshots">Screenshots</a>.</sub></p>
 
+## Unreleased
+
+- **Windows drive redirection (implemented, not verified on a real Windows host)**: the Windows build now redirects drive letters, folders, `*` and `DynamicDrives` through `ironrdp-rdpdr-native`. It compiles and its setting parser is unit tested, but it has never run on a Windows host; the checklist is [docs/TESTPLAN.md](docs/TESTPLAN.md) section 5.6.
+- **Notice on Windows**: if printers, serial ports or smart cards are requested, the session shows a banner that they are not redirected on Windows.
+- **Known issues**: printers, serial ports and smart cards are still Linux only; Windows drives are untested on a real host.
+
 ## What's new in 1.1.1
 
 - **First release with the Windows build and the keyboard fixes.** v1.1.0 was tagged, but no release was published because its release build failed on Windows and aarch64.
@@ -55,7 +61,7 @@ There is a Windows build too, but it is newer and less tested; Linux is where th
 | **Saved passwords** | The Secret Service (libsecret) when there is one; otherwise a 0600 file with base64-encoded, **not encrypted** passwords. On Windows always that file (`%APPDATA%\rdspan`, no ACL set by RDSpan). The credentials prompt says which. Public mode saves nothing. |
 | **Display** | Window, full screen and multi-monitor sessions, colour depth, a connection bar, dynamic resolution and smart sizing, RemoteFX, Progressive, Planar and the classic bitmap path, and H.264 through EGFX when Cisco's OpenH264 is present. |
 | **Input** | Windows key and shortcut capture (Wayland needs compositor support), mstsc key equivalents, screenshot shortcuts and a keyboard layout announced to the server. |
-| **Local resources** | Clipboard (text, images and files both ways), drives, printers (CUPS), smart cards (PC/SC), serial ports, optional USB, audio playback, "play on remote computer" and microphone. |
+| **Local resources** | Clipboard (text, images and files both ways), drives, printers (CUPS), smart cards (PC/SC), serial ports, optional USB, audio playback, "play on remote computer" and microphone. On Windows only the clipboard, audio and drives are redirected (drives are implemented but not yet tried on a real Windows host); printers, smart cards and serial ports are Linux only for now. |
 | **Experience** | Connection type, wallpaper, themes, fonts and compression, time zone redirection, and auto-reconnect. |
 | **Gateway and RemoteApp** | RD Gateway, KDC proxy, RemoteApp (RAIL, each remote program in its own local window) and load balance redirection. Gateway and RAIL are not tested against live servers. |
 | **Sessions** | Administrative session, public mode, and `restrictedAdmin` and `remoteGuard`, which are kept in the file but refuse to connect. Shadowing is not possible. |
@@ -82,11 +88,11 @@ Partial = works with the stated limit. Not possible = no Linux path today.
 | Microphone | Done | Channel liveness tested against xrdp; captured audio content never verified. |
 | Keyboard: Windows key and shortcuts | Partial | mstsc key equivalents and screenshot shortcuts (see [Keyboard shortcuts](#keyboard-shortcuts)). Wayland needs compositor support for shortcut inhibit; verified under sway only |
 | Clipboard: text, images, files | Done | Files both ways (`text/uri-list` and FileGroupDescriptorW); received files go to a private cache dir; caps: 2 GiB and 10 000 entries per paste, 30 s stall timeout. No live file paste test. |
-| Drives | Done | `*`, lists, hot plug of `/media`, `/run/media`, `/mnt`. Symlinks not followed. |
-| Printers | Partial | CUPS, PostScript queue only. No raw drivers. |
-| Smart cards (redirection) | Partial | PC/SC. Never tried with a physical reader or a Windows server. |
+| Drives | Done (Linux), Implemented, untested (Windows) | Linux: `*`, lists, hot plug of `/media`, `/run/media`, `/mnt`; symlinks not followed. Windows: drive letters (`C:\`), folders (`C:\Users\me\Docs`), `*` and `DynamicDrives` through `ironrdp-rdpdr-native`; reparse points (symlinks, junctions) are not followed and UNC folders are refused. Compiled and unit tested for the setting parser only: it has never run on a real Windows host (see docs/TESTPLAN.md section 5.6). |
+| Printers | Partial (Linux only) | CUPS, PostScript queue only. No raw drivers. On Windows nothing is redirected and the session shows a notice. |
+| Smart cards (redirection) | Partial (Linux only) | PC/SC. Never tried with a physical reader or a Windows server. On Windows nothing is redirected and the session shows a notice. |
 | Smart card logon at connect time | Not possible | PC/SC cannot export the private key CredSSP needs |
-| Serial ports ("Ports") | Done (serial only, Linux only) | `/dev/ttyS*` (real UARTs), `ttyUSB*`, `ttyACM*` as `COM1..`; override with the `.rdp` line `rdspan serialports:s:/dev/ttyUSB0=COM3;...` (mstsc has no such key). The user must be in the `dialout` group (or `uucp`). Parallel ports are not supported. ModemManager can hold USB adapters open: stop it or set udev `ID_MM_DEVICE_IGNORE=1`. Defaults (9600 8N1, mstsc timeouts) and `GET_PROPERTIES` are approximations. Not tried with a Windows server. |
+| Serial ports ("Ports") | Done (serial only, Linux only; not redirected on Windows, the session shows a notice) | `/dev/ttyS*` (real UARTs), `ttyUSB*`, `ttyACM*` as `COM1..`; override with the `.rdp` line `rdspan serialports:s:/dev/ttyUSB0=COM3;...` (mstsc has no such key). The user must be in the `dialout` group (or `uucp`). Parallel ports are not supported. ModemManager can hold USB adapters open: stop it or set udev `ID_MM_DEVICE_IGNORE=1`. Defaults (9600 8N1, mstsc timeouts) and `GET_PROPERTIES` are approximations. Not tried with a Windows server. |
 | Cameras (video capture) | Not possible | Windows only backend; no V4L2 backend yet |
 | USB devices | Partial | Feature `usb`. Not tried with a Windows server. Needs `/dev/bus/usb` access. |
 | WebAuthn, location | Not possible | Not implemented |
@@ -194,8 +200,10 @@ fallback (`GDK_BACKEND=x11,wayland`); set `RDSPAN_GDK_BACKEND=wayland` or `=x11`
 Windows: unzip the archive anywhere and run `bin\rdspan.exe` (the GTK DLLs and data sit
 next to it, so keep the folder together). The Windows build keeps saved passwords in a
 base64-encoded (not encrypted) file under `%APPDATA%\rdspan`, not in the Windows credential
-store (see [Security](#security)). It does not
-redirect drives, printers, smart cards or serial ports yet, does not detect the keyboard layout (US) and
+store (see [Security](#security)). It redirects
+drives (implemented through `ironrdp-rdpdr-native`, but not yet tried on a real Windows host) and
+shows a notice in the session when printers, smart cards or serial ports are requested, because
+those are not redirected on Windows yet. It does not detect the keyboard layout (US) and
 does not place RemoteApp windows. Everything else uses the same engine as on Linux.
 Windows builds are new and less tested than the Linux build; Linux is the focus of the project.
 
@@ -470,12 +478,12 @@ MIT - see [LICENSE](LICENSE).
 
 | Language | Lines |
 |---|---|
-| Rust, `crates/rdspan-core/src` | 27,913 |
+| Rust, `crates/rdspan-core/src` | 28,689 |
 | Rust, `crates/rdspan/src` | 13,708 |
 | Rust, integration tests (`crates/*/tests`, `.rs` files only) | 2,433 |
 | Rust, vendored `ironrdp-connector` (upstream code plus one patch) | 5,437 |
 | Shell, Python, YAML, TOML | 1,604 |
-| Markdown | 1,494 |
-| **Total** | **52,589** |
+| Markdown | 1,527 |
+| **Total** | **53,398** |
 
-<sub>Lines are counted with `git ls-files` and `cat | wc -l` on the tracked files of this branch after the last edit of the pull request that prepared 1.1.1, so blank lines and comments are included. Rust rows count `.rs` files only (test fixtures such as `.rdp` and `.h264` files are not counted). The Shell, Python, YAML and TOML row counts every tracked `.sh`, `.py`, `.yml` and `.toml` file, including the vendored crate's `Cargo.toml`. The Markdown row counts every tracked `.md` file except the vendored crate's own `CHANGELOG.md` and `README.md` (upstream documentation); screenshots and licence files are not counted. `tokei` was not available. The tree has 389 `#[test]` attributes in `crates/`; most of the live tests are off by default (see [Testing](#testing)). Reproduce with `c(){ git ls-files -z -- "$@" | xargs -0 cat | wc -l; }; c 'crates/rdspan-core/src/*.rs'; c 'crates/rdspan/src/*.rs'; c 'crates/*/tests/*.rs'; c 'vendor/ironrdp-connector/src/*.rs'; c '*.sh' '*.py' '*.yml' '*.toml'; c '*.md' ':!vendor/ironrdp-connector/*'; git grep -h '#\[test\]' -- crates | wc -l`.</sub>
+<sub>Lines are counted with `git ls-files` and `cat | wc -l` on the tracked files of this branch after the commit that added Windows drive redirection, so blank lines and comments are included. Rust rows count `.rs` files only (test fixtures such as `.rdp` and `.h264` files are not counted). The Shell, Python, YAML and TOML row counts every tracked `.sh`, `.py`, `.yml` and `.toml` file, including the vendored crate's `Cargo.toml`. The Markdown row counts every tracked `.md` file except the vendored crate's own `CHANGELOG.md` and `README.md` (upstream documentation); screenshots and licence files are not counted. `tokei` was not available. The tree has 400 `#[test]` attributes in `crates/`; most of the live tests are off by default (see [Testing](#testing)). Reproduce with `c(){ git ls-files -z -- "$@" | xargs -0 cat | wc -l; }; c 'crates/rdspan-core/src/*.rs'; c 'crates/rdspan/src/*.rs'; c 'crates/*/tests/*.rs'; c 'vendor/ironrdp-connector/src/*.rs'; c '*.sh' '*.py' '*.yml' '*.toml'; c '*.md' ':!vendor/ironrdp-connector/*'; git grep -h '#\[test\]' -- crates | wc -l`.</sub>

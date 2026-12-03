@@ -29,14 +29,16 @@ pub mod channels;
 pub mod clipboard;
 pub mod config;
 pub mod connect;
+pub mod devices;
 pub mod gateway;
 pub mod h264;
 pub mod input;
 pub mod rail;
 #[cfg(unix)]
 mod rdpdr;
-#[cfg(not(unix))]
-#[path = "rdpdr_stub.rs"]
+// Windows: drives only, through the native backend of `ironrdp-rdpdr-native`.
+#[cfg(windows)]
+#[path = "rdpdr_windows.rs"]
 mod rdpdr;
 pub mod reconnect;
 pub mod router;

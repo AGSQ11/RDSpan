@@ -6,6 +6,18 @@ All notable changes to RDSpan are listed here. The format follows
 
 ## [Unreleased]
 
+### Added
+- Windows: drive redirection through `ironrdp-rdpdr-native` (drive letters, folders, `*` and `DynamicDrives` with hot plug). Implemented, compiled and unit tested for the setting parser only; not verified on a real Windows host (checklist in docs/TESTPLAN.md section 5.6). The log lines `redirecting drive` and `server accepted redirected drive` are written on Windows too.
+- Windows: a banner is shown once per connection when printers, serial ports or smart cards are requested, because they are not redirected there. Linux is unchanged.
+- `engine::devices`: platform-neutral drive naming, `drivestoredirect` classification and the unsupported-device list, with unit tests.
+
+### Changed
+- The Windows RDPDR stub (`rdpdr_stub.rs`) is replaced by `rdpdr_windows.rs`; its claim that the native backend is Unix only was wrong.
+
+### Known issues
+- Printers, serial ports and smart cards are still Linux only; on Windows they are not redirected.
+- Windows drive redirection is compiled and unit tested only, not verified on a real Windows host. UNC folders and share roots that are symbolic links or junctions are not supported.
+
 ## [1.1.1] - 2026-12-03
 
 v1.1.0 was tagged, but no release was published because its release build failed on Windows and aarch64. This is the first release that carries the Windows fixes.

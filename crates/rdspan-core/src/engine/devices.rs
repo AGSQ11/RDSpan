@@ -1,0 +1,493 @@
+//! Platform-neutral device redirection policy shared by the Unix and Windows RDPDR
+//! modules: drive naming, the Windows reading of `drivestoredirect`, and which devices a
+//! platform cannot redirect (so the UI can say so instead of only logging).
+//!
+//! Everything here is pure (no filesystem, no Win32) so it compiles and is unit tested on
+//! every host. The Windows glue lives in `rdpdr_windows.rs`.
+
+// The `drivestoredirect` planner is only called by the Windows module.
+#![cfg_attr(not(windows), allow(dead_code))]
+
+use std::collections::HashSet;
+
+use crate::settings::{ConnectionSettings, RedirectDrives};
+
+/// Longest announced drive name, in characters.
+pub(super) const MAX_DRIVE_NAME: usize = 32;
+
+/// Most folder shares (as opposed to drive letters) announced on Windows. Letters are
+/// bounded by the alphabet; this mirrors the 16 drive limit of the Linux code.
+pub const MAX_FOLDER_DRIVES: usize = 16;
+
+/// Replace characters Windows forbids in names with `_`, cut to [`MAX_DRIVE_NAME`]
+/// characters and trim; `None` when nothing is left.
+pub(super) fn clean_drive_name(raw: &str) -> Option<String> {
+    let cleaned: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .take(MAX_DRIVE_NAME)
+        .collect();
+    let cleaned = cleaned.trim().to_owned();
+    (!cleaned.is_empty()).then_some(cleaned)
+}
+
+/// The DOS name (`PreferredDosName`, at most 7 characters) the PDU layer derives from a
+/// drive name: leading characters that are ASCII alphanumeric, space, `_`, `-` or `.`.
+/// Lower-cased for comparison.
+pub(super) fn dos_prefix(name: &str) -> String {
+    let mut out = String::new();
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.') {
+            out.push(ch.to_ascii_lowercase());
+        } else {
+            break;
+        }
+        if out.len() == 7 {
+            break;
+        }
+    }
+    if out.is_empty() {
+        "drive".to_owned()
+    } else {
+        out
+    }
+}
+
+/// Make `name` unique against `taken` (lower-cased full names), both as a whole
+/// (case-insensitively, like Windows) and on its 7-character DOS prefix, by appending
+/// `_2`, `_3`, ... inside the first 7 characters.
+pub(super) fn unique_name(name: &str, taken: &HashSet<String>) -> String {
+    let taken_dos: HashSet<String> = taken.iter().map(|t| dos_prefix(t)).collect();
+    if !taken.contains(&name.to_lowercase()) && !taken_dos.contains(&dos_prefix(name)) {
+        return name.to_owned();
+    }
+    for n in 2u32.. {
+        let suffix = format!("_{n}");
+        let keep = 7usize.saturating_sub(suffix.len());
+        let base: String = name.chars().take(keep).collect();
+        let cand = format!("{base}{suffix}");
+        if !taken.contains(&cand.to_lowercase()) && !taken_dos.contains(&dos_prefix(&cand)) {
+            return cand;
+        }
+    }
+    name.to_owned()
+}
+
+// ---------------------------------------------------------------------------------
+// drivestoredirect on Windows
+// ---------------------------------------------------------------------------------
+
+/// One `;`-separated element of `drivestoredirect`, classified.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DriveEntry {
+    /// `*`: every drive letter, plus drives that appear later.
+    All,
+    /// The `DynamicDrives` token: drives connected later.
+    Dynamic,
+    /// A whole drive: `C:`, `C:\` or `c:/`. Uppercase letter.
+    Letter(char),
+    /// A folder below a drive, normalised to `X:\a\b` (no trailing separator).
+    Folder(String),
+    /// Not usable on Windows; the text says why.
+    Invalid(&'static str),
+}
+
+/// Classify one entry of `drivestoredirect` without touching the filesystem.
+///
+/// mstsc writes `C:\;D:\;` and, for a folder, `C:\Users\me\Docs;`. Accepted: a drive
+/// letter with or without `\` (or `/`), a folder path on a drive letter, `*` and
+/// `DynamicDrives` (any case). Refused: relative paths, UNC paths (`\\server\share`, the
+/// native backend only serves `X:\` volumes), `.` / `..` components, stream or wildcard
+/// characters and names ending in a space or dot (Windows would not keep them).
+pub fn classify_drive_entry(entry: &str) -> DriveEntry {
+    let e = entry.trim();
+    if e == "*" {
+        return DriveEntry::All;
+    }
+    if e.eq_ignore_ascii_case("DynamicDrives") {
+        return DriveEntry::Dynamic;
+    }
+    let mut chars = e.chars();
+    let (Some(letter), Some(':')) = (chars.next(), chars.next()) else {
+        return DriveEntry::Invalid("not a drive letter or an absolute folder path");
+    };
+    if !letter.is_ascii_alphabetic() {
+        return DriveEntry::Invalid("not a drive letter or an absolute folder path");
+    }
+    let letter = letter.to_ascii_uppercase();
+    let rest = chars.as_str();
+    if rest.is_empty() {
+        return DriveEntry::Letter(letter);
+    }
+    if !rest.starts_with(['\\', '/']) {
+        return DriveEntry::Invalid("drive-relative path (use C:\\folder)");
+    }
+    let body = rest.replace('/', "\\");
+    let body = body.trim_matches('\\');
+    if body.is_empty() {
+        return DriveEntry::Letter(letter);
+    }
+    let mut comps = Vec::new();
+    for c in body.split('\\') {
+        if c.is_empty() {
+            return DriveEntry::Invalid("empty path component");
+        }
+        if c == "." || c == ".." {
+            return DriveEntry::Invalid("`.` and `..` components are not allowed");
+        }
+        if c.chars()
+            .any(|ch| ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+        {
+            return DriveEntry::Invalid("invalid character in a path component");
+        }
+        if c.ends_with([' ', '.']) {
+            return DriveEntry::Invalid("path component ends in a space or a dot");
+        }
+        comps.push(c);
+    }
+    DriveEntry::Folder(format!("{letter}:\\{}", comps.join("\\")))
+}
+
+/// A folder share on Windows with its announced name.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WinFolder {
+    /// `X:\dir\sub`.
+    pub path: String,
+    /// Unique, sanitised name announced to the server.
+    pub name: String,
+}
+
+/// What `drivestoredirect` asks for on Windows.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WindowsDrivePlan {
+    /// `*`: every drive letter `A:` to `Z:` that is mapped when the connection starts.
+    pub all: bool,
+    /// Explicit drive letters (uppercase, sorted, unique).
+    pub letters: Vec<char>,
+    /// Folder shares, at most [`MAX_FOLDER_DRIVES`].
+    pub folders: Vec<WinFolder>,
+    /// Announce drives that appear during the session (`*` or `DynamicDrives`).
+    pub dynamic: bool,
+    /// Entries that were refused, with the reason.
+    pub rejected: Vec<(String, &'static str)>,
+    /// Folder entries dropped because of [`MAX_FOLDER_DRIVES`].
+    pub over_limit: usize,
+}
+
+impl WindowsDrivePlan {
+    /// Nothing to redirect now or later: no channel is needed for drives.
+    pub fn is_empty(&self) -> bool {
+        !self.all && !self.dynamic && self.letters.is_empty() && self.folders.is_empty()
+    }
+
+    /// Whether the drive-letter machinery (`LogicalDriveSelection`) is needed.
+    pub fn uses_letters(&self) -> bool {
+        self.all || self.dynamic || !self.letters.is_empty()
+    }
+}
+
+/// Turn the setting into a [`WindowsDrivePlan`] (pure; folder existence is checked later).
+pub fn plan_windows_drives(setting: &RedirectDrives) -> WindowsDrivePlan {
+    let mut plan = WindowsDrivePlan::default();
+    let mut folders: Vec<String> = Vec::new();
+    match setting {
+        RedirectDrives::None => {}
+        RedirectDrives::All => {
+            plan.all = true;
+            plan.dynamic = true;
+        }
+        RedirectDrives::DynamicDrives => plan.dynamic = true,
+        RedirectDrives::List(list) => {
+            for e in list.iter().filter(|e| !e.trim().is_empty()) {
+                match classify_drive_entry(e) {
+                    DriveEntry::All => {
+                        plan.all = true;
+                        plan.dynamic = true;
+                    }
+                    DriveEntry::Dynamic => plan.dynamic = true,
+                    DriveEntry::Letter(l) => plan.letters.push(l),
+                    DriveEntry::Folder(p) => folders.push(p),
+                    DriveEntry::Invalid(why) => plan.rejected.push((e.trim().to_owned(), why)),
+                }
+            }
+        }
+    }
+    plan.letters.sort_unstable();
+    plan.letters.dedup();
+
+    // Drive letters are announced as `C:`; keep folder names clear of them (a folder
+    // called `C` would share the DOS name `c`).
+    let mut taken: HashSet<String> = ('a'..='z').map(|l| format!("{l}:")).collect();
+    let mut seen = HashSet::new();
+    for path in folders {
+        if !seen.insert(path.to_lowercase()) {
+            continue;
+        }
+        if plan.folders.len() >= MAX_FOLDER_DRIVES {
+            plan.over_limit += 1;
+            continue;
+        }
+        let base = path
+            .rsplit('\\')
+            .next()
+            .and_then(clean_drive_name)
+            .unwrap_or_else(|| "drive".to_owned());
+        let name = unique_name(&base, &taken);
+        taken.insert(name.to_lowercase());
+        plan.folders.push(WinFolder { path, name });
+    }
+    plan
+}
+
+// ---------------------------------------------------------------------------------
+// Devices a platform cannot redirect
+// ---------------------------------------------------------------------------------
+
+/// Which non-drive device kinds the running platform can redirect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceSupport {
+    /// Printers.
+    pub printers: bool,
+    /// Serial ports.
+    pub serial_ports: bool,
+    /// Smart card readers.
+    pub smart_cards: bool,
+}
+
+impl DeviceSupport {
+    /// Everything is attempted (Linux and other Unix systems).
+    pub const ALL: Self = Self {
+        printers: true,
+        serial_ports: true,
+        smart_cards: true,
+    };
+    /// Only drives are redirected (Windows).
+    pub const DRIVES_ONLY: Self = Self {
+        printers: false,
+        serial_ports: false,
+        smart_cards: false,
+    };
+
+    /// Support of the platform this build runs on.
+    pub const fn current() -> Self {
+        if cfg!(windows) {
+            Self::DRIVES_ONLY
+        } else {
+            Self::ALL
+        }
+    }
+}
+
+/// Names of the device kinds the settings ask for that `support` cannot redirect.
+pub fn unsupported_devices(s: &ConnectionSettings, support: DeviceSupport) -> Vec<&'static str> {
+    let mut v = Vec::new();
+    if s.redirect_printers && !support.printers {
+        v.push("printers");
+    }
+    if s.redirect_comports && !support.serial_ports {
+        v.push("serial ports");
+    }
+    if s.redirect_smartcards && !support.smart_cards {
+        v.push("smart cards");
+    }
+    v
+}
+
+/// The text shown to the user (and logged) for [`unsupported_devices`]; `None` when
+/// everything asked for is supported.
+pub fn unsupported_notice(s: &ConnectionSettings, support: DeviceSupport) -> Option<String> {
+    let v = unsupported_devices(s, support);
+    (!v.is_empty()).then(|| {
+        format!(
+            "Not redirected on this platform (not implemented yet): {}. Drives are redirected.",
+            v.join(", ")
+        )
+    })
+}
+
+/// [`unsupported_notice`] for the platform this build runs on; always `None` on Unix.
+pub fn platform_unsupported_notice(s: &ConnectionSettings) -> Option<String> {
+    unsupported_notice(s, DeviceSupport::current())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn list(items: &[&str]) -> RedirectDrives {
+        RedirectDrives::List(items.iter().map(|s| (*s).to_owned()).collect())
+    }
+
+    #[test]
+    fn classify_forms() {
+        use DriveEntry::*;
+        assert_eq!(classify_drive_entry("*"), All);
+        assert_eq!(classify_drive_entry("dynamicdrives"), Dynamic);
+        assert_eq!(classify_drive_entry("C:"), Letter('C'));
+        assert_eq!(classify_drive_entry("d:\\"), Letter('D'));
+        assert_eq!(classify_drive_entry(" E:/ "), Letter('E'));
+        assert_eq!(
+            classify_drive_entry(r"C:\Users\me\Docs\"),
+            Folder(r"C:\Users\me\Docs".into())
+        );
+        assert_eq!(
+            classify_drive_entry("c:/Users/me"),
+            Folder(r"C:\Users\me".into())
+        );
+        for bad in [
+            r"\\server\share",
+            r"\\?\C:\x",
+            "Docs",
+            "/home/me",
+            "~/x",
+            r"C:rel",
+            r"C:\a\..\b",
+            r"C:\a\.\b",
+            r"C:\a\\b",
+            r"C:\a:stream",
+            r"C:\a*",
+            r"C:\a \b",
+            r"C:\a.",
+            "1:\\",
+            "",
+        ] {
+            assert!(
+                matches!(classify_drive_entry(bad), Invalid(_)),
+                "{bad:?} must be refused"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_none_all_dynamic() {
+        assert!(plan_windows_drives(&RedirectDrives::None).is_empty());
+        let all = plan_windows_drives(&RedirectDrives::All);
+        assert!(all.all && all.dynamic && all.uses_letters() && !all.is_empty());
+        let dynamic = plan_windows_drives(&RedirectDrives::DynamicDrives);
+        assert!(!dynamic.all && dynamic.dynamic && dynamic.letters.is_empty());
+        assert!(!dynamic.is_empty());
+    }
+
+    #[test]
+    fn plan_list_mixed() {
+        let p = plan_windows_drives(&list(&[
+            r"E:\",
+            "c:",
+            "C:\\",
+            r"D:\Work\Docs",
+            r"d:\work\docs\",
+            "DynamicDrives",
+            r"\\nas\share",
+        ]));
+        assert_eq!(p.letters, vec!['C', 'E']);
+        assert!(p.dynamic && !p.all);
+        assert_eq!(
+            p.folders,
+            vec![WinFolder {
+                path: r"D:\Work\Docs".into(),
+                name: "Docs".into()
+            }]
+        );
+        assert_eq!(p.rejected.len(), 1);
+        assert_eq!(p.rejected[0].0, r"\\nas\share");
+    }
+
+    #[test]
+    fn plan_star_in_list_is_all() {
+        let p = plan_windows_drives(&list(&["*", r"C:\x"]));
+        assert!(p.all && p.dynamic);
+        assert_eq!(p.folders.len(), 1);
+    }
+
+    #[test]
+    fn plan_folder_names_are_unique_and_not_letters() {
+        let p = plan_windows_drives(&list(&[
+            r"C:\a\Docs",
+            r"D:\b\Docs",
+            r"E:\C",
+            r"E:\Photos & more",
+        ]));
+        let names: Vec<&str> = p.folders.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names[0], "Docs");
+        assert_eq!(names[1], "Docs_2");
+        assert_ne!(names[2].to_lowercase(), "c");
+        assert!(!names[2].ends_with(':'));
+        let mut dos = HashSet::new();
+        for n in &names {
+            assert!(dos.insert(dos_prefix(n)), "duplicate DOS name for {n}");
+        }
+    }
+
+    #[test]
+    fn plan_folder_cap() {
+        let items: Vec<String> = (0..MAX_FOLDER_DRIVES + 3)
+            .map(|i| format!(r"C:\dir{i}"))
+            .collect();
+        let p = plan_windows_drives(&RedirectDrives::List(items));
+        assert_eq!(p.folders.len(), MAX_FOLDER_DRIVES);
+        assert_eq!(p.over_limit, 3);
+    }
+
+    #[test]
+    fn plan_only_garbage_is_empty() {
+        let p = plan_windows_drives(&list(&["nonsense"]));
+        assert!(p.is_empty());
+        assert_eq!(p.rejected.len(), 1);
+    }
+
+    #[test]
+    fn root_folder_names_fall_back() {
+        assert_eq!(clean_drive_name("US:B*").as_deref(), Some("US_B_"));
+        assert_eq!(clean_drive_name("  "), None);
+        assert_eq!(
+            clean_drive_name(&"a".repeat(80)).unwrap().chars().count(),
+            MAX_DRIVE_NAME
+        );
+    }
+
+    fn settings(printers: bool, comports: bool, smartcards: bool) -> ConnectionSettings {
+        ConnectionSettings {
+            redirect_printers: printers,
+            redirect_comports: comports,
+            redirect_smartcards: smartcards,
+            ..ConnectionSettings::default()
+        }
+    }
+
+    #[test]
+    fn unsupported_list_follows_settings_and_platform() {
+        let s = settings(true, false, true);
+        assert_eq!(
+            unsupported_devices(&s, DeviceSupport::DRIVES_ONLY),
+            vec!["printers", "smart cards"]
+        );
+        let s = settings(true, true, true);
+        assert_eq!(
+            unsupported_devices(&s, DeviceSupport::DRIVES_ONLY),
+            vec!["printers", "serial ports", "smart cards"]
+        );
+        assert!(unsupported_devices(&s, DeviceSupport::ALL).is_empty());
+        let s = settings(false, false, false);
+        assert!(unsupported_notice(&s, DeviceSupport::DRIVES_ONLY).is_none());
+    }
+
+    #[test]
+    fn notice_names_devices() {
+        let s = settings(false, true, false);
+        let n = unsupported_notice(&s, DeviceSupport::DRIVES_ONLY).unwrap();
+        assert!(n.contains("serial ports") && !n.contains("printers"), "{n}");
+    }
+
+    #[test]
+    fn unix_never_warns() {
+        if !cfg!(windows) {
+            assert!(platform_unsupported_notice(&settings(true, true, true)).is_none());
+        }
+    }
+}
