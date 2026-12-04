@@ -262,7 +262,6 @@ async fn drive(
                 server_name: est.host.clone(),
             })
             .await;
-
         match run_session(est, ctx, rx, &mut state, was_reconnect).await {
             SessionEnd::User => return DisconnectReason::UserInitiated,
             SessionEnd::Server(r) => return r,

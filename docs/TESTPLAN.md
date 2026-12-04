@@ -234,6 +234,23 @@ lsusb      # note VID:PID
 ```
 - Expected: device in remote Device Manager. Storage, HID, hub, audio and smart card classes stay local with `*`.
 - Capture: `RUST_LOG=rdspan_core=debug`, `lsusb -v`, `ls -l /dev/bus/usb/*/*`.
+5.6 Drives from the Windows build of RDSpan (run on a Windows client host against a Windows server; the Windows drive code has only been compiled, never run).
+```
+set RUST_LOG=rdspan_core=debug
+rdspan.exe /v:HOST 2> rdspan.log
+```
+Local Resources, More, tick `C:\` (or set `drivestoredirect:s:C:\;` in the `.rdp` file). Repeat with a folder (`C:\Users\you\Docs;`), with `*`, and with `DynamicDrives` plus a USB stick plugged in after connecting.
+- Expected in remote Explorer: This PC lists Redirected drives and folders with `C on CLIENTNAME`, path `\\tsclient\C`. A folder share is `Docs on CLIENTNAME`.
+- In the remote: read a file from `\\tsclient\C`; write a new file and see it on the client; list a directory; rename a file; delete a file and see it gone on the client.
+- Letters are announced as `C:`: confirm the server shows `\\tsclient\C` and `C on CLIENTNAME`.
+- Change notifications: in remote Explorer open `\\tsclient\C\some folder`, create or delete a file in it on the client; the listing must refresh within about a second without pressing F5. With `DEBUG` log, `Draining completed RDPDR deferred operations` appears. A program waiting on a lock must not hang.
+- Not expected: `..` or a symlink or junction inside the share leading outside it. A folder entry is redirected only if it is an absolute `X:\folder` path (UNC paths such as `\\server\share`, `\\?\` and `\\.\` paths, relative paths and drive-relative paths such as `C:docs` are refused), with no `.`, `..` or empty component, no stream or wildcard syntax (`:`, `*`, `?`) or other character Windows forbids in names (`<`, `>`, `"`, `|`, control characters), and no component ending in a space or a dot; it must name an existing directory, have no reparse point (symbolic link, junction, volume mount folder, the Windows 11 `OneDrive` folder) in the path, and fit the limit of 16 folders. Anything else is skipped with a log line (`drive entry not usable` for the syntax rules, `drive folder skipped` after the file system check, `folder limit reached` beyond 16) and drive letters keep working, so `drivestoredirect:s:\\server\share\docs` is refused, not shared. Try `drivestoredirect:s:\\server\share\docs;` and confirm the log line `drive entry not usable` and that nothing is shared.
+- Hot plug during connect: with `DynamicDrives`, plug a USB stick while the connection is still being made (during NLA or the logon screen); after the logon the log must show `drive arrived during the handshake; announcing` and the stick must appear on the remote. Reverse: with a USB stick plugged in before connecting, eject it during the connection; after the logon the log shows `drive removed during the handshake; removing` and the remote must not list the dead drive (a `drive catch-up failed` warning only means one drive could not be handled; the others are still processed).
+- OneDrive: share `C:\Users\you\OneDrive\Docs` (Windows 11 folder redirection). The up-front check refuses a folder with a reparse point in any parent (upstream would fail every access), so it is expected to be skipped with `drive folder skipped` (or `drive folder is below a reparse point`) naming the parent, while letters keep working. If the check does not trigger (OneDrive is a plain folder on that host), the share must work. Note whether it is shared or skipped, and whether the remote can read it.
+- Slow folders: share a folder on a disconnected network drive plus `C:\`; after at most 5 s the connection continues with `C:\` shared and a `folders not redirected` warning.
+- Closing the session while a network drive is unreachable must not freeze the window (the drive watcher is stopped on its own thread).
+- Local Resources: Printers, and in More Smart cards and Ports, are greyed out with the tooltip "Not available in the Windows build yet"; there is no banner in the session. Save a `.rdp` file and confirm `redirectprinters`, `redirectsmartcards` and `redirectcomports` keep their previous values. No printer or card must appear on the remote.
+- Capture (cmd): `findstr /i /c:"redirect" /c:"drive" rdspan.log` (`redirecting drive`, `server accepted redirected drive`, `new drive; announcing`).
 
 ## 6 Audio
 6.1 Play on this computer. Play a video on the remote.

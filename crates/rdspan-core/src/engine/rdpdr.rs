@@ -69,11 +69,11 @@ use tracing::{debug, info, warn};
 
 use super::channels::{EngineContext, InternalCommand, SessionInput};
 use super::config::client_name;
+#[cfg(test)]
+use super::devices::{MAX_DRIVE_NAME, dos_prefix};
+use super::devices::{clean_drive_name, unique_name};
 use crate::settings::RedirectDrives;
 
-/// Longest drive name we announce (it travels as Unicode in the device data; the
-/// 7-character DOS name is derived from it by the PDU layer).
-const MAX_DRIVE_NAME: usize = 32;
 /// First device id handed to printers; drives count up from 1 and never reach it.
 const PRINTER_ID_BASE: u32 = 0x0001_0000;
 /// First device id handed to serial ports (above printers and the smart card).
@@ -290,7 +290,7 @@ fn read_mounts() -> Vec<MountEntry> {
 
 /// Display name for a drive rooted at `path`: the last path component (`/` is `root`),
 /// with characters Windows forbids in names replaced by `_`, at most
-/// [`MAX_DRIVE_NAME`] characters; `drive` when nothing is left. `home` marks the user's
+/// [`MAX_DRIVE_NAME`](super::devices::MAX_DRIVE_NAME) characters; `drive` when nothing is left. `home` marks the user's
 /// home directory, which is always called `home`.
 pub fn drive_name_for(path: &Path, home: Option<&Path>) -> String {
     if home.is_some_and(|h| h == path) {
@@ -299,65 +299,7 @@ pub fn drive_name_for(path: &Path, home: Option<&Path>) -> String {
     let raw = path
         .file_name()
         .map_or_else(|| "root".to_owned(), |n| n.to_string_lossy().into_owned());
-    let cleaned: String = raw
-        .chars()
-        .map(|c| {
-            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
-                '_'
-            } else {
-                c
-            }
-        })
-        .take(MAX_DRIVE_NAME)
-        .collect();
-    let cleaned = cleaned.trim().to_owned();
-    if cleaned.is_empty() {
-        "drive".to_owned()
-    } else {
-        cleaned
-    }
-}
-
-/// The DOS name (`PreferredDosName`, at most 7 characters) the PDU layer derives from a
-/// drive name: leading characters that are ASCII alphanumeric, space, `_`, `-` or `.`.
-/// Lower-cased for comparison.
-pub fn dos_prefix(name: &str) -> String {
-    let mut out = String::new();
-    for ch in name.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, ' ' | '_' | '-' | '.') {
-            out.push(ch.to_ascii_lowercase());
-        } else {
-            break;
-        }
-        if out.len() == 7 {
-            break;
-        }
-    }
-    if out.is_empty() {
-        "drive".to_owned()
-    } else {
-        out
-    }
-}
-
-/// Make `name` unique against `taken` (lower-cased full names), both as a whole
-/// (case-insensitively, like Windows) and on its 7-character DOS prefix, by appending
-/// `_2`, `_3`, ... inside the first 7 characters.
-pub fn unique_name(name: &str, taken: &HashSet<String>) -> String {
-    let taken_dos: HashSet<String> = taken.iter().map(|t| dos_prefix(t)).collect();
-    if !taken.contains(&name.to_lowercase()) && !taken_dos.contains(&dos_prefix(name)) {
-        return name.to_owned();
-    }
-    for n in 2u32.. {
-        let suffix = format!("_{n}");
-        let keep = 7usize.saturating_sub(suffix.len());
-        let base: String = name.chars().take(keep).collect();
-        let cand = format!("{base}{suffix}");
-        if !taken.contains(&cand.to_lowercase()) && !taken_dos.contains(&dos_prefix(&cand)) {
-            return cand;
-        }
-    }
-    name.to_owned()
+    clean_drive_name(&raw).unwrap_or_else(|| "drive".to_owned())
 }
 
 #[derive(Debug, Clone)]
@@ -1655,6 +1597,25 @@ broken line
         assert_ne!(dos_prefix(&u), dos_prefix("documents1"), "{u}");
         assert!(u.len() <= 7 + 2);
         assert_eq!(dos_prefix("Photos & more"), "photos ");
+    }
+
+    #[test]
+    fn registry_names_with_symbols_and_non_ascii_stay_unique() {
+        // Two sticks both called `Q&A` or `Übungen`, then one more with another symbol name.
+        let mut r = Registry::new();
+        let mut names = Vec::new();
+        for n in ["Q&A", "Q&A", "Übungen", "Übungen", "Ärzte", "(x)", "(y)"] {
+            let (_, name) = r.alloc(PathBuf::from(format!("/mnt/{n}")), n).unwrap();
+            names.push(name);
+        }
+        let mut full = HashSet::new();
+        let mut dos = HashSet::new();
+        for n in &names {
+            assert!(full.insert(n.to_lowercase()), "{names:?}");
+            assert!(dos.insert(dos_prefix(n)), "{names:?}");
+        }
+        assert_eq!(names[0], "Q&A");
+        assert_eq!(names[2], "Übungen");
     }
 
     #[test]
